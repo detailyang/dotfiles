@@ -13,6 +13,7 @@ readonly YBW_GO_PACKAGES=(
 readonly YBW_PI_EXTENSIONS=(
     "npm:pi-planning-with-files"
     "npm:@ff-labs/pi-fff"
+    "git:github.com/Innei/ryugi"
 )
 
 ybw::packages::install_selected() {
