@@ -12,7 +12,11 @@ Personal configs for macOS, Linux, WSL, and Windows.
 
 Only tracked `home/` files deploy to `$HOME`; replacements are backed up under
 `~/.dotfiles-backup-*`. Installation can change the login shell, system timezone,
-and macOS defaults. More options: `./bootstrap.sh --help`.
+and macOS defaults. On macOS it also disables the AirDrop, Handoff, and AirPlay
+advertisements behind AWDL, takes `awdl0` down, and installs the LaunchDaemon
+that keeps it down across reboots and reconnects; `mac-wifi-latency revert`
+undoes all of that and `mac-wifi-latency measure` samples the gateway spread.
+More options: `./bootstrap.sh --help`.
 
 Windows: `.\bootstrap.ps1 -NoPull -Verbose`.
 

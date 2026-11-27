@@ -1,5 +1,5 @@
 check "bash scripts parse before shell startup" "(for file in bootstrap.sh home/.bash_profile home/.bashrc home/bash/*.sh home/bin/proxy-env installer/*.sh tests/*.sh tests/validate/*.sh; do bash -n \"\$file\" || exit 1; done)"
-check "auxiliary bash scripts and snippets launcher parse cleanly" "(for file in home/bash/.path home/bash/.aliases home/bin/snippet home/.agent-browser/chrome.sh; do bash -n \"\$file\" || exit 1; done) && test -x home/.agent-browser/chrome.sh"
+check "auxiliary bash scripts and snippets launcher parse cleanly" "(for file in home/bash/.path home/bash/.aliases home/bin/snippet home/bin/mac-wifi-latency home/.agent-browser/chrome.sh; do bash -n \"\$file\" || exit 1; done) && test -x home/.agent-browser/chrome.sh && test -x home/bin/mac-wifi-latency"
 check "validation dispatcher reports failures and skips from any directory" "python3 -B tests/test-validation.py"
 check "removed Codex wrapper has no stale artifacts" "! test -e home/bin/codex && ! test -e tests/test-codex-wrapper.sh"
 check "Bash login shells delegate to the managed bashrc" "grep -Fq 'source \"\$HOME/.bashrc\"' home/.bash_profile"

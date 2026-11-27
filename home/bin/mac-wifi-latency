@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+
+# Keep macOS from time-sharing the Wi-Fi radio with AWDL discovery.
+#
+# AirDrop discovery, Handoff, and AirPlay Receiver advertise over AWDL. Each
+# AWDL availability window pulls the radio off the infrastructure channel, so
+# WLAN frames wait for the next window: periodic 50-100 ms latency spikes with
+# no packet loss. Disabling the advertisements keeps the radio on the serving
+# channel; AirDrop receiving, Handoff, and AirPlay-to-Mac stop working.
+#
+# awdl0 comes back after a reboot, a Wi-Fi toggle, or a wake, so `apply` also
+# installs a LaunchDaemon that takes the interface down again. `revert` removes
+# it and restores the macOS defaults.
+
+set -euo pipefail
+
+readonly AIRDROP_DOMAIN="com.apple.sharingd"
+readonly HANDOFF_DOMAIN="com.apple.coreservices.useractivityd"
+readonly AIRPLAY_DOMAIN="com.apple.controlcenter"
+readonly AIRPLAY_KEY="AirplayRecieverEnabled"
+readonly RESTARTED_DAEMONS=("sharingd" "useractivityd" "ControlCenter")
+
+readonly DAEMON_LABEL="com.didi.awdl-off"
+readonly DAEMON_DIR="${MAC_WIFI_LATENCY_DAEMON_DIR:-/Library/LaunchDaemons}"
+readonly DAEMON_INTERVAL=60
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: mac-wifi-latency <apply|revert|status|measure|print-daemon>
+
+  apply         Disable the AirDrop, Handoff, and AirPlay advertisements that
+                make macOS share the Wi-Fi radio with AWDL, take awdl0 down,
+                and install the LaunchDaemon that re-applies it after a reboot,
+                a Wi-Fi toggle, or a wake. Idempotent.
+  revert        Remove the LaunchDaemon, restore the macOS defaults (AirDrop
+                for contacts only, Handoff and AirPlay Receiver enabled), and
+                bring awdl0 back up.
+  status        Print the current setting values, the awdl0 state, and whether
+                the LaunchDaemon is installed.
+  measure       Sample the default gateway and report the round-trip spread.
+  print-daemon  Print the LaunchDaemon property list without installing it.
+
+Steps that write to /Library/LaunchDaemons or toggle awdl0 ask for sudo; when
+no terminal is attached they use `sudo -n` and print the command to run.
+EOF
+}
+
+die() {
+    printf 'mac-wifi-latency: %s\n' "$1" >&2
+    exit 1
+}
+
+require_macos() {
+    [[ "$(uname -s)" == "Darwin" ]] || die "this command only runs on macOS"
+}
+
+run_privileged() {
+    if [[ -t 0 ]]; then
+        sudo "$@"
+    else
+        sudo -n "$@"
+    fi
+}
+
+read_state() {
+    printf 'airdrop=%s handoff_advertising=%s handoff_receiving=%s airplay_receiver=%s\n' \
+        "$(defaults read "$AIRDROP_DOMAIN" DiscoverableMode 2> /dev/null || printf 'unset')" \
+        "$(defaults -currentHost read "$HANDOFF_DOMAIN" ActivityAdvertisingAllowed 2> /dev/null || printf 'unset')" \
+        "$(defaults -currentHost read "$HANDOFF_DOMAIN" ActivityReceivingAllowed 2> /dev/null || printf 'unset')" \
+        "$(defaults -currentHost read "$AIRPLAY_DOMAIN" "$AIRPLAY_KEY" 2> /dev/null || printf 'unset')"
+}
+
+restart_daemons() {
+    local daemon
+
+    for daemon in "${RESTARTED_DAEMONS[@]}"; do
+        killall "$daemon" > /dev/null 2>&1 || true
+    done
+}
+
+awdl_state() {
+    local flags
+
+    flags="$(ifconfig awdl0 2> /dev/null | sed -n '1s/.*<\(.*\)>.*/\1/p')" || true
+    if [[ -z "$flags" ]]; then
+        printf 'absent'
+    elif grep -qw UP <<< "$flags"; then
+        printf 'up'
+    else
+        printf 'down'
+    fi
+}
+
+awdl_set() {
+    local desired="$1"
+    local current
+
+    current="$(awdl_state)"
+    if [[ "$current" == "absent" ]]; then
+        return 0
+    fi
+    if [[ "$current" == "$desired" ]]; then
+        printf 'awdl0 already %s\n' "$desired"
+        return 0
+    fi
+    if run_privileged /sbin/ifconfig awdl0 "$desired" > /dev/null 2>&1; then
+        printf 'awdl0 %s\n' "$desired"
+        return 0
+    fi
+
+    # The advertisement defaults already keep AWDL idle, so a missing sudo
+    # ticket is not a failure.
+    printf 'note: awdl0 stays %s; run: sudo ifconfig awdl0 %s\n' "$current" "$desired" >&2
+    return 0
+}
+
+daemon_plist_path() {
+    printf '%s/%s.plist' "$DAEMON_DIR" "$DAEMON_LABEL"
+}
+
+print_daemon() {
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$DAEMON_LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>/sbin/ifconfig awdl0 down &gt; /dev/null 2&gt;&amp;1 || true</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>$DAEMON_INTERVAL</integer>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Library/Preferences/SystemConfiguration</string>
+	</array>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>
+EOF
+}
+
+daemon_install() {
+    local plist
+    local staging
+
+    plist="$(daemon_plist_path)"
+    staging="$(mktemp "${TMPDIR:-/tmp}/awdl-off.XXXXXX")"
+    print_daemon > "$staging"
+
+    if [[ -f "$plist" ]] && cmp -s "$staging" "$plist"; then
+        rm -f "$staging"
+        run_privileged launchctl bootstrap system "$plist" > /dev/null 2>&1 || true
+        printf 'daemon already installed: %s\n' "$plist"
+        return 0
+    fi
+
+    if ! run_privileged install -m 644 -o root -g wheel "$staging" "$plist"; then
+        rm -f "$staging"
+        printf 'note: daemon not installed; run: sudo %s apply\n' "$0" >&2
+        return 0
+    fi
+    rm -f "$staging"
+
+    run_privileged launchctl bootout system "$plist" > /dev/null 2>&1 || true
+    if run_privileged launchctl bootstrap system "$plist" > /dev/null 2>&1; then
+        printf 'daemon installed: %s\n' "$plist"
+    else
+        printf 'daemon written but not loaded: %s\n' "$plist" >&2
+    fi
+    return 0
+}
+
+daemon_remove() {
+    local plist
+
+    plist="$(daemon_plist_path)"
+    if [[ ! -f "$plist" ]]; then
+        printf 'daemon not installed\n'
+        return 0
+    fi
+
+    run_privileged launchctl bootout system "$plist" > /dev/null 2>&1 || true
+    if run_privileged rm -f "$plist"; then
+        printf 'daemon removed: %s\n' "$plist"
+    else
+        printf 'note: remove it manually: sudo rm %s\n' "$plist" >&2
+    fi
+    return 0
+}
+
+apply() {
+    local before
+    local after
+
+    before="$(read_state)"
+    defaults write "$AIRDROP_DOMAIN" DiscoverableMode Off
+    defaults -currentHost write "$HANDOFF_DOMAIN" ActivityAdvertisingAllowed -bool false
+    defaults -currentHost write "$HANDOFF_DOMAIN" ActivityReceivingAllowed -bool false
+    defaults -currentHost write "$AIRPLAY_DOMAIN" "$AIRPLAY_KEY" -bool false
+    after="$(read_state)"
+
+    if [[ "$before" == "$after" ]]; then
+        printf 'already applied: %s\n' "$after"
+    else
+        restart_daemons
+        printf 'applied: %s\n' "$after"
+    fi
+
+    daemon_install
+    awdl_set down
+}
+
+revert() {
+    daemon_remove
+    defaults write "$AIRDROP_DOMAIN" DiscoverableMode Contacts
+    defaults -currentHost delete "$HANDOFF_DOMAIN" ActivityAdvertisingAllowed > /dev/null 2>&1 || true
+    defaults -currentHost delete "$HANDOFF_DOMAIN" ActivityReceivingAllowed > /dev/null 2>&1 || true
+    defaults -currentHost delete "$AIRPLAY_DOMAIN" "$AIRPLAY_KEY" > /dev/null 2>&1 || true
+    restart_daemons
+    printf 'reverted: %s\n' "$(read_state)"
+    awdl_set up
+}
+
+status() {
+    read_state
+    printf 'awdl0=%s\n' "$(awdl_state)"
+    if [[ -f "$(daemon_plist_path)" ]]; then
+        printf 'daemon=installed\n'
+    else
+        printf 'daemon=absent\n'
+    fi
+}
+
+measure() {
+    local gateway
+
+    gateway="$(route -n get default 2> /dev/null | awk '/gateway:/ {print $2}')" || true
+    [[ -n "$gateway" ]] || die "no default gateway; connect to a network first"
+
+    ping -c 100 -i 0.05 "$gateway" 2>&1 | awk -v gateway="$gateway" -F'time=' '
+        /time=/ {
+            rtt = $2
+            sub(/ ms.*/, "", rtt)
+            seen += 1
+            total += rtt
+            if (rtt > maximum) maximum = rtt
+            if (rtt > 30) slow += 1
+        }
+        END {
+            if (seen == 0) {
+                print "no replies from " gateway
+                exit 1
+            }
+            printf "gateway %s: avg %.1f ms, max %.1f ms, over 30 ms on %d of %d samples\n", \
+                gateway, total / seen, maximum, slow, seen
+        }'
+}
+
+main() {
+    case "${1:-}" in
+        print-daemon)
+            print_daemon
+            return 0
+            ;;
+        apply | revert | status | measure) ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+
+    require_macos
+
+    case "$1" in
+        apply) apply ;;
+        revert) revert ;;
+        status) status ;;
+        measure) measure ;;
+    esac
+}
+
+main "$@"

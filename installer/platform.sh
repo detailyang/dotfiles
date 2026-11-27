@@ -115,8 +115,29 @@ ybw::macos::apply_defaults() {
     ybw::result::require "Disabling automatic macOS updates" \
         sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false || return 1
 
+    if ! ybw::macos::configure_wifi_latency; then
+        ybw::result::warn "Continuing with AirDrop, Handoff, and AirPlay advertisements enabled"
+    fi
+
     killall Finder 2>/dev/null || true
     ybw::log::success "macOS defaults configured"
+}
+
+ybw::macos::configure_wifi_latency() {
+    local helper="$YBW_INSTALL_ROOT/home/bin/mac-wifi-latency"
+
+    if [[ ! -x "$helper" ]]; then
+        ybw::log::warn "Wi-Fi latency helper is missing at $helper"
+        return 1
+    fi
+
+    if ! "$helper" apply > /dev/null; then
+        ybw::log::warn "Failed to disable the AWDL advertisements"
+        return 1
+    fi
+
+    ybw::log::success "AWDL advertisements disabled for stable Wi-Fi latency"
+    return 0
 }
 
 readonly YBW_TIMEZONE="Asia/Taipei"
