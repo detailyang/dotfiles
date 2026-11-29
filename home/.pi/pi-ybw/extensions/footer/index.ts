@@ -21,7 +21,7 @@ interface Snapshot {
 }
 
 const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
-  branch: "muted",
+  branch: "mdLink",
   success: "success",
   warning: "warning",
   error: "error",
@@ -78,7 +78,8 @@ export default function footer(pi: ExtensionAPI) {
       const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
       const style: FooterStyle = (role, text) => {
         if (role === "thinking") return theme.getThinkingBorderColor(snapshot.thinking ?? "off")(text);
-        if (role === "dir" || role === "model") return theme.bold(theme.fg("text", text));
+        if (role === "dir") return theme.bold(theme.fg("accent", text));
+        if (role === "model") return theme.bold(theme.fg("text", text));
         return theme.fg(COLORS[role], text);
       };
       return {

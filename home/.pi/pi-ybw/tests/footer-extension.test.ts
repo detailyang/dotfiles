@@ -27,7 +27,7 @@ function setup(mode = "tui") {
     onBranchChange: () => () => {},
   };
   const mount = () => installs.at(-1)!({ requestRender() {} }, theme, footerData);
-  return { harness, installs, mount };
+  return { harness, installs, mount, theme, footerData };
 }
 
 test("installs a footer that renders the session snapshot in the TUI", async (t) => {
@@ -40,6 +40,19 @@ test("installs a footer that renders the session snapshot in the TUI", async (t)
   assert.match(line, /Opus 4\.5 high · 25%\/200k$/);
   assert.equal(line.length, 100);
   assert.equal(status, "first line  second");
+});
+
+test("directory, branch, and model use distinct theme colors", async () => {
+  const { harness, installs, theme, footerData } = setup();
+  await harness.emit("session_start");
+  const calls: Array<[string, string]> = [];
+  const recording = { ...theme, fg: (color: string, text: string) => { calls.push([color, text]); return text; } };
+  const footer = installs.at(-1)!({ requestRender() {} }, recording, { ...footerData, getGitBranch: () => "main" });
+  footer.render(100);
+  footer.dispose();
+  assert.deepEqual(calls.find(([, text]) => text === basename(tmpdir())), ["accent", basename(tmpdir())]);
+  assert.deepEqual(calls.find(([, text]) => text === "main"), ["mdLink", "main"]);
+  assert.deepEqual(calls.find(([, text]) => text === "Opus 4.5"), ["text", "Opus 4.5"]);
 });
 
 test("/footer toggles between this footer and Pi's default", async () => {
