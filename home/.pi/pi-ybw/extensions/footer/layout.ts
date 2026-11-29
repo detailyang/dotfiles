@@ -4,8 +4,6 @@ export interface FooterInfo {
   /** Current directory name only, not the full path. */
   dir: string;
   branch?: string | null;
-  ahead?: number;
-  behind?: number;
   model?: string;
   thinking?: string;
   context?: { tokens: number | null; window: number };
@@ -14,19 +12,20 @@ export interface FooterInfo {
 }
 
 export type FooterRole =
-  | "dir" | "branch" | "sync" | "model" | "thinking"
+  | "dir" | "branch" | "model" | "thinking"
   | "context" | "warning" | "error" | "cache" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
 
 // Each width step adds the next field. Earlier fields matter more on a phone.
 const FEATURES = [
-  "context", "model", "branch", "sync", "thinking", "window", "meter",
+  "context", "model", "branch", "thinking", "window", "meter",
   "branchFull", "fullModel", "cache", "statuses",
 ] as const;
 type Feature = (typeof FEATURES)[number];
 
 const GROUP_GAP = 2;
+const LEFT_GAP = 1;
 // Keep the whole name until the name itself exceeds this budget.
 const DIR_FULL = 16;
 const BRANCH_SHORT = 14;
@@ -83,9 +82,8 @@ function compose(info: FooterInfo, level: number) {
   const on = (feature: Feature) => has(level, feature);
   const branch: Token[] = [];
   if (info.branch && on("branch")) {
-    branch.push(["branch", clip(info.branch, on("branchFull") ? BRANCH_FULL : BRANCH_SHORT)]);
-    const sync = `${info.ahead ? `↑${info.ahead}` : ""}${info.behind ? `↓${info.behind}` : ""}`;
-    if (sync && on("sync")) branch.push([null, " "], ["sync", sync]);
+    const name = clip(info.branch, on("branchFull") ? BRANCH_FULL : BRANCH_SHORT);
+    branch.push(["separator", "("], ["branch", name], ["separator", ")"]);
   }
 
   const groups: Token[][] = [];
@@ -128,11 +126,11 @@ export function layoutFooter(info: FooterInfo, total: number, style: FooterStyle
   let chosen: { left: Token[]; right: Token[]; overflow: string } | undefined;
   for (let level = FEATURES.length - 1; level >= 1 && !chosen; level--) {
     const { branch, right, overflow } = compose(info, level);
-    const fixed = width(branch) + (branch.length ? GROUP_GAP : 0) + width(right) + (right.length ? GROUP_GAP : 0);
+    const fixed = width(branch) + (branch.length ? LEFT_GAP : 0) + width(right) + (right.length ? GROUP_GAP : 0);
     const room = total - fixed;
     if (room < Math.min(visibleWidth(info.dir), DIR_FULL)) continue;
     const left: Token[] = info.dir ? [["dir", clip(info.dir, room)]] : [];
-    if (branch.length) left.push(...(left.length ? [[null, " ".repeat(GROUP_GAP)] as Token] : []), ...branch);
+    if (branch.length) left.push(...(left.length ? [[null, " ".repeat(LEFT_GAP)] as Token] : []), ...branch);
     chosen = { left, right, overflow };
   }
   // Too narrow for a location: keep the model if possible, then context alone.

@@ -7,8 +7,6 @@ const plain = (_role: string, text: string) => text;
 const full: FooterInfo = {
   dir: "dotfiles",
   branch: "feat/responsive-footer",
-  ahead: 2,
-  behind: 1,
   model: "group/opus-20251101",
   thinking: "xhigh",
   context: { tokens: 150_000, window: 356_000 },
@@ -21,12 +19,12 @@ test("desktop width shows every field on one line", () => {
   const lines = render(160);
   assert.equal(lines.length, 1);
   for (const text of [
-    "dotfiles", "feat/responsive-footer ↑2↓1", "group/opus-20251101 xhigh",
+    "dotfiles (feat/responsive-footer)", "group/opus-20251101 xhigh",
     "▰▰▰▱▱▱▱▱ 42%/356k", "CH 87%", "Advisor · waiting", "🌐 auto",
   ]) {
     assert.ok(lines[0].includes(text), `${text} missing from ${lines[0]}`);
   }
-  assert.doesNotMatch(lines[0], /art\/github|\$0\./);
+  assert.doesNotMatch(lines[0], /art\/github|\$0\.|↑|↓/);
   assert.equal(visibleWidth(lines[0]), 160);
 });
 
@@ -36,7 +34,7 @@ test("phone width keeps location, model, and context, and moves statuses below",
   assert.match(lines[0], /^dotfiles/);
   assert.match(lines[0], /\bopus\b/);
   assert.match(lines[0], /42%/);
-  assert.doesNotMatch(lines[0], /group\/|20251101|\/356k|CH |▰|Advisor|xhigh/);
+  assert.doesNotMatch(lines[0], /group\/|20251101|\/356k|CH |▰|Advisor/);
   assert.match(lines[1], /^Advisor · waiting {2}🌐 auto$/);
 });
 
@@ -46,7 +44,7 @@ test("fields drop in priority order as the terminal narrows", () => {
     return Infinity;
   };
   const order = [
-    "42%", "opus", "feat/", "↑2↓1", "xhigh", "/356k",
+    "42%", "opus", "feat/", "xhigh", "/356k",
     "▰▰▰", "responsive-footer", "20251101", "CH 87%", "Advisor",
   ].map(firstWidth);
   assert.deepEqual([...order].sort((a, b) => a - b), order, `appearance widths: ${order.join(", ")}`);
@@ -73,8 +71,15 @@ test("a long directory name is clipped instead of hiding other fields", () => {
   const dir = "a".repeat(50);
   assert.ok(render(160, { ...full, dir, statuses: [] })[0].includes(`${dir} `));
   const narrow = render(80, { ...full, dir, statuses: [] })[0];
-  assert.match(narrow, /^a+… {2}feat\/responsive-footer ↑2↓1 /);
-  assert.doesNotMatch(narrow, /a{20}/);
+  assert.match(narrow, /^a+… \(feat\/responsive-footer\) /);
+  assert.doesNotMatch(narrow, /a{30}/);
+});
+
+test("the branch sits in parentheses after the directory", () => {
+  const calls: Array<[string, string]> = [];
+  layoutFooter(full, 160, (role, text) => { calls.push([role, text]); return text; });
+  assert.deepEqual(calls.slice(0, 4), [["dir", "dotfiles"], ["separator", "("], ["branch", "feat/responsive-footer"], ["separator", ")"]]);
+  assert.ok(calls.some(([role, text]) => role === "separator" && text === ")"));
 });
 
 test("the path is never shown", () => {
