@@ -238,7 +238,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
   };
 }
 
-test("tool stays hidden while off and once disarms after a completed run", async () => {
+test("/ask keeps the advisor on across runs until it is turned off", async () => {
   writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4 }));
   const h = executorHarness();
   await h.emit("session_start");
@@ -248,16 +248,23 @@ test("tool stays hidden while off and once disarms after a completed run", async
   await h.command("ask", "should I split this module?");
   assert.ok(h.active().includes("ask_advisor"));
   assert.match(h.sent[0]!, /should I split this module\?[\s\S]*ask_advisor/);
-  assert.equal(h.statuses.at(-1), "Advisor (once): p/big [high]");
+  assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high]");
 
-  await h.emit("agent_settled", { aborted: true });
-  assert.ok(h.active().includes("ask_advisor"), "an aborted run keeps once armed");
+  // A task spans many runs; the advisor must survive each settled run.
   await h.emit("agent_settled", { aborted: false });
-  assert.deepEqual(h.active(), ["read", "bash"]);
+  await h.emit("agent_start");
+  await h.emit("agent_settled", { aborted: false });
+  assert.ok(h.active().includes("ask_advisor"), "still on after two runs");
 
+  await h.command("advisor", "off");
+  assert.deepEqual(h.active(), ["read", "bash"]);
   const result = await h.tools.get("ask_advisor").execute("t", { question: "q" }, undefined, undefined, h.ctx);
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /off/);
+
+  // Old muscle memory: "once" now means on, not one run.
+  await h.command("advisor", "once");
+  assert.ok(h.active().includes("ask_advisor"));
 });
 
 test("ask_advisor round-trips through the bridge and enforces the per-run cap", async () => {

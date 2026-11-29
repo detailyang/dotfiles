@@ -41,7 +41,7 @@ const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
 const STALE_BRIDGE_MS = 60_000;
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
-export type AdvisorMode = "off" | "once" | "on";
+export type AdvisorMode = "off" | "on";
 export type AdvisorLimits = {
   maxCalls: number;
   timeoutSeconds: number;
@@ -693,13 +693,18 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       const direct = args.trim().toLowerCase();
       if (direct === "on" || direct === "off" || direct === "once") {
-        setMode(direct, ctx);
-        ctx.ui.notify(`Advisor: ${direct}.`, "info");
+        // "once" used to disarm after one run; it now means on, because a task
+        // spans many runs and the user expects the advisor to stay.
+        setMode(direct === "off" ? "off" : "on", ctx);
+        if (direct === "once") {
+          ctx.ui.notify("Once mode was removed. The advisor stays on until you turn it off.", "info");
+        } else {
+          ctx.ui.notify(`Advisor: ${mode}.`, "info");
+        }
         return;
       }
       const items = {
         on: "On — the agent may consult the advisor",
-        once: "Once — allow consultation for the next run",
         off: "Off — remove the ask_advisor tool",
         model: "Configure Model & Thinking",
         ratio: "Pane width",
@@ -708,9 +713,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       };
       const choices = Object.values(items).filter((label) => label !== items.close || pane);
       const choice = await ctx.ui.select(`Advisor is ${mode} · ${modelLabel()} [${config.thinking}]`, choices);
-      if (choice === items.on || choice === items.once || choice === items.off) {
-        const next = choice === items.on ? "on" : choice === items.once ? "once" : "off";
-        setMode(next, ctx);
+      if (choice === items.on || choice === items.off) {
+        setMode(choice === items.on ? "on" : "off", ctx);
       } else if (choice === items.model) {
         await configure(ctx);
       } else if (choice === items.ratio) {
@@ -727,7 +731,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   pi.registerCommand("ask", {
     description: "Ask the agent to consult the advisor: /ask <question>",
     handler: async (args, ctx) => {
-      if (mode === "off") setMode("once", ctx);
+      if (mode === "off") setMode("on", ctx);
       const question = args.trim();
       if (!question) {
         ctx.ui.notify("Advisor armed for the next run.", "info");
@@ -766,11 +770,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   pi.on("session_tree", () => {
     nextFresh = true;
     lastEntryId = undefined;
-  });
-
-  pi.on("agent_settled", (event, ctx) => {
-    // "Once" lasts for one completed run; an aborted run keeps it armed.
-    if (mode === "once" && !(event as { aborted?: boolean }).aborted) setMode("off", ctx);
   });
 
   // Pi rebuilds extensions on /new, resume, fork, and reload, so the pane cannot

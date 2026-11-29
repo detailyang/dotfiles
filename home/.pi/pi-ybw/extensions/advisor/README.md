@@ -7,13 +7,14 @@ session, and can only `read`, `grep`, `find`, and `ls`.
 | Input | Effect |
 | --- | --- |
 | `/ask <question>` | Enable the Advisor for one run and have the agent consult it. |
-| `/advisor` | Menu: on, once, off, model and thinking, pane width, limits, close. |
-| `/advisor on\|once\|off` | Set the mode directly. |
+| `/advisor` | Menu: on, off, model and thinking, pane width, limits, close. |
+| `/advisor on\|off` | Set the mode directly. `once` is accepted as `on`. |
 | `Alt+A` | Toggle on and off. |
 
-The mode always starts `off`; the `ask_advisor` tool exists only while the
-Advisor is on. `once` turns off after one completed run. Calls per run are capped
-(5 by default).
+The mode always starts `off` and the `ask_advisor` tool exists only while the
+Advisor is on. `/ask` turns it on and leaves it on: a task spans many runs, so the
+Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are capped
+(5 by default), so leaving it on does not allow unbounded calls in one turn.
 
 The pane opens without focus on the first call and stays open between calls. To
 take over, focus the pane, press `Esc`, and type: the next complete answer goes
