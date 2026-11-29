@@ -1,8 +1,8 @@
 /**
  * Responsive footer: directory and branch on the left, model and usage on the right.
  *
- *   dotfiles  main ↑2↓1     Advisor · waiting  opus xhigh · ▰▰▰▱▱▱▱▱ 42%/356k · CH 87%
- *   pi-ybw  main ↑2↓1                                  opus xhigh · 42%
+ *   dotfiles (main)     Advisor · waiting  opus xhigh · ▰▰▰▱▱▱▱▱ 42%/356k · CH 87%
+ *   pi-ybw (main)                                      opus xhigh · 42%
  *
  * `/footer` switches between this footer and Pi's default until the next reload.
  */
@@ -10,7 +10,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
-import { readDivergence } from "./git.ts";
 import { layoutFooter, type FooterInfo, type FooterRole, type FooterStyle } from "./layout.ts";
 
 interface Snapshot {
@@ -23,7 +22,6 @@ interface Snapshot {
 
 const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
   branch: "muted",
-  sync: "accent",
   context: "dim",
   warning: "warning",
   error: "error",
@@ -52,25 +50,9 @@ export default function footer(pi: ExtensionAPI) {
   let enabled = true;
   let cwd = process.cwd();
   let snapshot: Snapshot = { dir: basename(cwd) || cwd };
-  let divergence: { ahead: number; behind: number } | undefined;
-  let gitRequest = 0;
-  let mounted: { requestRender(): void; branch(): string | null } | undefined;
-
-  function refreshGit(): void {
-    const request = ++gitRequest;
-    if (!mounted?.branch()) {
-      divergence = undefined;
-      return;
-    }
-    void readDivergence(cwd).then((result) => {
-      if (request !== gitRequest || !mounted) return;
-      divergence = result;
-      mounted.requestRender();
-    });
-  }
+  let mounted: { requestRender(): void } | undefined;
 
   function update(ctx: ExtensionContext): void {
-    if (ctx.cwd !== cwd) divergence = undefined;
     cwd = ctx.cwd;
     const usage = ctx.getContextUsage();
     const thinking = ctx.model?.reasoning ? pi.getThinkingLevel() : undefined;
@@ -81,7 +63,6 @@ export default function footer(pi: ExtensionAPI) {
       context: usage ? { tokens: usage.tokens, window: usage.contextWindow } : undefined,
       cacheHit: cacheHitRate(ctx),
     };
-    refreshGit();
     mounted?.requestRender();
   }
 
@@ -92,14 +73,9 @@ export default function footer(pi: ExtensionAPI) {
       return;
     }
     ctx.ui.setFooter((tui, theme: Theme, footerData) => {
-      const self = { requestRender: () => tui.requestRender(), branch: () => footerData.getGitBranch() };
+      const self = { requestRender: () => tui.requestRender() };
       mounted = self;
-      const unsubscribe = footerData.onBranchChange(() => {
-        divergence = undefined;
-        refreshGit();
-        tui.requestRender();
-      });
-      refreshGit();
+      const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
       const style: FooterStyle = (role, text) => {
         if (role === "thinking") return theme.getThinkingBorderColor(snapshot.thinking ?? "off")(text);
         if (role === "dir" || role === "model") return theme.bold(theme.fg("text", text));
@@ -111,7 +87,7 @@ export default function footer(pi: ExtensionAPI) {
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => sanitize(text))
             .filter(Boolean);
-          return layoutFooter({ ...snapshot, ...divergence, branch: footerData.getGitBranch(), statuses }, width, style);
+          return layoutFooter({ ...snapshot, branch: footerData.getGitBranch(), statuses }, width, style);
         },
         invalidate() {},
         dispose() {

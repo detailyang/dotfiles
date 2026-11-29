@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import test from "node:test";
 import footerExtension from "../extensions/footer/index.ts";
-import { readDivergence } from "../extensions/footer/git.ts";
 import { createExtensionHarness } from "./helpers/extension.ts";
 
 function setup(mode = "tui") {
@@ -57,26 +54,4 @@ test("does not install outside the TUI", async () => {
   const { harness, installs } = setup("print");
   await harness.emit("session_start");
   assert.deepEqual(installs, []);
-});
-
-test("reads ahead and behind counts against the upstream", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-footer-git-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], {
-    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" },
-    stdio: "pipe",
-  });
-  const upstream = join(root, "upstream");
-  const local = join(root, "local");
-  execFileSync("git", ["init", "-q", "-b", "main", upstream]);
-  git(upstream, "commit", "-q", "--allow-empty", "-m", "base");
-  execFileSync("git", ["clone", "-q", upstream, local]);
-  assert.equal(await readDivergence(root), undefined);
-  assert.deepEqual(await readDivergence(local), { ahead: 0, behind: 0 });
-  git(upstream, "commit", "-q", "--allow-empty", "-m", "remote");
-  writeFileSync(join(local, "file"), "x");
-  git(local, "add", "file");
-  git(local, "commit", "-q", "-m", "local");
-  git(local, "fetch", "-q");
-  assert.deepEqual(await readDivergence(local), { ahead: 1, behind: 1 });
 });
