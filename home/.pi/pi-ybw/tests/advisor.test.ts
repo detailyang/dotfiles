@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -55,9 +55,13 @@ test("launch script restricts the advisor to read-only tools and quotes every wo
   assert.match(script, /^#!\/bin\/sh\n/);
   assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
   assert.match(script, /PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE='\/tmp\/pi-advisor-1-ab'/);
-  for (const flag of ["'--no-session'", "'--tools' 'read,grep,find,ls'", "'--exclude-tools' 'mcp__*'", "'--no-mcp'", "'-ne'", "'--thinking' 'high'"]) {
+  for (const flag of [
+    "'--no-session'", "'--tools' 'read,grep,find,ls'", "'--exclude-tools' 'mcp__*'",
+    "'--no-mcp'", "'--no-approve'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
+  ]) {
     assert.ok(script.includes(flag), flag);
   }
+  assert.match(script, /printf '%s' "\$\$" > "\$PI_ADVISOR_BRIDGE\/launch\.pid"/);
   assert.match(script, /\nexec '/);
 });
 
@@ -82,11 +86,11 @@ test("herdr split gives the advisor its share and runs the launch script", async
   const pane = await mux.openPane(pi as never, { provider: "herdr", command: "herdr", paneId: "w1:p1" }, "/w", 0.4, "/tmp/d/launch.sh");
   assert.deepEqual(pane, { provider: "herdr", id: "w1:p2" });
   assert.deepEqual(calls[0], ["herdr", "pane", "split", "w1:p1", "--direction", "right", "--ratio", "0.60", "--cwd", "/w", "--no-focus"]);
-  assert.deepEqual(calls[1], ["herdr", "pane", "run", "w1:p2", "exec /tmp/d/launch.sh"]);
+  assert.deepEqual(calls[1], ["herdr", "pane", "run", "w1:p2", "exec '/tmp/d/launch.sh'"]);
 });
 
 test("outcome waits for a clean answer and reports steering", () => {
-  const marker = `${bridge.requestMarker("r1")} · R1]`;
+  const marker = `${bridge.requestMarker("r1")} · R1`;
   assert.equal(bridge.collectOutcome([user(marker), assistant("partial", { stopReason: "aborted" })], "r1"), undefined);
   assert.equal(bridge.collectOutcome([user("other")], "r1"), undefined);
 
@@ -100,6 +104,22 @@ test("outcome waits for a clean answer and reports steering", () => {
 
   const failed = bridge.collectOutcome([user(marker), assistant("", { stopReason: "error", errorMessage: "429" })], "r1");
   assert.equal(failed?.error, "429");
+
+  // A finished turn with no text must not look like a human abort.
+  const empty = bridge.collectOutcome([user(marker), assistant("", { stopReason: "stop" })], "r1");
+  assert.match(empty?.error ?? "", /without an answer/);
+  const cut = bridge.collectOutcome([user(marker), assistant("", { stopReason: "length" })], "r1");
+  assert.match(cut?.error ?? "", /output limit/);
+});
+
+test("request ids do not collide across round numbers", () => {
+  const first = `${bridge.requestMarker("7-1")} · R1`;
+  const tenth = `${bridge.requestMarker("7-10")} · R10`;
+  const entries = [user(first), assistant("one"), user(tenth), assistant("ten")];
+  assert.equal(bridge.requestIndex(entries, "7-1"), 0);
+  assert.equal(bridge.requestIndex(entries, "7-10"), 2);
+  assert.equal(bridge.collectOutcome([user(tenth), assistant("ten")], "7-1"), undefined);
+  assert.equal(bridge.collectOutcome([user(first), assistant("one")], "7-10"), undefined);
 });
 
 test("transcript keeps the newest context and skips advisor tool traffic", () => {
@@ -147,7 +167,9 @@ function executorHarness() {
   };
   advisor.default(pi as never);
   const emit = async (name: string, event: any = {}) => {
-    for (const handler of handlers.get(name) ?? []) await handler({ type: name, ...event }, ctx);
+    const results: any[] = [];
+    for (const handler of handlers.get(name) ?? []) results.push(await handler({ type: name, ...event }, ctx));
+    return results;
   };
   return {
     tools, ctx, sent, statuses, execCalls, emit,
@@ -189,7 +211,7 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
   const fakeAdvisor = spawn("sleep", ["60"], { stdio: "ignore" });
   const bridgeDir = () => {
     const call = h.execCalls.find((args) => args[2] === "run");
-    return call ? call[4]!.replace(/^exec /, "").replace(/\/launch\.sh$/, "") : undefined;
+    return call ? call[4]!.replace(/^exec '?/, "").replace(/\/launch\.sh'?$/, "") : undefined;
   };
   let seen = "";
   const responder = setInterval(() => {
@@ -231,4 +253,188 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
   }
   assert.ok(h.execCalls.some((args) => args[2] === "close" && args[3] === "w1:p9"));
   assert.equal(fakeAdvisor.signalCode ?? "SIGTERM", "SIGTERM");
+});
+
+function advisorRoleHarness(dir: string, options: { findModel?: boolean; setModelOk?: boolean } = {}) {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent: string[] = [];
+  const statuses: Array<string | undefined> = [];
+  let branch: any[] = [];
+  let aborts = 0;
+  let active = ["read", "bash", "ask_advisor"];
+  const model = { provider: "p", id: "big", reasoning: true };
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    setActiveTools: (next: string[]) => { active = [...next]; },
+    getActiveTools: () => [...active],
+    setModel: async () => options.setModelOk ?? true,
+    getThinkingLevel: () => "off",
+    setThinkingLevel() {},
+    sendUserMessage: async (text: string) => {
+      sent.push(text);
+      branch.push(user(text, `u${branch.length}`));
+    },
+  };
+  const ctx = {
+    model,
+    isIdle: () => true,
+    abort: () => { aborts += 1; },
+    sessionManager: { getBranch: () => branch },
+    modelRegistry: { find: () => (options.findModel === false ? undefined : model) },
+    ui: { notify() {}, setStatus: (_key: string, text?: string) => statuses.push(text) },
+  };
+  advisor.registerAdvisorRole(pi as never, dir);
+  const emit = async (name: string, event: any = {}) => {
+    const results: any[] = [];
+    for (const handler of handlers.get(name) ?? []) results.push(await handler({ type: name, ...event }, ctx));
+    return results;
+  };
+  return {
+    emitted: emit, sent, statuses, active: () => active, aborts: () => aborts,
+    answer: (text: string) => branch.push(assistant(text)),
+  };
+}
+
+async function waitFor<T>(read: () => T | undefined, timeoutMs = 3_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value !== undefined) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("timed out waiting for the advisor role");
+}
+
+function roleRequest(id: string) {
+  return {
+    id, round: 1, fresh: true, createdAt: Date.now(),
+    model: { provider: "p", modelId: "big", thinking: "high" },
+    body: `${bridge.requestMarker(id)} · R1\n\n## Question\n\nq`,
+  };
+}
+
+test("advisor role accepts a request, sends it, and answers on settle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-role-"));
+  const h = advisorRoleHarness(dir);
+  try {
+    await h.emitted("session_start");
+    assert.ok(existsSync(join(dir, "ready.json")));
+    assert.deepEqual(h.active(), ["read"], "only read-only tools stay active");
+
+    bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-1"));
+    await waitFor(() => (h.sent.length > 0 ? true : undefined));
+    assert.match(h.sent[0]!, /^\[Advisor request r-1\]/);
+    assert.equal(bridge.readJson<{ id: string }>(dir, "accepted.json")?.id, "r-1");
+
+    h.answer("Use plan B.");
+    await h.emitted("agent_settled");
+    const response = bridge.readJson<any>(dir, "response.json");
+    assert.equal(response.id, "r-1");
+    assert.equal(response.reply, "Use plan B.");
+
+    await h.emitted("session_shutdown");
+    assert.equal(existsSync(join(dir, "ready.json")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor role reports an unavailable model instead of hanging", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-role-"));
+  const h = advisorRoleHarness(dir, { findModel: false });
+  try {
+    await h.emitted("session_start");
+    bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-2"));
+    const response = await waitFor(() => bridge.tryReadJson<any>(dir, "response.json"));
+    assert.match(response.error, /not available/);
+    assert.equal(response.id, "r-2");
+  } finally {
+    await h.emitted("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor role aborts its turn when the executor cancels", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-role-"));
+  const h = advisorRoleHarness(dir);
+  try {
+    await h.emitted("session_start");
+    bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-3"));
+    await waitFor(() => (h.sent.length > 0 ? true : undefined));
+    bridge.writeJsonAtomic(dir, "cancel.json", { id: "r-3" });
+    await waitFor(() => (h.aborts() > 0 ? true : undefined));
+    assert.equal(bridge.readJson(dir, "response.json"), undefined);
+    assert.ok(h.statuses.some((text) => text?.includes("cancelled")));
+  } finally {
+    await h.emitted("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parallel ask_advisor calls share the bridge without clobbering", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+
+  const fakeAdvisor = spawn("sleep", ["60"], { stdio: "ignore" });
+  const bridgeDir = () => {
+    const call = h.execCalls.find((args) => args[2] === "run");
+    return call ? call[4]!.replace(/^exec '?/, "").replace(/\/launch\.sh'?$/, "") : undefined;
+  };
+  const answered = new Set<string>();
+  const responder = setInterval(() => {
+    const dir = bridgeDir();
+    if (!dir) return;
+    if (!existsSync(join(dir, "ready.json"))) {
+      bridge.writeJsonAtomic(dir, "ready.json", { pid: fakeAdvisor.pid, startedAt: Date.now() });
+    }
+    const request = bridge.tryReadJson<any>(dir, "request.json");
+    if (!request || answered.has(request.id)) return;
+    answered.add(request.id);
+    bridge.writeJsonAtomic(dir, "response.json", {
+      id: request.id, reply: `answered ${request.id} R${request.round}`, steering: [], model: "p/big",
+      usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
+    });
+  }, 20);
+
+  try {
+    const tool = h.tools.get("ask_advisor");
+    const [first, second] = await Promise.all([
+      tool.execute("p1", { question: "first" }, undefined, undefined, h.ctx),
+      tool.execute("p2", { question: "second" }, undefined, undefined, h.ctx),
+    ]);
+    assert.equal(first.isError, undefined);
+    assert.equal(second.isError, undefined);
+    assert.match(first.content[0].text, /R1/);
+    assert.match(second.content[0].text, /R2/);
+    assert.notEqual(answered.size, 0);
+    assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1);
+  } finally {
+    clearInterval(responder);
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("advisor role hides earlier rounds after a new topic", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-role-"));
+  const h = advisorRoleHarness(dir);
+  try {
+    await h.emitted("session_start");
+    const raw = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
+    const before = await h.emitted("context", { messages: [raw("user", "old round"), raw("assistant", "old answer")] });
+    assert.equal(before[0], undefined, "no new topic yet");
+
+    bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-9"));
+    await waitFor(() => (h.sent.length > 0 ? true : undefined));
+    const marker = bridge.requestMarker("r-9");
+    const results = await h.emitted("context", {
+      messages: [raw("user", "old round"), raw("assistant", "old answer"), raw("user", `${marker} · R1\n\nq`)],
+    });
+    assert.equal(results[0].messages.length, 1);
+    assert.match((results[0].messages[0] as any).content[0].text, /^\[Advisor request r-9\]/);
+  } finally {
+    await h.emitted("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

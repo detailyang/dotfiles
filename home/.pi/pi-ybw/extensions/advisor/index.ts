@@ -1,7 +1,8 @@
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -9,14 +10,17 @@ import { Type } from "typebox";
 
 import {
   collectOutcome,
+  emptyUsage,
   FILES,
   findLastIndex,
   isProcessAlive,
-  readJson,
   removeFile,
   renderTranscript,
+  requestIndex,
   requestMarker,
+  shellQuote,
   THINKING_LEVELS,
+  tryReadJson,
   writeJsonAtomic,
   type AdvisorModel,
   type AdvisorRequest,
@@ -36,6 +40,7 @@ const POLL_MS = 250;
 const FIRST_ROUND_CHARS = 12_000;
 const LATER_ROUND_CHARS = 6_000;
 const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
+const STALE_BRIDGE_MS = 60_000;
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
 export type AdvisorMode = "off" | "once" | "on";
@@ -77,7 +82,7 @@ export function loadConfig(path = configPath()): AdvisorConfig {
 /** Persist only model, thinking, and split ratio. The mode always starts at off. */
 export function saveConfig(config: AdvisorConfig, path = configPath()): void {
   const { provider, modelId, thinking, splitRatio } = config;
-  mkdirSync(join(path, ".."), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify({ provider, modelId, thinking, splitRatio }, null, 2)}\n`);
   renameSync(tmp, path);
@@ -104,11 +109,6 @@ export function clampThinking(model: ModelLike, level: ThinkingLevel): ThinkingL
     ?? "off";
 }
 
-/** Quote one word for POSIX sh. */
-export function shellQuote(word: string): string {
-  return `'${word.replaceAll("'", "'\\''")}'`;
-}
-
 export function buildLaunchScript(options: {
   bridgeDir: string;
   cwd: string;
@@ -118,14 +118,20 @@ export function buildLaunchScript(options: {
   const argv = [
     process.execPath, process.argv[1] ?? "pi",
     "--no-session", "--offline", "--name", "Advisor",
+    // No project trust, skills, prompt templates, or MCP: the advisor is read-only
+    // and must not inherit project hooks or burn tokens on skill descriptions.
+    "--no-approve", "-ns", "-np", "--no-mcp",
     "--provider", options.model.provider, "--model", options.model.modelId, "--thinking", options.model.thinking,
-    "--tools", ADVISOR_TOOLS.join(","), "--exclude-tools", "mcp__*", "--no-mcp",
+    "--tools", ADVISOR_TOOLS.join(","), "--exclude-tools", "mcp__*",
     "-ne", "-e", ENTRY_FILE, "--append-system-prompt", options.promptFile,
   ];
   return [
     "#!/bin/sh",
     `cd ${shellQuote(options.cwd)} || exit 1`,
     `export PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE=${shellQuote(options.bridgeDir)}`,
+    // After exec this pid is Pi itself, so the executor can stop a pane that
+    // never became ready.
+    'printf \'%s\' "$$" > "$PI_ADVISOR_BRIDGE/launch.pid"',
     `exec ${argv.map(shellQuote).join(" ")}`,
     "",
   ].join("\n");
@@ -141,38 +147,114 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 
 // ---------------------------------------------------------------- advisor pane
 
-function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
+function readLaunchPid(dir: string): number | undefined {
+  try {
+    const pid = Number.parseInt(readFileSync(join(dir, FILES.launchPid), "utf8").trim(), 10);
+    return Number.isInteger(pid) && pid > 1 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Remove bridge directories left behind by executors that exited without cleanup. */
+export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith("pi-advisor-")) continue;
+    const path = join(dir, name);
+    try {
+      // A starting executor writes launch.pid within a second; leave fresh dirs alone.
+      if (now - statSync(path).mtimeMs < STALE_BRIDGE_MS) continue;
+      const pid = readLaunchPid(path);
+      if (pid === undefined || !isProcessAlive(pid)) rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Already removed, or not ours to inspect.
+    }
+  }
+}
+
+export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
   let ctxRef: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let polling = false;
   let pending: AdvisorRequest | undefined;
   let freshMarker: string | undefined;
   let startedAt = Date.now();
   let lastSeenId: string | undefined;
 
+  const respondError = (request: AdvisorRequest, message: string) => {
+    writeJsonAtomic(bridgeDir, FILES.response, {
+      id: request.id,
+      error: message,
+      steering: [],
+      model: `${request.model.provider}/${request.model.modelId}`,
+      usage: emptyUsage(),
+      durationMs: Date.now() - startedAt,
+      completedAt: Date.now(),
+    } satisfies AdvisorResponse);
+    pending = undefined;
+  };
+
   const poll = async () => {
     const ctx = ctxRef;
-    if (!ctx || !bridgeDir) return;
-    let request: AdvisorRequest | undefined;
+    if (!ctx || !bridgeDir || polling) return;
+    polling = true;
     try {
-      request = readJson<AdvisorRequest>(bridgeDir, FILES.request);
-    } catch {
-      return; // Partially visible file; the next poll rereads it.
-    }
-    if (!request || request.id === lastSeenId) return;
-    lastSeenId = request.id;
-    pending = request;
-    startedAt = Date.now();
-    if (request.fresh) freshMarker = requestMarker(request.id);
+      const cancel = tryReadJson<{ id: string }>(bridgeDir, FILES.cancel);
+      if (cancel && pending && cancel.id === pending.id) {
+        removeFile(bridgeDir, FILES.cancel);
+        pending = undefined;
+        lastSeenId = cancel.id;
+        ctx.abort();
+        ctx.ui.setStatus(STATUS_KEY, "Advisor · request cancelled · waiting");
+        return;
+      }
+      if (cancel && !pending) removeFile(bridgeDir, FILES.cancel);
 
-    const model = ctx.modelRegistry.find(request.model.provider, request.model.modelId);
-    if (model && (ctx.model?.provider !== model.provider || ctx.model?.id !== model.id)) {
-      await pi.setModel(model);
-    }
-    if (pi.getThinkingLevel() !== request.model.thinking) pi.setThinkingLevel(request.model.thinking);
+      const request = tryReadJson<AdvisorRequest>(bridgeDir, FILES.request);
+      if (!request || request.id === lastSeenId) return;
+      lastSeenId = request.id;
+      pending = request;
+      startedAt = Date.now();
+      if (request.fresh) freshMarker = requestMarker(request.id);
 
-    writeJsonAtomic(bridgeDir, FILES.accepted, { id: request.id });
-    ctx.ui.setStatus(STATUS_KEY, `Advisor · answering R${request.round}`);
-    await pi.sendUserMessage(request.body, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+      const model = ctx.modelRegistry.find(request.model.provider, request.model.modelId);
+      if (!model) {
+        respondError(request, `model ${request.model.provider}/${request.model.modelId} is not available here`);
+        ctx.ui.setStatus(STATUS_KEY, "Advisor · unknown model · waiting");
+        return;
+      }
+      if (ctx.model?.provider !== model.provider || ctx.model?.id !== model.id) {
+        if (!(await pi.setModel(model))) {
+          respondError(request, `cannot switch to ${model.provider}/${model.id}`);
+          ctx.ui.setStatus(STATUS_KEY, "Advisor · model switch failed · waiting");
+          return;
+        }
+      }
+      if (pi.getThinkingLevel() !== request.model.thinking) pi.setThinkingLevel(request.model.thinking);
+
+      writeJsonAtomic(bridgeDir, FILES.accepted, { id: request.id });
+      ctx.ui.setStatus(STATUS_KEY, `Advisor · answering R${request.round}`);
+      // sendUserMessage swallows preflight errors, so confirm the turn started
+      // instead of leaving the executor to time out.
+      await pi.sendUserMessage(request.body, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (requestIndex(ctx.sessionManager.getBranch() as never, request.id) !== -1) return;
+        await delay(250);
+      }
+      respondError(request, "the advisor could not start this request");
+      ctx.ui.setStatus(STATUS_KEY, "Advisor · request failed · waiting");
+    } catch (error) {
+      if (pending) respondError(pending, errorMessage(error));
+    } finally {
+      polling = false;
+    }
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -209,8 +291,13 @@ function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
 
   pi.on("agent_settled", (_event, ctx) => {
     if (!pending || !bridgeDir) return;
-    const outcome = collectOutcome(ctx.sessionManager.getBranch() as never, pending.id);
+    const branch = ctx.sessionManager.getBranch() as never;
+    const outcome = collectOutcome(branch, pending.id);
     if (!outcome) {
+      if (requestIndex(branch, pending.id) === -1) {
+        respondError(pending, "the advisor could not start this request");
+        return;
+      }
       ctx.ui.setStatus(STATUS_KEY, `Advisor · R${pending.round} paused · type to steer, the next answer is sent`);
       return;
     }
@@ -243,15 +330,16 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let lastEntryId: string | undefined;
   let nextFresh = true;
   let requestSeq = 0;
+  let busy = false;
 
   const modelLabel = () => (config.provider && config.modelId ? `${config.provider}/${config.modelId}` : "current model");
 
-  const updateStatus = (ctx: ExtensionContext) => {
+  const updateStatus = (ctx: ExtensionContext, shownRound = round) => {
     if (mode === "off") {
       ctx.ui.setStatus(STATUS_KEY, pane ? "Advisor (standby)" : undefined);
       return;
     }
-    const roundText = round > 0 ? ` · R${round}` : "";
+    const roundText = shownRound > 0 ? ` · R${shownRound}` : "";
     ctx.ui.setStatus(STATUS_KEY, `Advisor (${mode}): ${modelLabel()} [${config.thinking}]${roundText}`);
   };
 
@@ -278,15 +366,15 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   const paneAlive = (): boolean => {
     if (!pane || !bridgeDir) return false;
-    const ready = readJson<ReadyInfo>(bridgeDir, FILES.ready);
+    const ready = tryReadJson<ReadyInfo>(bridgeDir, FILES.ready);
     return ready?.pid === pane.pid && isProcessAlive(pane.pid);
   };
 
   const ensureBridge = (): string => {
     if (!bridgeDir) {
-      // Only [0-9a-z-] in the path: the Herdr launch command passes it through a shell.
-      bridgeDir = join(tmpdir(), `pi-advisor-${process.pid}-${randomBytes(4).toString("hex")}`);
-      mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+      // mkdtemp creates the directory 0700 and fails on a pre-existing path,
+      // so another local user cannot plant files there.
+      bridgeDir = mkdtempSync(join(tmpdir(), `pi-advisor-${process.pid}-`));
       writeFileSync(join(bridgeDir, "advisor-prompt.md"), ADVISOR_PROMPT, { mode: 0o600 });
     }
     return bridgeDir;
@@ -308,7 +396,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const host = resolveMuxHost(process.env);
     if ("error" in host) throw new Error(host.error);
     const dir = ensureBridge();
-    for (const name of [FILES.ready, FILES.request, FILES.accepted, FILES.response]) removeFile(dir, name);
+    for (const name of [FILES.ready, FILES.request, FILES.accepted, FILES.response, FILES.cancel, FILES.launchPid]) {
+      removeFile(dir, name);
+    }
     const launch = join(dir, FILES.launch);
     writeFileSync(launch, buildLaunchScript({
       bridgeDir: dir, cwd: ctx.cwd, model, promptFile: join(dir, "advisor-prompt.md"),
@@ -316,9 +406,11 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
     const opened = await openPane(pi, host, ctx.cwd, config.splitRatio, launch);
     const deadline = Date.now() + READY_TIMEOUT_MS;
+    let pid: number | undefined;
     while (Date.now() < deadline) {
       if (signal?.aborted) break;
-      const ready = readJson<ReadyInfo>(dir, FILES.ready);
+      pid ??= readLaunchPid(dir);
+      const ready = tryReadJson<ReadyInfo>(dir, FILES.ready);
       if (ready && isProcessAlive(ready.pid)) {
         pane = { host, pane: opened, pid: ready.pid, cwd: ctx.cwd };
         round = 0;
@@ -327,25 +419,42 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       }
       await delay(200);
     }
+    // Kill the launcher even on Rex, where the pane cannot be closed by id.
+    const straggler = pid ?? readLaunchPid(dir);
+    if (straggler !== undefined) {
+      try {
+        process.kill(straggler, "SIGTERM");
+      } catch {
+        // Already exited.
+      }
+    }
     await closePane(pi, host, opened, ctx.cwd);
     throw new Error(signal?.aborted ? "cancelled while the advisor pane started" : "the advisor pane did not become ready in 20s");
   };
 
-  const buildRequest = (ctx: ExtensionContext, question: string, hintFiles: string[], fresh: boolean): string => {
+  // Build without touching state: round and lastEntryId only advance once the
+  // advisor answers, so a failed call does not skip transcript.
+  const buildRequest = (
+    ctx: ExtensionContext,
+    question: string,
+    hintFiles: string[],
+    fresh: boolean,
+    roundNumber: number,
+  ): { id: string; body: string; endId: string | undefined } => {
     const branch = ctx.sessionManager.getBranch() as Array<{ type: string; id?: string }>;
-    const sinceIndex = !fresh && lastEntryId ? branch.findIndex((entry) => entry.id === lastEntryId) + 1 : 0;
+    const found = !fresh && lastEntryId ? branch.findIndex((entry) => entry.id === lastEntryId) : -1;
+    const sinceIndex = found >= 0 ? found + 1 : 0;
     const transcript = renderTranscript(branch.slice(sinceIndex) as never,
       fresh ? FIRST_ROUND_CHARS : LATER_ROUND_CHARS, TOOL_NAME);
-    lastEntryId = branch.at(-1)?.id ?? lastEntryId;
 
     const id = `${process.pid}-${++requestSeq}`;
     const sections = [
-      `${requestMarker(id)} · R${round}${fresh ? " · new topic" : ""}]`,
+      `${requestMarker(id)} · R${roundNumber}${fresh ? " · new topic" : ""}`,
       transcript ? `## ${fresh ? "Executor session so far" : "Executor progress since your last answer"}\n\n${transcript}` : "",
       hintFiles.length ? `## Files the executor suggests reading\n\n${hintFiles.map((file) => `- ${file}`).join("\n")}` : "",
       `## Question\n\n${question}`,
     ];
-    return JSON.stringify({ id, body: sections.filter(Boolean).join("\n\n") });
+    return { id, body: sections.filter(Boolean).join("\n\n"), endId: branch.at(-1)?.id };
   };
 
   pi.registerTool({
@@ -374,70 +483,83 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       if (!question) return fail("question is required.");
       const model = resolveModel(ctx);
       if (!model) return fail(`Advisor model ${modelLabel()} is not available. Choose another with /advisor.`);
-      callsThisRun += 1;
 
+      // Pi may run tool calls in parallel, but the bridge carries one request at
+      // a time. Queue here instead of clobbering request.json.
+      while (busy) {
+        if (signal?.aborted) return fail("Cancelled while waiting for the advisor.");
+        await delay(50);
+      }
+      busy = true;
       try {
         if (!paneAlive()) {
           await shutdownPane();
           onUpdate?.({ content: [{ type: "text", text: "Starting the advisor pane…" }], details: {} });
           await startPane(ctx, model, signal);
         }
+
+        const dir = ensureBridge();
+        const fresh = nextFresh || params.new_topic === true;
+        const roundNumber = fresh ? 1 : round + 1;
+        const { id, body, endId } = buildRequest(ctx, question, params.hint_files ?? [], fresh, roundNumber);
+        removeFile(dir, FILES.response);
+        removeFile(dir, FILES.cancel);
+        writeJsonAtomic(dir, FILES.request, {
+          id, round: roundNumber, fresh, model, body, createdAt: Date.now(),
+        } satisfies AdvisorRequest);
+        // Count the call only once it is on the wire, so a failed start is free.
+        callsThisRun += 1;
+        updateStatus(ctx, roundNumber);
+
+        const started = Date.now();
+        let lastBeat = 0;
+        while (Date.now() - started < RESPONSE_TIMEOUT_MS) {
+          if (signal?.aborted) {
+            writeJsonAtomic(dir, FILES.cancel, { id });
+            return fail("Cancelled while waiting for the advisor. Its answer stays in the side pane.");
+          }
+          const response = tryReadJson<AdvisorResponse>(dir, FILES.response);
+          if (response?.id === id) {
+            if (response.error) return fail(`Advisor error (${response.model}): ${response.error}`);
+            // Commit only now: a failed call must not skip transcript or rounds.
+            round = roundNumber;
+            nextFresh = false;
+            lastEntryId = endId;
+            updateStatus(ctx);
+            const seconds = Math.round(response.durationMs / 1000);
+            const tokens = response.usage.input + response.usage.output + response.usage.cacheRead;
+            const header = `[Advisor R${roundNumber} · ${response.model} · ${seconds}s · ${tokens} tokens]`;
+            const steering = response.steering.length
+              ? `\n\nThe user steered the advisor in its pane:\n${response.steering.map((text) => `- ${text}`).join("\n")}`
+              : "";
+            return {
+              content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}` }],
+              details: { round: roundNumber, model: response.model, usage: response.usage, durationMs: response.durationMs },
+            };
+          }
+          const elapsed = Date.now() - started;
+          if (elapsed - lastBeat >= 2_000) {
+            lastBeat = elapsed;
+            if (!paneAlive()) {
+              pane = undefined;
+              updateStatus(ctx);
+              return fail("The advisor pane closed before it answered.");
+            }
+            const accepted = tryReadJson<{ id: string }>(dir, FILES.accepted)?.id === id;
+            onUpdate?.({
+              content: [{ type: "text", text: `Advisor R${roundNumber} ${accepted ? "thinking" : "queued"} · ${Math.round(elapsed / 1000)}s` }],
+              details: {},
+            });
+          }
+          await delay(POLL_MS);
+        }
+        return fail("The advisor did not answer within 10 minutes. Its pane stays open.");
       } catch (error) {
         updateStatus(ctx);
-        return fail(`Cannot start the advisor pane: ${errorMessage(error)}`);
+        return fail(`Advisor failed: ${errorMessage(error)}`);
+      } finally {
+        busy = false;
       }
-
-      const dir = ensureBridge();
-      const fresh = nextFresh || params.new_topic === true;
-      round = fresh ? 1 : round + 1;
-      nextFresh = false;
-      updateStatus(ctx);
-      const { id, body } = JSON.parse(buildRequest(ctx, question, params.hint_files ?? [], fresh)) as { id: string; body: string };
-      removeFile(dir, FILES.response);
-      writeJsonAtomic(dir, FILES.request, {
-        id, round, fresh, model, body, createdAt: Date.now(),
-      } satisfies AdvisorRequest);
-
-      const started = Date.now();
-      let lastBeat = 0;
-      while (Date.now() - started < RESPONSE_TIMEOUT_MS) {
-        if (signal?.aborted) return fail("Cancelled while waiting for the advisor. Its answer stays in the side pane.");
-        let response: AdvisorResponse | undefined;
-        try {
-          response = readJson<AdvisorResponse>(dir, FILES.response);
-        } catch {
-          response = undefined;
-        }
-        if (response?.id === id) {
-          if (response.error) return fail(`Advisor error (${response.model}): ${response.error}`);
-          const seconds = Math.round(response.durationMs / 1000);
-          const tokens = response.usage.input + response.usage.output + response.usage.cacheRead;
-          const header = `[Advisor R${round} · ${response.model} · ${seconds}s · ${tokens} tokens]`;
-          const steering = response.steering.length
-            ? `\n\nThe user steered the advisor in its pane:\n${response.steering.map((text) => `- ${text}`).join("\n")}`
-            : "";
-          return {
-            content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}` }],
-            details: { round, model: response.model, usage: response.usage, durationMs: response.durationMs },
-          };
-        }
-        const elapsed = Date.now() - started;
-        if (elapsed - lastBeat >= 2_000) {
-          lastBeat = elapsed;
-          if (!paneAlive()) {
-            pane = undefined;
-            updateStatus(ctx);
-            return fail("The advisor pane closed before it answered.");
-          }
-          const accepted = readJson<{ id: string }>(dir, FILES.accepted)?.id === id;
-          onUpdate?.({
-            content: [{ type: "text", text: `Advisor R${round} ${accepted ? "thinking" : "queued"} · ${Math.round(elapsed / 1000)}s` }],
-            details: {},
-          });
-        }
-        await delay(POLL_MS);
-      }
-      return fail("The advisor did not answer within 10 minutes. Its pane stays open.");
     },
   });
 
@@ -528,6 +650,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     config = loadConfig();
+    pruneStaleBridges();
     syncTools();
     updateStatus(ctx);
   });
@@ -539,6 +662,12 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   pi.on("agent_start", () => {
     callsThisRun = 0;
+  });
+
+  // Rewinding the transcript makes the advisor's later rounds stale.
+  pi.on("session_tree", () => {
+    nextFresh = true;
+    lastEntryId = undefined;
   });
 
   pi.on("agent_settled", (event, ctx) => {

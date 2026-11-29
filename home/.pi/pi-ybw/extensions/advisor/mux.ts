@@ -1,5 +1,7 @@
 import type { ExecResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { shellQuote } from "./bridge.ts";
+
 const MUX_TIMEOUT_MS = 10_000;
 
 /** A terminal multiplexer that can open the advisor pane beside the executor. */
@@ -67,9 +69,9 @@ export async function openPane(
     const id = pane?.pane_id;
     if (typeof id !== "string" || !id) throw new Error("herdr pane split returned no pane_id");
 
-    // The script path has no shell metacharacters (see bridgeDir); exec makes
-    // the pane close when the advisor exits.
-    const run = await pi.exec(host.command, ["pane", "run", id, `exec ${launchScript}`], { cwd, timeout: MUX_TIMEOUT_MS });
+    // exec makes the pane close when the advisor exits. Quote the path: TMPDIR
+    // may contain spaces.
+    const run = await pi.exec(host.command, ["pane", "run", id, `exec ${shellQuote(launchScript)}`], { cwd, timeout: MUX_TIMEOUT_MS });
     if (run.code !== 0) {
       await closePane(pi, host, { provider: "herdr", id }, cwd);
       throw new Error(`herdr pane run failed: ${failure(run)}`);

@@ -4,14 +4,16 @@ import { join } from "node:path";
 import { extractTextContent } from "../shared/transcript.ts";
 
 // Bridge files shared by the executor and the advisor pane. The executor owns
-// request.json and launch.sh; the advisor owns ready.json, accepted.json, and
-// response.json. Only one request is outstanding at a time.
+// request.json, cancel.json, and launch.sh; the advisor owns ready.json,
+// accepted.json, and response.json. Only one request is outstanding at a time.
 export const FILES = {
   ready: "ready.json",
   request: "request.json",
   accepted: "accepted.json",
   response: "response.json",
+  cancel: "cancel.json",
   launch: "launch.sh",
+  launchPid: "launch.pid",
 } as const;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -40,6 +42,10 @@ export type AdvisorResponse = {
   completedAt: number;
 };
 
+export function emptyUsage(): AdvisorUsage {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+}
+
 export function writeJsonAtomic(dir: string, name: string, value: unknown): void {
   const path = join(dir, name);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -58,6 +64,15 @@ export function readJson<T>(dir: string, name: string): T | undefined {
   return JSON.parse(text) as T;
 }
 
+/** Read a bridge file, treating a half-written or unreadable file as absent. */
+export function tryReadJson<T>(dir: string, name: string): T | undefined {
+  try {
+    return readJson<T>(dir, name);
+  } catch {
+    return undefined;
+  }
+}
+
 export function removeFile(dir: string, name: string): void {
   rmSync(join(dir, name), { force: true });
 }
@@ -71,14 +86,23 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+/** Quote one word for POSIX sh. */
+export function shellQuote(word: string): string {
+  return `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * The first line of every advisor request. The closing bracket matters: without
+ * it, "request 7-1" would also match "request 7-10".
+ */
+export function requestMarker(id: string): string {
+  return `[Advisor request ${id}]`;
+}
+
 /** Array.prototype.findLastIndex without the ES2023 lib. */
 export function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): number {
   for (let index = items.length - 1; index >= 0; index -= 1) if (predicate(items[index]!)) return index;
   return -1;
-}
-
-export function requestMarker(id: string): string {
-  return `[Advisor request ${id}`;
 }
 
 type LooseMessage = {
@@ -148,23 +172,27 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
   return kept.join("\n\n");
 }
 
+export function requestIndex(entries: readonly LooseEntry[], id: string): number {
+  const marker = requestMarker(id);
+  return findLastIndex(entries, (entry) => {
+    const message = entry.message as LooseMessage | undefined;
+    return entry.type === "message" && message?.role === "user" && extractTextContent(message.content).startsWith(marker);
+  });
+}
+
 export type AdvisorOutcome = Omit<AdvisorResponse, "id" | "durationMs" | "completedAt">;
 
 /**
  * Read the advisor's answer to request `id` from its session branch. Returns
- * undefined while the answer is incomplete: the user aborted the turn or it
- * produced no text, so the user can steer and the next clean answer counts.
+ * undefined while the answer is incomplete: the user aborted the turn, so the
+ * user can steer and the next clean answer counts.
  */
 export function collectOutcome(entries: readonly LooseEntry[], id: string): AdvisorOutcome | undefined {
-  const marker = requestMarker(id);
-  const start = findLastIndex(entries, (entry) => {
-    const message = entry.message as LooseMessage | undefined;
-    return entry.type === "message" && message?.role === "user" && extractTextContent(message.content).startsWith(marker);
-  });
+  const start = requestIndex(entries, id);
   if (start === -1) return undefined;
 
   const steering: string[] = [];
-  const usage: AdvisorUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  const usage = emptyUsage();
   let last: LooseMessage | undefined;
   for (const entry of entries.slice(start + 1)) {
     if (entry.type !== "message" || !entry.message) continue;
@@ -188,5 +216,12 @@ export function collectOutcome(entries: readonly LooseEntry[], id: string): Advi
     return { error: last.errorMessage || "the advisor model returned an error", steering, model, usage };
   }
   const reply = extractTextContent(last.content);
-  return reply ? { reply, steering, model, usage } : undefined;
+  if (reply) return { reply, steering, model, usage };
+  // A finished turn with no text would otherwise leave the executor waiting.
+  return {
+    error: last.stopReason === "length"
+      ? "the advisor hit its output limit before answering"
+      : "the advisor finished without an answer",
+    steering, model, usage,
+  };
 }
