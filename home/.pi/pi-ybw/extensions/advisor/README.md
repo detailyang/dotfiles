@@ -34,10 +34,12 @@ after two fix rounds the loop stops. Obvious destructive commands are refused,
 but the command list comes from a model: always read it before approving it.
 Reviews do not count toward `maxCalls`.
 
-The pane opens without focus on the first call and stays open between calls. To
-take over, focus the pane, press `Esc`, and type: the next complete answer goes
-back to the Executor with your steering listed. Closing the pane is safe; the next
-call reopens it. Quitting or replacing the Executor session closes it.
+The Executor footer does not show an Advisor status; the mode and model stay in
+`/advisor` and in the advisor pane's own footer. The pane opens without focus on
+the first call and stays open between calls. To take over, focus the pane, press `Esc`, and type: the next
+complete answer goes back to the Executor with your steering listed. Closing the
+pane is safe; the next call reopens it. Quitting or replacing the Executor
+session closes it.
 
 The pane starts with project trust off and with context files, skills, prompt
 templates, and other extensions disabled, so it does not load project

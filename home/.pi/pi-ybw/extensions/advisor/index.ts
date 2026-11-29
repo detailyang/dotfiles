@@ -448,13 +448,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   const modelLabel = () => (config.provider && config.modelId ? `${config.provider}/${config.modelId}` : "current model");
 
-  // The executor footer only shows active work. Mode, model, and thinking live
-  // in the /advisor menu and the advisor pane's own footer; a persistent
-  // "Advisor (on): provider/model [thinking]" line was noise.
-  const clearStatus = (ctx: ExtensionContext) => {
-    ctx.ui.setStatus(STATUS_KEY, undefined);
-  };
-
   const syncTools = () => {
     const active = pi.getActiveTools();
     const has = active.includes(TOOL_NAME);
@@ -462,10 +455,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     if (mode === "off" && has) pi.setActiveTools(active.filter((name) => name !== TOOL_NAME));
   };
 
-  const setMode = (next: AdvisorMode, ctx: ExtensionContext) => {
+  const setMode = (next: AdvisorMode) => {
     mode = next;
     syncTools();
-    clearStatus(ctx);
   };
 
   const resolveModel = (ctx: ExtensionContext) => {
@@ -670,7 +662,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   const exchange = async (
     ctx: ExtensionContext,
     build: (id: string) => string,
-    label: string,
   ): Promise<AdvisorResponse | undefined> => {
     const dir = bridgeDir;
     const resolved = resolveModel(ctx);
@@ -682,7 +673,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       writeJsonAtomic(dir, FILES.request, {
         id, round, fresh: false, model: resolved.request, body: build(id), createdAt: Date.now(),
       } satisfies AdvisorRequest);
-      ctx.ui.setStatus(STATUS_KEY, `Advisor · ${label}`);
 
       const started = Date.now();
       let lastCheck = 0;
@@ -690,7 +680,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         const response = tryReadJson<AdvisorResponse>(dir, FILES.response);
         if (response?.id === id) {
           clearRequest(dir, id);
-          clearStatus(ctx);
           return response;
         }
         const elapsed = Date.now() - started;
@@ -698,15 +687,12 @@ function registerExecutorRole(pi: ExtensionAPI): void {
           lastCheck = elapsed;
           if (!paneAlive()) {
             cancelRequest(dir, id);
-            clearStatus(ctx);
             return undefined;
           }
-          ctx.ui.setStatus(STATUS_KEY, `Advisor · ${label} · ${Math.round(elapsed / 1_000)}s`);
         }
         await delay(POLL_MS);
       }
       cancelRequest(dir, id);
-      clearStatus(ctx);
       return undefined;
     } finally {
       releaseBridge();
@@ -793,7 +779,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       }
       reviewStage = "checks";
       reviewFiles = [...changedPaths];
-      const response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles), "planning checks");
+      const response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles));
       if (!response || response.error) {
         finishReview();
         ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
@@ -827,7 +813,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     }
 
     if (reviewStage === "verdict") {
-      const response = await exchange(ctx, (id) => verdictBody(ctx, id, reviewFiles, reviewChecks), "reviewing");
+      const response = await exchange(ctx, (id) => verdictBody(ctx, id, reviewFiles, reviewChecks));
       if (!response || response.error) {
         finishReview();
         ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
@@ -907,7 +893,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       try {
         if (!paneAlive()) {
           await shutdownPane();
-          ctx.ui.setStatus(STATUS_KEY, "Advisor · starting pane");
           onUpdate?.({ content: [{ type: "text", text: "Starting the advisor pane…" }], details: {} });
           await startPane(ctx, advisorModel, signal);
         }
@@ -923,7 +908,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         outstanding = { dir, id };
         // Count the call only once it is on the wire, so a failed start is free.
         callsThisRun += 1;
-        clearStatus(ctx);
 
         const started = Date.now();
         let lastBeat = 0;
@@ -942,7 +926,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
             round = roundNumber;
             nextFresh = false;
             lastEntryId = endId;
-            clearStatus(ctx);
             const seconds = Math.round(response.durationMs / 1000);
             const tokens = response.usage.input + response.usage.output + response.usage.cacheRead;
             const header = `[Advisor R${roundNumber} · ${response.model} · ${seconds}s · ${tokens} tokens]`;
@@ -961,7 +944,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
               cancelRequest(dir, id);
               outstanding = undefined;
               pane = undefined;
-              clearStatus(ctx);
               return fail("The advisor pane closed before it answered.");
             }
             const accepted = tryReadJson<{ id: string }>(dir, FILES.accepted)?.id === id;
@@ -977,7 +959,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         return fail(`The advisor did not answer within ${config.timeoutSeconds}s. Its pane stays open.`);
       } catch (error) {
         if (outstanding) cancelRequest(outstanding.dir, outstanding.id);
-        clearStatus(ctx);
         return fail(`Advisor failed: ${errorMessage(error)}`);
       } finally {
         releaseBridge();
@@ -1002,7 +983,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     if (!thinking) return;
     config = { ...config, provider: model.provider, modelId: model.id, thinking };
     saveConfig(config);
-    clearStatus(ctx);
     ctx.ui.notify(`Advisor model: ${picked} [${thinking}]. It applies to the next question.`, "info");
   };
 
@@ -1037,7 +1017,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     }
     config = { ...config, [field.key]: parsed };
     saveConfig(config);
-    clearStatus(ctx);
     ctx.ui.notify(`${field.label}: ${parsed}.`, "info");
   };
 
@@ -1048,7 +1027,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       if (direct === "on" || direct === "off" || direct === "once") {
         // "once" used to disarm after one run; it now means on, because a task
         // spans many runs and the user expects the advisor to stay.
-        setMode(direct === "off" ? "off" : "on", ctx);
+        setMode(direct === "off" ? "off" : "on");
         if (direct === "once") {
           ctx.ui.notify("Once mode was removed. The advisor stays on until you turn it off.", "info");
         } else {
@@ -1067,7 +1046,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       const choices = Object.values(items).filter((label) => label !== items.close || pane);
       const choice = await ctx.ui.select(`Advisor is ${mode} · ${modelLabel()} [${config.thinking}]`, choices);
       if (choice === items.on || choice === items.off) {
-        setMode(choice === items.on ? "on" : "off", ctx);
+        setMode(choice === items.on ? "on" : "off");
       } else if (choice === items.model) {
         await configure(ctx);
       } else if (choice === items.ratio) {
@@ -1076,7 +1055,6 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         await editLimits(ctx);
       } else if (choice === items.close) {
         await shutdownPane();
-        clearStatus(ctx);
       }
     },
   });
@@ -1084,7 +1062,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   pi.registerCommand("ask", {
     description: "Ask the agent to consult the advisor: /ask <question>",
     handler: async (args, ctx) => {
-      if (mode === "off") setMode("on", ctx);
+      if (mode === "off") setMode("on");
       const question = args.trim();
       if (!question) {
         ctx.ui.notify("Advisor armed for the next run.", "info");
@@ -1098,16 +1076,15 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   pi.registerShortcut("alt+a", {
     description: "Toggle the advisor on or off",
     handler: (ctx) => {
-      setMode(mode === "off" ? "on" : "off", ctx);
+      setMode(mode === "off" ? "on" : "off");
       ctx.ui.notify(`Advisor: ${mode}.`, "info");
     },
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", () => {
     config = loadConfig();
     pruneStaleBridges();
     syncTools();
-    clearStatus(ctx);
   });
 
   // /reload and other tool resets must not expose the tool while off.

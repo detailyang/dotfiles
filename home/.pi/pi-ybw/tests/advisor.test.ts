@@ -319,12 +319,12 @@ test("/ask keeps the advisor on across runs until it is turned off", async () =>
   const h = executorHarness();
   await h.emit("session_start");
   assert.deepEqual(h.active(), ["read", "bash"]);
-  assert.equal(h.statuses.at(-1), undefined);
+  assert.equal(h.statuses.length, 0, "the executor does not use the footer");
 
   await h.command("ask", "should I split this module?");
   assert.ok(h.active().includes("ask_advisor"));
   assert.match(h.sent[0]!, /should I split this module\?[\s\S]*ask_advisor/);
-  assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high]");
+  assert.equal(h.statuses.length, 0, "mode changes do not write the footer");
 
   // A task spans many runs; the advisor must survive each settled run.
   await h.emit("agent_settled");
@@ -383,7 +383,7 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
     const second = await tool.execute("t2", { question: "and now?" }, undefined, undefined, h.ctx);
     assert.match(second.content[0].text, /answer to R2: no context/, "later rounds send only new entries");
     assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1, "the pane is reused");
-    assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high] · R2");
+    assert.equal(h.statuses.length, 0, "the executor never writes an Advisor footer line");
 
     // Fill the per-run budget regardless of its configured size.
     let answered = 2;
