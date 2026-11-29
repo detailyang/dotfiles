@@ -61,8 +61,8 @@ patterns. Write detection follows flags, redirects, `sh -c`, and
 warning, and reported to the advisor. The list still comes from a model, so
 always read it before approving it. Reviews do not count toward `maxCalls`.
 
-The Executor footer does not show an Advisor status; the mode and model stay in
-`/advisor` and in the advisor pane's own footer. The pane opens without focus on
+Neither footer shows an Advisor status line; the mode and model stay in
+`/advisor`, and the pane footer shows the model. The pane opens without focus on
 the first call and stays open between calls. To take over, focus the pane, press `Esc`, and type: the next
 complete answer goes back to the Executor with your steering listed. Closing the
 pane is safe; the next call reopens it. Quitting or replacing the Executor
