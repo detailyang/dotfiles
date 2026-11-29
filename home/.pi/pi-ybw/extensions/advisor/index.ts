@@ -57,8 +57,6 @@ const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push
 const STALE_BRIDGE_MS = 60_000;
 const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
-/** Used when the user has no global SYSTEM.md, so a trusted project cannot supply one. */
-const ADVISOR_BASE_PROMPT = "You are Pi running as the Advisor. Follow the role instructions appended to this system prompt.\n";
 
 export type AdvisorMode = "off" | "on";
 export type AdvisorLimits = {
@@ -196,8 +194,6 @@ export function buildLaunchScript(options: {
   promptFile: string;
   /** Follow the Executor's trust decision so pi does not warn about an untrusted pane. */
   projectTrusted: boolean;
-  /** Pin the global system prompt so a trusted project cannot replace it with .pi/SYSTEM.md. */
-  systemPromptFile?: string;
 }): string {
   const argv = [
     process.execPath, process.argv[1] ?? "pi",
@@ -205,12 +201,15 @@ export function buildLaunchScript(options: {
     // Context files, skills, prompt templates, and other extensions stay off:
     // the advisor must not inherit project instructions or hooks.
     options.projectTrusted ? "--approve" : "--no-approve", "-nc", "-ns", "-np",
-    ...(options.systemPromptFile ? ["--system-prompt", options.systemPromptFile] : []),
+    // Pin the whole system prompt to the advisor role: without --system-prompt,
+    // pi's default prompt applies and a trusted project's .pi/SYSTEM.md can be
+    // discovered instead.
+    "--system-prompt", options.promptFile,
     "--provider", options.model.provider, "--model", options.model.modelId, "--thinking", options.model.thinking,
     // The advisor model is expensive: it plans and decides, the executor runs
     // every tool and reports the evidence back.
     "--no-tools",
-    "-ne", "-e", ENTRY_FILE, "--append-system-prompt", options.promptFile,
+    "-ne", "-e", ENTRY_FILE,
   ];
   return [
     "#!/bin/sh",
@@ -630,24 +629,12 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       removeFile(dir, name);
     }
     const launch = join(dir, FILES.launch);
-    // Always pin the system prompt: without --system-prompt, a trusted project's
-    // .pi/SYSTEM.md would be discovered and injected into the advisor.
-    const systemPromptFile = join(dir, "system-prompt.md");
-    const globalSystemPrompt = join(getAgentDir(), "SYSTEM.md");
-    let basePrompt = ADVISOR_BASE_PROMPT;
-    try {
-      if (existsSync(globalSystemPrompt)) basePrompt = readFileSync(globalSystemPrompt, "utf8");
-    } catch {
-      // Fall back to the minimal advisor base prompt.
-    }
-    writeFileSync(systemPromptFile, basePrompt, { mode: 0o600 });
     writeFileSync(launch, buildLaunchScript({
       bridgeDir: dir,
       cwd: ctx.cwd,
       model,
       promptFile: join(dir, "advisor-prompt.md"),
       projectTrusted: ctx.isProjectTrusted(),
-      systemPromptFile,
     }), { mode: 0o700 });
 
     let opened: MuxPane;

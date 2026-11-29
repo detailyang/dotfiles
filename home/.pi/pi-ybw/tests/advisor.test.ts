@@ -177,7 +177,7 @@ test("launch script inherits trust, gives the advisor no tools, and quotes every
     model: { provider: "p", modelId: "big", thinking: "high" } as const,
   };
   const script = advisor.buildLaunchScript({
-    ...base, projectTrusted: true, systemPromptFile: "/tmp/pi-agent/SYSTEM.md",
+    ...base, projectTrusted: true,
   });
   assert.match(script, /^#!\/bin\/sh\n/);
   assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
@@ -185,10 +185,11 @@ test("launch script inherits trust, gives the advisor no tools, and quotes every
   for (const flag of [
     "'--no-session'", "'--no-tools'",
     "'--approve'", "'-nc'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
-    "'--system-prompt' '/tmp/pi-agent/SYSTEM.md'",
+    "'--system-prompt' '/tmp/pi-advisor-1-ab/advisor-prompt.md'",
   ]) {
     assert.ok(script.includes(flag), flag);
   }
+  assert.doesNotMatch(script, /--append-system-prompt/);
   assert.doesNotMatch(script, /--no-approve/);
   assert.doesNotMatch(script, /'--tools'/, "the advisor gets no tools, not even read-only ones");
   assert.doesNotMatch(script, /--no-mcp|--exclude-tools/, "no unsupported or redundant flags");
@@ -197,7 +198,8 @@ test("launch script inherits trust, gives the advisor no tools, and quotes every
 
   const untrusted = advisor.buildLaunchScript({ ...base, projectTrusted: false });
   assert.ok(untrusted.includes("'--no-approve'"));
-  assert.doesNotMatch(untrusted, /--approve|--system-prompt/);
+  assert.doesNotMatch(untrusted, /--approve/);
+  assert.ok(untrusted.includes("'--system-prompt'"), "the advisor role is pinned regardless of project trust");
 });
 
 test("mux host prefers the terminal named by TERM_PROGRAM", () => {
@@ -452,8 +454,9 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
     assert.match(first.content[0].text, /^\[Advisor R1 · p\/big · 2s · 120 tokens\]\n\nanswer to R1: saw context/);
     const script = readFileSync(join(bridgeDir()!, "launch.sh"), "utf8");
     assert.match(script, /'--model' 'big'/);
-    assert.match(script, /'--system-prompt' '.*\/system-prompt\.md'/);
-    assert.match(readFileSync(join(bridgeDir()!, "system-prompt.md"), "utf8"), /Advisor/, "a base prompt is pinned even without a global SYSTEM.md");
+    assert.match(script, /'--system-prompt' '.*\/advisor-prompt\.md'/);
+    assert.match(readFileSync(join(bridgeDir()!, "advisor-prompt.md"), "utf8"), /Advisor role/);
+    assert.equal(existsSync(join(bridgeDir()!, "system-prompt.md")), false, "no generic base prompt is written");
 
     const second = await tool.execute("t2", { question: "and now?" }, undefined, undefined, h.ctx);
     assert.match(second.content[0].text, /answer to R2: no context/, "later rounds send only new entries");

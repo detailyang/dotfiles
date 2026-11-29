@@ -60,10 +60,10 @@ pane is safe; the next call reopens it. Quitting or replacing the Executor
 session closes it.
 
 The pane follows the Executor's project trust decision but starts with context
-files, skills, prompt templates, and other extensions disabled. Its system prompt
-is always pinned: a copy of `~/.pi/agent/SYSTEM.md` when it exists, otherwise a
-minimal advisor prompt. A trusted project's `.pi/SYSTEM.md` is therefore never
-loaded. Missing credentials are reported before a pane is opened.
+files, skills, prompt templates, and other extensions disabled. Its whole system
+prompt is `advisor-prompt.md`: the global `~/.pi/agent/SYSTEM.md` and a trusted
+project's `.pi/SYSTEM.md` are never loaded. Missing credentials are reported
+before a pane is opened.
 The Advisor starts with `--no-tools`, and its extension blocks any tool call.
 It sees the Executor transcript and the evidence the Executor sends; requests go
 to the provider you selected, which may differ from the Executor's provider.
