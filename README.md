@@ -26,6 +26,8 @@ pi install "$(pwd)/home/.pi/pi-ybw"
 ```
 
 `/help` lists commands; `/diff-view` configures diff display.
+The [footer](home/.pi/pi-ybw/extensions/footer/README.md) adapts to phone and
+desktop widths; `/footer` restores Pi's default.
 [`/gsc`](home/.pi/pi-ybw/extensions/gsc/README.md)
 guides you through GSC data and business context, then prioritizes SEO content work.
 [`/continue 2h`](home/.pi/pi-ybw/extensions/continue/README.md) sends `continue`
