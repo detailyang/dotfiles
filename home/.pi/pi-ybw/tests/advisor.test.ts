@@ -666,7 +666,7 @@ test("advisor role aborts its turn when the executor cancels", async () => {
     bridge.writeJsonAtomic(dir, "cancel.json", { id: "r-3" });
     await waitFor(() => (h.aborts() > 0 ? true : undefined));
     assert.equal(bridge.readJson(dir, "response.json"), undefined);
-    assert.ok(h.statuses.some((text) => text?.includes("cancelled")));
+    assert.equal(h.statuses.length, 0, "the advisor pane writes no footer status");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
