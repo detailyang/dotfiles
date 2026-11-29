@@ -10,7 +10,7 @@ dotfiles (main)                                          opus xhigh · 42%
 The left group shows the current directory name, then the Git branch in
 parentheses. The full path, parent directories, and upstream divergence counts
 are intentionally hidden. The right group shows extension
-statuses, model, thinking level, a context meter with percentage, and the latest
+statuses, model name (falling back to the model ID), thinking level, a context meter with percentage, and the latest
 prompt cache-hit rate.
 
 As the terminal narrows, fields drop in this order: statuses move to a second

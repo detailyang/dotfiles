@@ -11,7 +11,7 @@ function setup(mode = "tui") {
   Object.assign(harness.ctx, {
     mode,
     cwd: tmpdir(),
-    model: { provider: "magpie", id: "group/opus", reasoning: true },
+    model: { provider: "magpie", id: "group/opus", name: "Opus 4.5", reasoning: true },
     getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000, percent: 25 }),
   });
   harness.ctx.ui.setFooter = (factory: any) => installs.push(factory);
@@ -37,7 +37,7 @@ test("installs a footer that renders the session snapshot in the TUI", async (t)
   t.after(() => footer.dispose());
   const [line] = footer.render(100);
   assert.ok(line.startsWith(`${basename(tmpdir())} `), line);
-  assert.match(line, /first line {2}second {2}group\/opus high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
+  assert.match(line, /first line {2}second {2}Opus 4\.5 high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
   assert.equal(line.length, 100);
 });
 
