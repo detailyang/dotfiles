@@ -139,7 +139,7 @@ test("thinking levels follow the model's capabilities", () => {
   assert.equal(advisor.clampThinking({ provider: "p", id: "x" }, "high"), "off");
 });
 
-test("launch script inherits trust but restricts the advisor to read-only tools and quotes every word", () => {
+test("launch script inherits trust, gives the advisor no tools, and quotes every word", () => {
   const base = {
     bridgeDir: "/tmp/pi-advisor-1-ab", cwd: "/work/it's", promptFile: "/tmp/pi-advisor-1-ab/advisor-prompt.md",
     model: { provider: "p", modelId: "big", thinking: "high" } as const,
@@ -151,13 +151,14 @@ test("launch script inherits trust but restricts the advisor to read-only tools 
   assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
   assert.match(script, /PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE='\/tmp\/pi-advisor-1-ab'/);
   for (const flag of [
-    "'--no-session'", "'--tools' 'read,grep,find,ls'",
+    "'--no-session'", "'--no-tools'",
     "'--approve'", "'-nc'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
     "'--system-prompt' '/tmp/pi-agent/SYSTEM.md'",
   ]) {
     assert.ok(script.includes(flag), flag);
   }
   assert.doesNotMatch(script, /--no-approve/);
+  assert.doesNotMatch(script, /'--tools'/, "the advisor gets no tools, not even read-only ones");
   assert.doesNotMatch(script, /--no-mcp|--exclude-tools/, "no unsupported or redundant flags");
   assert.match(script, /printf '%s' "\$\$" > "\$PI_ADVISOR_BRIDGE\/launch\.pid"/);
   assert.match(script, /\nexec '/);
@@ -498,7 +499,9 @@ test("advisor role accepts a request, sends it, and answers on settle", async ()
     await h.emitted("session_start");
     assert.ok(existsSync(join(dir, "ready.json")));
     assert.ok(existsSync(join(dir, "heartbeat")), "heartbeat for liveness checks");
-    assert.deepEqual(h.active(), ["read"], "only read-only tools stay active");
+    assert.deepEqual(h.active(), [], "the advisor plans; it runs no tools");
+    const [blocked] = await h.emitted("tool_call", { toolName: "read", input: { path: "a.ts" } });
+    assert.equal(blocked?.block, true, "even read is blocked");
 
     bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-1"));
     await waitFor(() => (h.sent.length > 0 ? true : undefined));
@@ -514,6 +517,8 @@ test("advisor role accepts a request, sends it, and answers on settle", async ()
     await h.emitted("session_shutdown");
     assert.equal(existsSync(join(dir, "ready.json")), false);
   } finally {
+    // Stop the role's timers even when an assertion fails, or node never exits.
+    await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -610,6 +615,30 @@ test("parallel ask_advisor calls share the bridge without clobbering", async () 
     assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1);
   } finally {
     clearInterval(responder);
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("ask_advisor sends the executor's evidence and asks for a report back", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  const fake = startFakeAdvisor(h, 0, () => "**Decision:** use B.\n**Plan:**\n1. edit a.ts\n**Report back:** test output");
+  try {
+    const tool = h.tools.get("ask_advisor");
+    assert.ok(tool.parameters.properties.evidence, "the executor can pass evidence");
+    assert.equal(tool.parameters.properties.hint_files, undefined, "the advisor cannot read hinted files");
+    const result = await tool.execute("e1", {
+      question: "A or B?", evidence: "src/a.ts:10-12\nfunction add(a, b) { return a - b }",
+    }, undefined, undefined, h.ctx);
+    assert.equal(result.isError, undefined);
+    assert.match(fake.bodies[0]!, /## Evidence from the executor\n\nsrc\/a\.ts:10-12\nfunction add/);
+    assert.ok(fake.bodies[0]!.indexOf("## Evidence") < fake.bodies[0]!.indexOf("## Question"));
+    assert.match(result.content[0].text, /use B/);
+    assert.match(result.content[0].text, /call ask_advisor again with the results in `evidence`/);
+  } finally {
+    fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });
   }
 });

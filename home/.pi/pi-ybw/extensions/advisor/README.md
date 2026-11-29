@@ -1,8 +1,10 @@
 # Advisor
 
-Pairs the working agent (the Executor) with a read-only Advisor in a right-hand
-Herdr or Rex pane. The Advisor runs a model you choose, sees the Executor's recent
-session, and can only `read`, `grep`, `find`, and `ls`.
+Pairs the working agent (the Executor) with an Advisor in a right-hand Herdr or
+Rex pane. The Advisor runs a stronger model you choose, keeps one long-running
+conversation, and sees the Executor's recent session. It runs no tools: it makes
+the decision and writes the plan, and the Executor gathers evidence, implements,
+and reports back.
 
 | Input | Effect |
 | --- | --- |
@@ -15,6 +17,17 @@ The mode always starts `off` and the `ask_advisor` tool exists only while the
 Advisor is on. `/ask` turns it on and leaves it on: a task spans many runs, so the
 Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are capped
 (8 by default), so leaving it on does not allow unbounded calls in one turn.
+
+## Consulting loop
+
+1. The Executor calls `ask_advisor` at a key decision or when stuck. It puts the
+   code excerpts (`path:line`), exact errors, and command output in `evidence`.
+2. The Advisor replies with a **Decision**, a **Plan** the Executor can carry out
+   alone, and what to **Report back**. If evidence is missing, it names the file,
+   pattern, or command to collect instead of guessing.
+3. The Executor carries out the plan, then calls `ask_advisor` again with the
+   results in `evidence`. Later rounds send only the transcript since the last
+   answer, so the Advisor's conversation keeps the context.
 
 ## Final review
 
@@ -47,9 +60,9 @@ The pane follows the Executor's project trust decision but starts with context
 files, skills, prompt templates, and other extensions disabled. Its system prompt
 is pinned to `~/.pi/agent/SYSTEM.md`, so it does not load project instructions or
 hooks. Missing credentials are reported before a pane is opened.
-The Advisor sees the Executor transcript and can read any file your user can
-read; requests go to the provider you selected, which may differ from the
-Executor's provider.
+The Advisor starts with `--no-tools`, and its extension blocks any tool call.
+It sees the Executor transcript and the evidence the Executor sends; requests go
+to the provider you selected, which may differ from the Executor's provider.
 
 `~/.pi/agent/advisor.json` stores the chosen model, thinking level, pane width,
 and limits:

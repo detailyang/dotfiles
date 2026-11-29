@@ -35,7 +35,6 @@ import { extractTextContent } from "../shared/transcript.ts";
 import { closePane, openPane, resolveMuxHost, type MuxHost, type MuxPane } from "./mux.ts";
 
 export const TOOL_NAME = "ask_advisor";
-export const ADVISOR_TOOLS = ["read", "grep", "find", "ls"];
 const STATUS_KEY = "advisor";
 const READY_TIMEOUT_MS = 20_000;
 const POLL_MS = 250;
@@ -54,6 +53,7 @@ const REVIEW_FIX_PREFIX = "The advisor reviewed your finished work and rejected 
 /** Acceptance commands come from a model, so refuse anything that writes or deploys. */
 const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push|reset\s+--hard|clean\s+-[a-z]*f)|drop\s+(table|database)|truncate\s+table|npm\s+publish|docker\s+(rm|system\s+prune)|kubectl\s+(delete|apply)|terraform\s+(apply|destroy))\b/i;
 const STALE_BRIDGE_MS = 60_000;
+const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
 export type AdvisorMode = "off" | "on";
@@ -209,11 +209,13 @@ export function buildLaunchScript(options: {
     process.execPath, process.argv[1] ?? "pi",
     "--no-session", "--offline", "--name", "Advisor",
     // Context files, skills, prompt templates, and other extensions stay off:
-    // the advisor is read-only and must not inherit project instructions or hooks.
+    // the advisor must not inherit project instructions or hooks.
     options.projectTrusted ? "--approve" : "--no-approve", "-nc", "-ns", "-np",
     ...(options.systemPromptFile ? ["--system-prompt", options.systemPromptFile] : []),
     "--provider", options.model.provider, "--model", options.model.modelId, "--thinking", options.model.thinking,
-    "--tools", ADVISOR_TOOLS.join(","),
+    // The advisor model is expensive: it plans and decides, the executor runs
+    // every tool and reports the evidence back.
+    "--no-tools",
     "-ne", "-e", ENTRY_FILE, "--append-system-prompt", options.promptFile,
   ];
   return [
@@ -394,13 +396,13 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
 
   pi.on("session_start", (_event, ctx) => {
     ctxRef = ctx;
-    // Defense in depth: the launch flags already restrict tools.
-    pi.setActiveTools(pi.getActiveTools().filter((name) => ADVISOR_TOOLS.includes(name)));
+    // Defense in depth: the launch flags already disable every tool.
+    pi.setActiveTools([]);
     if (!bridgeDir) {
       ctx.ui.notify("Advisor role started without PI_ADVISOR_BRIDGE.", "error");
       return;
     }
-    ctx.ui.setStatus(STATUS_KEY, "Advisor · read-only · waiting");
+    ctx.ui.setStatus(STATUS_KEY, "Advisor · no tools · waiting");
     // The heartbeat lets the executor tell a live pane from a reused pid.
     touchHeartbeat();
     beat ??= setInterval(touchHeartbeat, HEARTBEAT_MS);
@@ -408,11 +410,10 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
     timer ??= setInterval(() => void poll().catch(() => undefined), POLL_MS);
   });
 
-  pi.on("tool_call", (event) => {
-    const name = (event as { toolName?: string }).toolName ?? "";
-    if (!ADVISOR_TOOLS.includes(name)) return { block: true, reason: "The advisor pane is read-only." };
-    return undefined;
-  });
+  pi.on("tool_call", () => ({
+    block: true,
+    reason: "The advisor runs no tools. Ask the executor for the evidence in your plan.",
+  }));
 
   // A new topic hides earlier rounds from the model without losing the scrollback.
   pi.on("context", (event) => {
@@ -446,7 +447,7 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
       id: pending.id, ...outcome, durationMs: Date.now() - startedAt, completedAt: Date.now(),
     };
     writeJsonAtomic(bridgeDir, FILES.response, response);
-    ctx.ui.setStatus(STATUS_KEY, `Advisor · read-only · sent R${pending.round}`);
+    ctx.ui.setStatus(STATUS_KEY, `Advisor · sent R${pending.round}`);
     pending = undefined;
   });
 
@@ -915,7 +916,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   const buildRequest = (
     ctx: ExtensionContext,
     question: string,
-    hintFiles: string[],
+    evidence: string,
     fresh: boolean,
     roundNumber: number,
   ): { id: string; body: string; endId: string | undefined } => {
@@ -929,7 +930,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const sections = [
       `${requestMarker(id)} · R${roundNumber}${fresh ? " · new topic" : ""}`,
       transcript ? `## ${fresh ? "Executor session so far" : "Executor progress since your last answer"}\n\n${transcript}` : "",
-      hintFiles.length ? `## Files the executor suggests reading\n\n${hintFiles.map((file) => `- ${file}`).join("\n")}` : "",
+      evidence ? `## Evidence from the executor\n\n${clip(evidence, config.contextChars)}` : "",
       `## Question\n\n${question}`,
     ];
     return { id, body: sections.filter(Boolean).join("\n\n"), endId: branch.at(-1)?.id };
@@ -939,16 +940,19 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     name: TOOL_NAME,
     label: "Ask Advisor",
     description:
-      "Ask a read-only advisor running a stronger model in a side pane. The advisor sees your recent session and can read files. Use it for plan review, hard debugging, or design decisions before costly or risky work.",
-    promptSnippet: "Consult the read-only advisor pane for plan review, debugging, or design decisions.",
+      "Ask an advisor running a stronger model in a side pane for a decision and a concrete plan. The advisor sees your recent session but runs no tools: you gather evidence, implement its plan, and report the results back.",
+    promptSnippet: "Get a decision and an implementation plan from the advisor; you run the tools and report back.",
     promptGuidelines: [
-      "Use ask_advisor before risky or hard-to-reverse changes, when stuck after two failed attempts, or when the user asked to consult the advisor.",
-      "Ask one specific question per call; state what you tried and what you need decided. The advisor already sees your session.",
-      "ask_advisor is capped per run. Treat its answer as advice: verify it against the code, and never run commands from its reply without user approval.",
+      "Use ask_advisor for key decisions before risky or hard-to-reverse changes, when stuck after two failed attempts, or when the user asked to consult the advisor.",
+      "The advisor cannot read files or run commands. Put the code excerpts (path:line), exact errors, and command output it needs in `evidence`; it already sees your session.",
+      "Ask one specific question per call. Carry out the advisor's plan yourself, then call ask_advisor again with the results in `evidence` so it can make the next decision.",
+      "ask_advisor is capped per run. Verify its plan against the code, and never run destructive commands from its reply without user approval.",
     ],
     parameters: Type.Object({
       question: Type.String({ description: "The specific question or decision for the advisor." }),
-      hint_files: Type.Optional(Type.Array(Type.String(), { description: "Paths the advisor should read first." })),
+      evidence: Type.Optional(Type.String({
+        description: "Code excerpts with path:line, exact errors, and command output the advisor needs, or the results of its last plan.",
+      })),
       new_topic: Type.Optional(Type.Boolean({ description: "Drop earlier advisor rounds and start a new topic." })),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -989,7 +993,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         const dir = ensureBridge();
         const fresh = nextFresh || params.new_topic === true;
         const roundNumber = fresh ? 1 : round + 1;
-        const { id, body, endId } = buildRequest(ctx, question, params.hint_files ?? [], fresh, roundNumber);
+        const { id, body, endId } = buildRequest(ctx, question, params.evidence?.trim() ?? "", fresh, roundNumber);
         removeFile(dir, FILES.response);
         writeJsonAtomic(dir, FILES.request, {
           id, round: roundNumber, fresh, model: advisorModel, body, createdAt: Date.now(),
@@ -1022,7 +1026,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
               ? `\n\nThe user steered the advisor in its pane:\n${response.steering.map((text) => `- ${text}`).join("\n")}`
               : "";
             return {
-              content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}` }],
+              content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}${REPORT_BACK}` }],
               details: { round: roundNumber, model: response.model, usage: response.usage, durationMs: response.durationMs },
             };
           }
