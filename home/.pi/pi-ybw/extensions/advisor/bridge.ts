@@ -167,15 +167,24 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
     }
   }
 
-  const pinnedBudget = Math.floor(maxChars * 0.4);
+  // Reserve room for the newest step, but keep most of a 2k user task; 40% of
+  // a 2k context was too little for the task that was just truncated to fit it.
+  const pinnedBudget = Math.min(
+    Math.max(1_800, Math.floor(maxChars * 0.4)),
+    Math.max(0, maxChars - 200),
+  );
   const pinned = new Set<number>();
   const head: string[] = [];
   let headSize = 0;
   blocks.forEach((block, index) => {
-    if (!block.pin || headSize + block.text.length > pinnedBudget) return;
-    head.push(block.text);
+    if (!block.pin) return;
+    const text = block.text.length <= pinnedBudget
+      ? block.text
+      : `${block.text.slice(0, Math.max(0, pinnedBudget - 1))}…`;
+    if (headSize + text.length > pinnedBudget) return;
+    head.push(text);
     pinned.add(index);
-    headSize += block.text.length + 2;
+    headSize += text.length + 2;
   });
 
   const tail: string[] = [];
