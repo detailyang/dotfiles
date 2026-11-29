@@ -196,12 +196,13 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
 export type ReviewPlan = { commands: string[]; verdict?: "pass" | "fail" };
 
 /**
- * Read the acceptance checks from a review-plan reply: the first fenced block,
- * one command per line, with `$ ` prompts and comments stripped.
+ * Read the acceptance checks from a review-plan reply: the first fenced `sh`
+ * block, one command per line, with `$ ` prompts and comments stripped. Only
+ * shell fences count, so an expected-output block is not mistaken for commands.
  */
 export function parseReviewPlan(reply: string): ReviewPlan {
   const commands: string[] = [];
-  for (const fence of reply.matchAll(/```(?:sh|bash|shell|zsh|console)?\s*\n([\s\S]*?)```/g)) {
+  for (const fence of reply.matchAll(/```(?:sh|bash|shell|zsh)\b[^\n]*\n([\s\S]*?)```/g)) {
     for (const line of fence[1]!.split("\n")) {
       const command = line.trim().replace(/^\$\s+/, "");
       if (!command || command.startsWith("#") || command.length > 500) continue;
@@ -255,19 +256,22 @@ export function collectOutcome(entries: readonly LooseEntry[], id: string): Advi
       usage.cost += message.usage?.cost?.total ?? 0;
     }
   }
-  if (!last || last.stopReason === "aborted") return undefined;
+  if (!last) return undefined;
 
   const model = `${last.provider ?? "?"}/${last.model ?? "?"}`;
-  if (last.stopReason === "error") {
+  // Only a cleanly stopped turn is an answer. `toolUse` means the pane is still
+  // mid-turn, and `aborted`/`pending`/`deferred` mean the human may steer.
+  const stopReason = last.stopReason ?? "stop";
+  if (stopReason === "length") {
+    return { error: "the advisor hit its output limit before answering", steering, model, usage };
+  }
+  if (stopReason === "error") {
     return { error: last.errorMessage || "the advisor model returned an error", steering, model, usage };
   }
+  if (stopReason !== "stop") return undefined;
+
   const reply = extractTextContent(last.content);
   if (reply) return { reply, steering, model, usage };
   // A finished turn with no text would otherwise leave the executor waiting.
-  return {
-    error: last.stopReason === "length"
-      ? "the advisor hit its output limit before answering"
-      : "the advisor finished without an answer",
-    steering, model, usage,
-  };
+  return { error: "the advisor finished without an answer", steering, model, usage };
 }
