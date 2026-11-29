@@ -45,14 +45,14 @@ test("config persists settings but never the mode", () => {
     thinking: "bogus", splitRatio: 5, maxCalls: 0, timeoutSeconds: 10, queueWaitSeconds: 601, contextChars: "x",
   }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
-    thinking: "high", splitRatio: 0.4, maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
+    thinking: "high", splitRatio: 0.4, maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
   });
 
   // A legacy file without limits keeps the defaults.
   writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big" }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
     provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
-    maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
+    maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
   });
 });
 
@@ -483,6 +483,7 @@ test("parallel ask_advisor calls share the bridge without clobbering", async () 
     return call ? call[4]!.replace(/^exec '?/, "").replace(/\/launch\.sh'?$/, "") : undefined;
   };
   const answered = new Set<string>();
+  const bodies: string[] = [];
   const responder = setInterval(() => {
     const dir = bridgeDir();
     if (!dir) return;
@@ -493,6 +494,7 @@ test("parallel ask_advisor calls share the bridge without clobbering", async () 
     const request = bridge.tryReadJson<any>(dir, "request.json");
     if (!request || answered.has(request.id)) return;
     answered.add(request.id);
+    bodies.push(request.body);
     bridge.writeJsonAtomic(dir, "response.json", {
       id: request.id, reply: `answered ${request.id} R${request.round}`, steering: [], model: "p/big",
       usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
@@ -542,7 +544,7 @@ test("advisor role hides earlier rounds after a new topic", async () => {
 
 const CONFIG_BASE = {
   provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
-  maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
+  maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
 };
 
 function startFakeAdvisor(
@@ -556,6 +558,7 @@ function startFakeAdvisor(
     return call ? call[4]!.replace(/^exec '?/, "").replace(/\/launch\.sh'?$/, "") : undefined;
   };
   const answered = new Set<string>();
+  const bodies: string[] = [];
   const timer = setInterval(() => {
     const dir = bridgeDir();
     if (!dir) return;
@@ -566,6 +569,7 @@ function startFakeAdvisor(
     const request = bridge.tryReadJson<any>(dir, "request.json");
     if (!request || answered.has(request.id)) return;
     answered.add(request.id);
+    bodies.push(request.body);
     const write = () => bridge.writeJsonAtomic(dir, "response.json", {
       id: request.id, reply: reply ? reply(request) : `answer ${request.id}`, steering: [], model: "p/big",
       usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
@@ -575,6 +579,7 @@ function startFakeAdvisor(
   }, 20);
   return {
     child,
+    bodies,
     stop: () => {
       clearInterval(timer);
       child.kill("SIGTERM");
@@ -647,13 +652,18 @@ test("a changed run gets a final review, and PASS ends the task", async () => {
     request.body.includes("## Workspace changes") ? "VERDICT: PASS\n\nTask met; fix is complete." : "answer");
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
-    await h.emit("tool_call", { toolName: "edit" });
+    await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
+    await h.emit("tool_result", { toolName: "bash", input: { command: "pytest -q" }, isError: false, content: [{ type: "text", text: "3 passed" }] });
     await h.emit("agent_settled", { aborted: false });
 
     assert.equal(h.sent.length, 0, "PASS sends nothing back");
     assert.ok(h.notices.some((notice) => /review: PASS/.test(notice)), h.notices.join(" | "));
-    const review = h.execCalls.filter((args) => args[1] === "diff").length;
-    assert.ok(review > 0, "the review collected a diff");
+    const review = fake.bodies.find((body) => body.includes("· review]"));
+    assert.ok(review, "the advisor received a review request");
+    assert.match(review!, /## Files this run changed\n\n- src\/calc\.py/);
+    assert.match(review!, /Verification commands from this run[\s\S]*pytest -q[\s\S]*3 passed/);
+    assert.match(review!, /diff is evidence, not proof/);
+    assert.ok(h.execCalls.filter((args) => args[1] === "diff").length > 0, "the review collected a diff");
   } finally {
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });

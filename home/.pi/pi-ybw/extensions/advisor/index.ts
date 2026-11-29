@@ -72,7 +72,7 @@ const DEFAULT_CONFIG: AdvisorConfig = {
   thinking: "high",
   splitRatio: 0.4,
   maxCalls: 8,
-  timeoutSeconds: 600,
+  timeoutSeconds: 1_800,
   queueWaitSeconds: 120,
   contextChars: 24_000,
 };
@@ -396,6 +396,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let requestSeq = 0;
   let busy = false;
   let changedThisRun = false;
+  let changedPaths = new Set<string>();
+  let runVerifications: Array<{ command: string; isError: boolean; output: string }> = [];
   let reviewsThisRun = 0;
   let reviewFollowUp = false;
 
@@ -513,7 +515,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     return "";
   };
 
-  const readWorkspaceChanges = async (ctx: ExtensionContext): Promise<string> => {
+  /** Evidence from this run only: the files it touched, its commands, and a scoped diff. */
+  const collectEvidence = async (ctx: ExtensionContext): Promise<string> => {
     const git = async (args: string[]): Promise<string> => {
       try {
         const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout: 10_000 });
@@ -522,25 +525,41 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         return "";
       }
     };
-    const status = await git(["status", "--porcelain"]);
-    if (!status.trim()) return "";
-    let diff = await git(["diff", "HEAD"]);
-    if (!diff.trim()) diff = await git(["diff"]);
-    return [
-      `### Status\n\`\`\`\n${clip(status.trim(), 1_500)}\n\`\`\``,
+    const paths = [...changedPaths];
+    const status = await git(["status", "--porcelain", "--", ...paths]);
+    const scoped = paths.length > 0 ? ["--", ...paths] : [];
+    let diff = await git(["diff", "HEAD", ...scoped]);
+    if (!diff.trim()) diff = await git(["diff", ...scoped]);
+
+    const files = paths.length > 0
+      ? `## Files this run changed\n\n${paths.slice(0, 30).map((path) => `- ${path}`).join("\n")}`
+      : "";
+    const verification = runVerifications.length > 0
+      ? [
+          "## Verification commands from this run",
+          "",
+          ...runVerifications.slice(-6).map((entry) =>
+            `$ ${clip(entry.command, 300)}${entry.isError ? "  (failed)" : ""}\n\`\`\`\n${clip(entry.output, 600)}\n\`\`\``),
+        ].join("\n")
+      : "";
+    const workspace = [
+      status.trim() ? `### Status\n\`\`\`\n${clip(status.trim(), 1_200)}\n\`\`\`` : "",
       diff.trim() ? `### Diff\n\`\`\`diff\n${clip(diff.trim(), MAX_DIFF_CHARS)}\n\`\`\`` : "",
     ].filter(Boolean).join("\n\n");
+
+    return [files, verification, workspace ? `## Workspace changes\n\n${workspace}` : ""]
+      .filter(Boolean).join("\n\n");
   };
 
-  const reviewBody = (ctx: ExtensionContext, id: string, changes: string): string => {
+  const reviewBody = (ctx: ExtensionContext, id: string, evidence: string): string => {
     const task = lastMessageText(ctx, "user") || "(the session has no user message)";
     const summary = lastMessageText(ctx, "assistant") || "(no summary)";
     return [
       `${requestMarker(id)} · review]`,
       `## Task\n\n${clip(task, 3_000)}`,
       `## Executor's final summary\n\n${clip(summary, 2_000)}`,
-      `## Workspace changes\n\n${changes}`,
-      `## Your job\n\nJudge whether this work satisfies the task. Reply on the first line with exactly \`VERDICT: PASS\` or \`VERDICT: FAIL\`, then list concrete issues as file:line with the required fix. PASS only when the task is met and no required part is missing or unverified. Ignore style preferences.`,
+      evidence,
+      `## Your job\n\nJudge whether this work satisfies the task. Reply on the first line with exactly \`VERDICT: PASS\` or \`VERDICT: FAIL\`, then list concrete issues as file:line with the required fix. PASS only when the task is met and no required part is missing or unverified. The diff is evidence, not proof: read the changed files, and check that a verification command actually exercises the requirement. Untracked files may be missing from the diff. Ignore style preferences.`,
     ].join("\n\n");
   };
 
@@ -565,8 +584,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   const runFinalReview = async (ctx: ExtensionContext) => {
     const resolved = resolveModel(ctx);
     if (!bridgeDir || !resolved || !paneAlive()) return;
-    const changes = await readWorkspaceChanges(ctx);
-    if (!changes) return;
+    const evidence = await collectEvidence(ctx);
+    if (!evidence) return;
 
     const dir = bridgeDir;
     const id = `${process.pid}-${++requestSeq}`;
@@ -574,7 +593,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     removeFile(dir, FILES.response);
     removeFile(dir, FILES.cancel);
     writeJsonAtomic(dir, FILES.request, {
-      id, round, fresh: false, model: resolved.request, body: reviewBody(ctx, id, changes), createdAt: Date.now(),
+      id, round, fresh: false, model: resolved.request, body: reviewBody(ctx, id, evidence), createdAt: Date.now(),
     } satisfies AdvisorRequest);
     ctx.ui.setStatus(STATUS_KEY, "Advisor · reviewing");
     const response = await waitForReview(dir, id, ctx);
@@ -888,13 +907,29 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   pi.on("agent_start", () => {
     callsThisRun = 0;
     changedThisRun = false;
+    changedPaths = new Set();
+    runVerifications = [];
     // A run started by a rejected review shares its budget with the run it fixes.
     if (reviewFollowUp) reviewFollowUp = false;
     else reviewsThisRun = 0;
   });
 
   pi.on("tool_call", (event) => {
-    if (EDIT_TOOLS.has((event as { toolName?: string }).toolName ?? "")) changedThisRun = true;
+    const tool = event as { toolName?: string; input?: { path?: unknown } };
+    if (!EDIT_TOOLS.has(tool.toolName ?? "")) return;
+    changedThisRun = true;
+    const path = tool.input?.path;
+    if (typeof path === "string" && path) changedPaths.add(path);
+  });
+
+  pi.on("tool_result", (event) => {
+    const tool = event as { toolName?: string; input?: { command?: unknown }; isError?: boolean; content?: unknown };
+    if (tool.toolName !== "bash" || typeof tool.input?.command !== "string") return;
+    runVerifications.push({
+      command: tool.input.command,
+      isError: tool.isError === true,
+      output: extractTextContent(tool.content),
+    });
   });
 
   pi.on("agent_settled", async (event, ctx) => {

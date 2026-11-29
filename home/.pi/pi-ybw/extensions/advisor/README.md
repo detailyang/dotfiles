@@ -20,8 +20,9 @@ Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are cappe
 
 When the advisor is on, its pane is open, and a run edited files, the advisor
 audits the finished work as soon as the agent stops. It receives the last request,
-the agent's final summary, and `git status` / `git diff`, and must start its reply
-with `VERDICT: PASS` or `VERDICT: FAIL`.
+the agent's final summary, the files that run changed, that run's bash commands and
+outputs, and a diff scoped to those files. It must start its reply with
+`VERDICT: PASS` or `VERDICT: FAIL`.
 
 - `PASS` ends the task.
 - `FAIL` sends the issues back to the agent as a follow-up. One more review is
@@ -46,7 +47,7 @@ and limits:
 | `thinking` | `high` | model-supported levels |
 | `splitRatio` | `0.4` | 0.2–0.8 |
 | `maxCalls` | `8` | 1–20 |
-| `timeoutSeconds` | `600` | 30–3600 |
+| `timeoutSeconds` | `1800` | 30–3600 |
 | `queueWaitSeconds` | `120` | 0–600 |
 | `contextChars` | `24000` | 2000–50000 |
 
