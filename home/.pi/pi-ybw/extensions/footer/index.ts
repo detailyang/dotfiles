@@ -58,7 +58,7 @@ export default function footer(pi: ExtensionAPI) {
     const thinking = ctx.model?.reasoning ? pi.getThinkingLevel() : undefined;
     snapshot = {
       dir: basename(cwd) || cwd,
-      model: ctx.model?.id,
+      model: ctx.model?.name?.trim() || ctx.model?.id,
       thinking: thinking === "off" ? undefined : thinking,
       context: usage ? { tokens: usage.tokens, window: usage.contextWindow } : undefined,
       cacheHit: cacheHitRate(ctx),
