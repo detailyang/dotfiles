@@ -32,21 +32,44 @@ import { closePane, openPane, resolveMuxHost, type MuxHost, type MuxPane } from 
 
 export const TOOL_NAME = "ask_advisor";
 export const ADVISOR_TOOLS = ["read", "grep", "find", "ls"];
-export const MAX_CALLS_PER_RUN = 5;
 const STATUS_KEY = "advisor";
 const READY_TIMEOUT_MS = 20_000;
-const RESPONSE_TIMEOUT_MS = 10 * 60_000;
 const POLL_MS = 250;
-const FIRST_ROUND_CHARS = 12_000;
-const LATER_ROUND_CHARS = 6_000;
+const HEARTBEAT_MS = 2_000;
+const HEARTBEAT_STALE_MS = 8_000;
 const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
 const STALE_BRIDGE_MS = 60_000;
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
 export type AdvisorMode = "off" | "once" | "on";
-export type AdvisorConfig = { provider?: string; modelId?: string; thinking: ThinkingLevel; splitRatio: number };
+export type AdvisorLimits = {
+  maxCalls: number;
+  timeoutSeconds: number;
+  queueWaitSeconds: number;
+  contextChars: number;
+};
+export type AdvisorConfig = AdvisorLimits & {
+  provider?: string;
+  modelId?: string;
+  thinking: ThinkingLevel;
+  splitRatio: number;
+};
 
-const DEFAULT_CONFIG: AdvisorConfig = { thinking: "high", splitRatio: 0.4 };
+export const LIMIT_RANGES = {
+  maxCalls: [1, 20],
+  timeoutSeconds: [30, 3_600],
+  queueWaitSeconds: [0, 600],
+  contextChars: [2_000, 50_000],
+} as const;
+
+const DEFAULT_CONFIG: AdvisorConfig = {
+  thinking: "high",
+  splitRatio: 0.4,
+  maxCalls: 5,
+  timeoutSeconds: 600,
+  queueWaitSeconds: 30,
+  contextChars: 12_000,
+};
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -76,16 +99,36 @@ export function loadConfig(path = configPath()): AdvisorConfig {
   if (typeof raw.splitRatio === "number" && raw.splitRatio >= 0.2 && raw.splitRatio <= 0.8) {
     config.splitRatio = raw.splitRatio;
   }
+  for (const key of Object.keys(LIMIT_RANGES) as Array<keyof AdvisorLimits>) {
+    const [min, max] = LIMIT_RANGES[key];
+    const value = raw[key];
+    if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) {
+      config[key] = value;
+    }
+  }
   return config;
 }
 
-/** Persist only model, thinking, and split ratio. The mode always starts at off. */
+/** Persist model, thinking, split ratio, and limits. The mode always starts at off. */
 export function saveConfig(config: AdvisorConfig, path = configPath()): void {
-  const { provider, modelId, thinking, splitRatio } = config;
+  const { provider, modelId, thinking, splitRatio, maxCalls, timeoutSeconds, queueWaitSeconds, contextChars } = config;
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ provider, modelId, thinking, splitRatio }, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify({
+    provider, modelId, thinking, splitRatio, maxCalls, timeoutSeconds, queueWaitSeconds, contextChars,
+  }, null, 2)}\n`);
   renameSync(tmp, path);
+}
+
+/** The advisor is alive only while its ready file matches and its heartbeat is fresh. */
+export function paneHealthy(dir: string, pid: number, now = Date.now()): boolean {
+  const ready = tryReadJson<ReadyInfo>(dir, FILES.ready);
+  if (ready?.pid !== pid || !isProcessAlive(pid)) return false;
+  try {
+    return now - statSync(join(dir, FILES.heartbeat)).mtimeMs < HEARTBEAT_STALE_MS;
+  } catch {
+    return false;
+  }
 }
 
 type ModelLike = { provider: string; id: string; reasoning?: boolean; thinkingLevelMap?: Record<string, unknown> };
@@ -181,11 +224,21 @@ export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
 export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
   let ctxRef: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let beat: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let pending: AdvisorRequest | undefined;
   let freshMarker: string | undefined;
   let startedAt = Date.now();
   let lastSeenId: string | undefined;
+
+  const touchHeartbeat = () => {
+    if (!bridgeDir) return;
+    try {
+      writeFileSync(join(bridgeDir, FILES.heartbeat), "");
+    } catch {
+      // The executor removed the directory; the next poll notices.
+    }
+  };
 
   const respondError = (request: AdvisorRequest, message: string) => {
     writeJsonAtomic(bridgeDir, FILES.response, {
@@ -266,6 +319,9 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
       return;
     }
     ctx.ui.setStatus(STATUS_KEY, "Advisor · read-only · waiting");
+    // The heartbeat lets the executor tell a live pane from a reused pid.
+    touchHeartbeat();
+    beat ??= setInterval(touchHeartbeat, HEARTBEAT_MS);
     writeJsonAtomic(bridgeDir, FILES.ready, { pid: process.pid, startedAt: Date.now() } satisfies ReadyInfo);
     timer ??= setInterval(() => void poll().catch(() => undefined), POLL_MS);
   });
@@ -311,7 +367,9 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
 
   pi.on("session_shutdown", () => {
     if (timer) clearInterval(timer);
+    if (beat) clearInterval(beat);
     timer = undefined;
+    beat = undefined;
     if (bridgeDir) removeFile(bridgeDir, FILES.ready);
   });
 }
@@ -356,19 +414,18 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     updateStatus(ctx);
   };
 
-  const resolveModel = (ctx: ExtensionContext): AdvisorModel | undefined => {
+  const resolveModel = (ctx: ExtensionContext) => {
     const model = config.provider && config.modelId
       ? ctx.modelRegistry.find(config.provider, config.modelId)
       : ctx.model;
     if (!model) return undefined;
-    return { provider: model.provider, modelId: model.id, thinking: clampThinking(model, config.thinking) };
+    const request: AdvisorModel = {
+      provider: model.provider, modelId: model.id, thinking: clampThinking(model, config.thinking),
+    };
+    return { model, request };
   };
 
-  const paneAlive = (): boolean => {
-    if (!pane || !bridgeDir) return false;
-    const ready = tryReadJson<ReadyInfo>(bridgeDir, FILES.ready);
-    return ready?.pid === pane.pid && isProcessAlive(pane.pid);
-  };
+  const paneAlive = (): boolean => (pane && bridgeDir ? paneHealthy(bridgeDir, pane.pid) : false);
 
   const ensureBridge = (): string => {
     if (!bridgeDir) {
@@ -396,7 +453,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const host = resolveMuxHost(process.env);
     if ("error" in host) throw new Error(host.error);
     const dir = ensureBridge();
-    for (const name of [FILES.ready, FILES.request, FILES.accepted, FILES.response, FILES.cancel, FILES.launchPid]) {
+    for (const name of [FILES.ready, FILES.heartbeat, FILES.request, FILES.accepted, FILES.response, FILES.cancel, FILES.launchPid]) {
       removeFile(dir, name);
     }
     const launch = join(dir, FILES.launch);
@@ -411,7 +468,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       if (signal?.aborted) break;
       pid ??= readLaunchPid(dir);
       const ready = tryReadJson<ReadyInfo>(dir, FILES.ready);
-      if (ready && isProcessAlive(ready.pid)) {
+      if (ready && paneHealthy(dir, ready.pid)) {
         pane = { host, pane: opened, pid: ready.pid, cwd: ctx.cwd };
         round = 0;
         nextFresh = true;
@@ -444,8 +501,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const branch = ctx.sessionManager.getBranch() as Array<{ type: string; id?: string }>;
     const found = !fresh && lastEntryId ? branch.findIndex((entry) => entry.id === lastEntryId) : -1;
     const sinceIndex = found >= 0 ? found + 1 : 0;
-    const transcript = renderTranscript(branch.slice(sinceIndex) as never,
-      fresh ? FIRST_ROUND_CHARS : LATER_ROUND_CHARS, TOOL_NAME);
+    const budget = fresh ? config.contextChars : Math.max(2_000, Math.round(config.contextChars / 2));
+    const transcript = renderTranscript(branch.slice(sinceIndex) as never, budget, TOOL_NAME);
 
     const id = `${process.pid}-${++requestSeq}`;
     const sections = [
@@ -466,7 +523,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Use ask_advisor before risky or hard-to-reverse changes, when stuck after two failed attempts, or when the user asked to consult the advisor.",
       "Ask one specific question per call; state what you tried and what you need decided. The advisor already sees your session.",
-      `ask_advisor allows at most ${MAX_CALLS_PER_RUN} calls per run. Treat its answer as advice: verify it against the code.`,
+      "ask_advisor is capped per run. Treat its answer as advice: verify it against the code.",
     ],
     parameters: Type.Object({
       question: Type.String({ description: "The specific question or decision for the advisor." }),
@@ -476,18 +533,30 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true });
       if (mode === "off") return fail("The advisor is off. The user can enable it with /advisor.");
-      if (callsThisRun >= MAX_CALLS_PER_RUN) {
-        return fail(`Advisor limit reached: ${MAX_CALLS_PER_RUN} calls in this run. Continue without the advisor.`);
+      if (callsThisRun >= config.maxCalls) {
+        return fail(`Advisor limit reached: ${config.maxCalls} calls in this run. Continue without the advisor.`);
       }
       const question = params.question.trim();
       if (!question) return fail("question is required.");
-      const model = resolveModel(ctx);
-      if (!model) return fail(`Advisor model ${modelLabel()} is not available. Choose another with /advisor.`);
+      const resolved = resolveModel(ctx);
+      if (!resolved) return fail(`Advisor model ${modelLabel()} is not available. Choose another with /advisor.`);
+      const { model, request: advisorModel } = resolved;
+
+      // Fail fast on missing credentials: the pane would otherwise retry and
+      // surface a provider error minutes later.
+      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+      if (!auth.ok) {
+        return fail(`No credentials for ${model.provider}. Run /login ${model.provider} or choose another model with /advisor.`);
+      }
 
       // Pi may run tool calls in parallel, but the bridge carries one request at
       // a time. Queue here instead of clobbering request.json.
+      const queueDeadline = Date.now() + config.queueWaitSeconds * 1_000;
       while (busy) {
         if (signal?.aborted) return fail("Cancelled while waiting for the advisor.");
+        if (Date.now() >= queueDeadline) {
+          return fail("Another advisor call is still running. Ask again after it answers.");
+        }
         await delay(50);
       }
       busy = true;
@@ -495,7 +564,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         if (!paneAlive()) {
           await shutdownPane();
           onUpdate?.({ content: [{ type: "text", text: "Starting the advisor pane…" }], details: {} });
-          await startPane(ctx, model, signal);
+          await startPane(ctx, advisorModel, signal);
         }
 
         const dir = ensureBridge();
@@ -505,7 +574,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         removeFile(dir, FILES.response);
         removeFile(dir, FILES.cancel);
         writeJsonAtomic(dir, FILES.request, {
-          id, round: roundNumber, fresh, model, body, createdAt: Date.now(),
+          id, round: roundNumber, fresh, model: advisorModel, body, createdAt: Date.now(),
         } satisfies AdvisorRequest);
         // Count the call only once it is on the wire, so a failed start is free.
         callsThisRun += 1;
@@ -513,7 +582,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
         const started = Date.now();
         let lastBeat = 0;
-        while (Date.now() - started < RESPONSE_TIMEOUT_MS) {
+        while (Date.now() - started < config.timeoutSeconds * 1_000) {
           if (signal?.aborted) {
             writeJsonAtomic(dir, FILES.cancel, { id });
             return fail("Cancelled while waiting for the advisor. Its answer stays in the side pane.");
@@ -553,7 +622,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
           }
           await delay(POLL_MS);
         }
-        return fail("The advisor did not answer within 10 minutes. Its pane stays open.");
+        return fail(`The advisor did not answer within ${config.timeoutSeconds}s. Its pane stays open.`);
       } catch (error) {
         updateStatus(ctx);
         return fail(`Advisor failed: ${errorMessage(error)}`);
@@ -593,6 +662,32 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     ctx.ui.notify(`Advisor pane width: ${picked}. It applies when the pane opens next.`, "info");
   };
 
+  const limitFields: ReadonlyArray<{ key: keyof AdvisorLimits; label: string }> = [
+    { key: "maxCalls", label: "Calls per run" },
+    { key: "timeoutSeconds", label: "Answer timeout (seconds)" },
+    { key: "queueWaitSeconds", label: "Queue wait (seconds)" },
+    { key: "contextChars", label: "Context size (chars)" },
+  ];
+
+  const editLimits = async (ctx: ExtensionContext) => {
+    const labels = limitFields.map((field) => `${field.label}: ${config[field.key]}`);
+    const picked = await ctx.ui.select("Advisor limits", labels);
+    const field = limitFields[labels.indexOf(picked ?? "")];
+    if (!field) return;
+    const [min, max] = LIMIT_RANGES[field.key];
+    const value = await ctx.ui.input(`${field.label} (${min}-${max})`, String(config[field.key]));
+    if (value === undefined) return;
+    const parsed = Number.parseInt(value.trim(), 10);
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+      ctx.ui.notify(`${field.label} must be between ${min} and ${max}.`, "error");
+      return;
+    }
+    config = { ...config, [field.key]: parsed };
+    saveConfig(config);
+    updateStatus(ctx);
+    ctx.ui.notify(`${field.label}: ${parsed}.`, "info");
+  };
+
   pi.registerCommand("advisor", {
     description: "Turn the advisor on or off, choose its model, or close its pane",
     handler: async (args, ctx) => {
@@ -608,6 +703,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         off: "Off — remove the ask_advisor tool",
         model: "Configure Model & Thinking",
         ratio: "Pane width",
+        limits: "Limits",
         close: "Close advisor pane",
       };
       const choices = Object.values(items).filter((label) => label !== items.close || pane);
@@ -619,6 +715,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         await configure(ctx);
       } else if (choice === items.ratio) {
         await pickRatio(ctx);
+      } else if (choice === items.limits) {
+        await editLimits(ctx);
       } else if (choice === items.close) {
         await shutdownPane();
         updateStatus(ctx);

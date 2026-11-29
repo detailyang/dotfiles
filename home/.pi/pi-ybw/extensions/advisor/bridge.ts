@@ -12,6 +12,7 @@ export const FILES = {
   accepted: "accepted.json",
   response: "response.json",
   cancel: "cancel.json",
+  heartbeat: "heartbeat",
   launch: "launch.sh",
   launchPid: "launch.pid",
 } as const;

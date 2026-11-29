@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,12 +31,68 @@ function assistant(text: string, extra: Record<string, unknown> = {}) {
   };
 }
 
-test("config persists model, thinking, and ratio but never the mode", () => {
-  advisor.saveConfig({ provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5, mode: "on" } as never, CONFIG);
-  assert.deepEqual(JSON.parse(readFileSync(CONFIG, "utf8")), { provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5 });
-  assert.deepEqual(advisor.loadConfig(CONFIG), { provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5 });
-  writeFileSync(CONFIG, JSON.stringify({ thinking: "bogus", splitRatio: 5 }));
-  assert.deepEqual(advisor.loadConfig(CONFIG), { thinking: "high", splitRatio: 0.4 });
+test("config persists settings but never the mode", () => {
+  const saved = {
+    provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5,
+    maxCalls: 3, timeoutSeconds: 120, queueWaitSeconds: 5, contextChars: 8_000,
+  };
+  advisor.saveConfig({ ...saved, mode: "on" } as never, CONFIG);
+  assert.deepEqual(JSON.parse(readFileSync(CONFIG, "utf8")), saved);
+  assert.deepEqual(advisor.loadConfig(CONFIG), saved);
+
+  // Out-of-range limits and unknown thinking fall back to defaults.
+  writeFileSync(CONFIG, JSON.stringify({
+    thinking: "bogus", splitRatio: 5, maxCalls: 0, timeoutSeconds: 10, queueWaitSeconds: 601, contextChars: "x",
+  }));
+  assert.deepEqual(advisor.loadConfig(CONFIG), {
+    thinking: "high", splitRatio: 0.4, maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+  });
+
+  // A legacy file without limits keeps the defaults.
+  writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big" }));
+  assert.deepEqual(advisor.loadConfig(CONFIG), {
+    provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
+    maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+  });
+});
+
+test("a stale heartbeat marks the pane dead", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-health-"));
+  try {
+    bridge.writeJsonAtomic(dir, "ready.json", { pid: process.pid, startedAt: Date.now() });
+    writeFileSync(join(dir, "heartbeat"), "");
+    assert.equal(advisor.paneHealthy(dir, process.pid), true);
+
+    const old = new Date(Date.now() - 20_000);
+    utimesSync(join(dir, "heartbeat"), old, old);
+    assert.equal(advisor.paneHealthy(dir, process.pid), false, "stale heartbeat");
+
+    writeFileSync(join(dir, "heartbeat"), "");
+    assert.equal(advisor.paneHealthy(dir, process.pid + 1), false, "pid mismatch");
+
+    rmSync(join(dir, "heartbeat"));
+    assert.equal(advisor.paneHealthy(dir, process.pid), false, "missing heartbeat");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rex split passes the share and launch script as separate arguments", async () => {
+  const calls: string[][] = [];
+  const pi = {
+    exec: async (command: string, args: string[]) => {
+      calls.push([command, ...args]);
+      return { code: 0, stdout: JSON.stringify({ block_ids: ["b1"] }), stderr: "" };
+    },
+  };
+  const pane = await mux.openPane(
+    pi as never, { provider: "rex", command: "rex", sessionId: "s", blockId: "b0" }, "/w", 0.35, "/tmp/d/launch.sh",
+  );
+  assert.deepEqual(pane, { provider: "rex", id: "b1" });
+  assert.deepEqual(calls[0], [
+    "rex", "split", "-s", "s", "-b", "b0", "--split=right", "--ratio", "35", "-c", "/w",
+    "--label", "Advisor", "--focus=false", "--json", "--", "/tmp/d/launch.sh",
+  ]);
 });
 
 test("thinking levels follow the model's capabilities", () => {
@@ -136,7 +192,7 @@ test("transcript keeps the newest context and skips advisor tool traffic", () =>
   assert.match(bridge.renderTranscript(entries as never, 10_000, "ask_advisor"), /→ read \{"path":"a.ts"\}/);
 });
 
-function executorHarness() {
+function executorHarness(options: { authOk?: boolean } = {}) {
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
@@ -162,7 +218,11 @@ function executorHarness() {
     cwd: "/work", hasUI: true, model,
     isIdle: () => true,
     sessionManager: { getBranch: () => [user("fix the bug", "e1")] },
-    modelRegistry: { find: (provider: string, id: string) => (provider === "p" && id === "big" ? model : undefined), getAvailable: () => [model] },
+    modelRegistry: {
+      find: (provider: string, id: string) => (provider === "p" && id === "big" ? model : undefined),
+      getAvailable: () => [model],
+      getApiKeyAndHeaders: async () => ({ ok: options.authOk ?? true }),
+    },
     ui: { setStatus: (_key: string, text: string | undefined) => statuses.push(text), notify() {}, select: async () => undefined },
   };
   advisor.default(pi as never);
@@ -217,6 +277,7 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
   const responder = setInterval(() => {
     const dir = bridgeDir();
     if (!dir) return;
+    writeFileSync(join(dir, "heartbeat"), "");
     if (!existsSync(join(dir, "ready.json"))) bridge.writeJsonAtomic(dir, "ready.json", { pid: fakeAdvisor.pid, startedAt: Date.now() });
     const request = bridge.readJson<any>(dir, "request.json");
     if (!request || request.id === seen) return;
@@ -319,6 +380,7 @@ test("advisor role accepts a request, sends it, and answers on settle", async ()
   try {
     await h.emitted("session_start");
     assert.ok(existsSync(join(dir, "ready.json")));
+    assert.ok(existsSync(join(dir, "heartbeat")), "heartbeat for liveness checks");
     assert.deepEqual(h.active(), ["read"], "only read-only tools stay active");
 
     bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-1"));
@@ -386,6 +448,7 @@ test("parallel ask_advisor calls share the bridge without clobbering", async () 
   const responder = setInterval(() => {
     const dir = bridgeDir();
     if (!dir) return;
+    writeFileSync(join(dir, "heartbeat"), "");
     if (!existsSync(join(dir, "ready.json"))) {
       bridge.writeJsonAtomic(dir, "ready.json", { pid: fakeAdvisor.pid, startedAt: Date.now() });
     }
@@ -436,5 +499,98 @@ test("advisor role hides earlier rounds after a new topic", async () => {
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const CONFIG_BASE = {
+  provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
+  maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+};
+
+function startFakeAdvisor(h: ReturnType<typeof executorHarness>, replyDelayMs = 0) {
+  const child = spawn("sleep", ["60"], { stdio: "ignore" });
+  const bridgeDir = () => {
+    const call = h.execCalls.find((args) => args[2] === "run");
+    return call ? call[4]!.replace(/^exec '?/, "").replace(/\/launch\.sh'?$/, "") : undefined;
+  };
+  const answered = new Set<string>();
+  const timer = setInterval(() => {
+    const dir = bridgeDir();
+    if (!dir) return;
+    writeFileSync(join(dir, "heartbeat"), "");
+    if (!existsSync(join(dir, "ready.json"))) {
+      bridge.writeJsonAtomic(dir, "ready.json", { pid: child.pid, startedAt: Date.now() });
+    }
+    const request = bridge.tryReadJson<any>(dir, "request.json");
+    if (!request || answered.has(request.id)) return;
+    answered.add(request.id);
+    const write = () => bridge.writeJsonAtomic(dir, "response.json", {
+      id: request.id, reply: `answer ${request.id}`, steering: [], model: "p/big",
+      usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
+    });
+    if (replyDelayMs > 0) setTimeout(write, replyDelayMs);
+    else write();
+  }, 20);
+  return {
+    child,
+    stop: () => {
+      clearInterval(timer);
+      child.kill("SIGTERM");
+    },
+  };
+}
+
+test("missing credentials fail before the pane starts", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness({ authOk: false });
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  try {
+    const result = await h.tools.get("ask_advisor").execute("c1", { question: "q" }, undefined, undefined, h.ctx);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /No credentials for p/);
+    assert.equal(h.execCalls.length, 0, "no pane is opened without credentials");
+  } finally {
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("the per-run cap comes from config", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ ...CONFIG_BASE, maxCalls: 1 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  const fake = startFakeAdvisor(h);
+  try {
+    const tool = h.tools.get("ask_advisor");
+    const first = await tool.execute("a1", { question: "one" }, undefined, undefined, h.ctx);
+    assert.equal(first.isError, undefined);
+    const second = await tool.execute("a2", { question: "two" }, undefined, undefined, h.ctx);
+    assert.equal(second.isError, true);
+    assert.match(second.content[0].text, /limit reached: 1 calls/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a second call fails fast when the queue wait is zero", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ ...CONFIG_BASE, queueWaitSeconds: 0 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  const fake = startFakeAdvisor(h, 500);
+  try {
+    const tool = h.tools.get("ask_advisor");
+    const [first, second] = await Promise.all([
+      tool.execute("q1", { question: "one" }, undefined, undefined, h.ctx),
+      tool.execute("q2", { question: "two" }, undefined, undefined, h.ctx),
+    ]);
+    assert.equal(first.isError, undefined);
+    assert.equal(second.isError, true);
+    assert.match(second.content[0].text, /still running/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
   }
 });

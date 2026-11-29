@@ -7,13 +7,13 @@ session, and can only `read`, `grep`, `find`, and `ls`.
 | Input | Effect |
 | --- | --- |
 | `/ask <question>` | Enable the Advisor for one run and have the agent consult it. |
-| `/advisor` | Menu: on, once, off, model and thinking, pane width, close pane. |
+| `/advisor` | Menu: on, once, off, model and thinking, pane width, limits, close. |
 | `/advisor on\|once\|off` | Set the mode directly. |
 | `Alt+A` | Toggle on and off. |
 
 The mode always starts `off`; the `ask_advisor` tool exists only while the
-Advisor is on. `once` turns off after one completed run. The agent may call the
-Advisor at most 5 times per run.
+Advisor is on. `once` turns off after one completed run. Calls per run are capped
+(5 by default).
 
 The pane opens without focus on the first call and stays open between calls. To
 take over, focus the pane, press `Esc`, and type: the next complete answer goes
@@ -21,10 +21,29 @@ back to the Executor with your steering listed. Closing the pane is safe; the ne
 call reopens it. Quitting or replacing the Executor session closes it.
 
 The pane starts with project trust off and with skills, prompt templates, MCP,
-and other extensions disabled, so it cannot pick up project hooks.
+and other extensions disabled, so it cannot pick up project hooks. Missing
+credentials are reported before a pane is opened.
 
-`~/.pi/agent/advisor.json` stores `provider`, `modelId`, `thinking`, and
-`splitRatio`. Without a model it uses the Executor's current model.
+`~/.pi/agent/advisor.json` stores the chosen model, thinking level, pane width,
+and limits:
+
+| Key | Default | Range |
+| --- | --- | --- |
+| `provider`, `modelId` | Executor's model | — |
+| `thinking` | `high` | model-supported levels |
+| `splitRatio` | `0.4` | 0.2–0.8 |
+| `maxCalls` | `5` | 1–20 |
+| `timeoutSeconds` | `600` | 30–3600 |
+| `queueWaitSeconds` | `30` | 0–600 |
+| `contextChars` | `12000` | 2000–50000 |
+
+`/advisor` → Limits edits the numeric ones. The mode is never saved.
+
 Requests and answers pass through a private `mkdtemp` directory under `/tmp`,
 which is removed on exit; directories left by crashed executors are pruned at the
-next start.
+next start. The Advisor writes a heartbeat every two seconds, so a reused process
+id cannot make a dead pane look alive.
+
+Herdr is tested end to end. Rex support follows the documented CLI but is not
+verified: this repository cannot run the Rex terminal, so a Rex pane may outlive a
+killed Advisor until its process exits.
