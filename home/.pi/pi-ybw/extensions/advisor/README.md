@@ -33,10 +33,10 @@ and limits:
 | `provider`, `modelId` | Executor's model | — |
 | `thinking` | `high` | model-supported levels |
 | `splitRatio` | `0.4` | 0.2–0.8 |
-| `maxCalls` | `5` | 1–20 |
+| `maxCalls` | `8` | 1–20 |
 | `timeoutSeconds` | `600` | 30–3600 |
-| `queueWaitSeconds` | `30` | 0–600 |
-| `contextChars` | `12000` | 2000–50000 |
+| `queueWaitSeconds` | `120` | 0–600 |
+| `contextChars` | `24000` | 2000–50000 |
 
 `/advisor` → Limits edits the numeric ones. The mode is never saved.
 

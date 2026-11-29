@@ -65,10 +65,10 @@ export const LIMIT_RANGES = {
 const DEFAULT_CONFIG: AdvisorConfig = {
   thinking: "high",
   splitRatio: 0.4,
-  maxCalls: 5,
+  maxCalls: 8,
   timeoutSeconds: 600,
-  queueWaitSeconds: 30,
-  contextChars: 12_000,
+  queueWaitSeconds: 120,
+  contextChars: 24_000,
 };
 
 function delay(ms: number): Promise<void> {

@@ -45,14 +45,14 @@ test("config persists settings but never the mode", () => {
     thinking: "bogus", splitRatio: 5, maxCalls: 0, timeoutSeconds: 10, queueWaitSeconds: 601, contextChars: "x",
   }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
-    thinking: "high", splitRatio: 0.4, maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+    thinking: "high", splitRatio: 0.4, maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
   });
 
   // A legacy file without limits keeps the defaults.
   writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big" }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
     provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
-    maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+    maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
   });
 });
 
@@ -309,8 +309,15 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
     assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1, "the pane is reused");
     assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high] · R2");
 
-    for (let index = 0; index < 3; index += 1) await tool.execute(`t${index + 3}`, { question: "more" }, undefined, undefined, h.ctx);
-    const capped = await tool.execute("t6", { question: "again" }, undefined, undefined, h.ctx);
+    // Fill the per-run budget regardless of its configured size.
+    let answered = 2;
+    let capped: { isError?: boolean; content: Array<{ text: string }> } = { content: [] };
+    while (answered < 20) {
+      capped = await tool.execute(`t${answered + 1}`, { question: "more" }, undefined, undefined, h.ctx);
+      if (capped.isError) break;
+      answered += 1;
+    }
+    assert.equal(answered, advisor.loadConfig(CONFIG).maxCalls);
     assert.match(capped.content[0].text, /limit reached/);
     await h.emit("agent_start");
     const reset = await tool.execute("t7", { question: "new run", new_topic: true }, undefined, undefined, h.ctx);
@@ -511,7 +518,7 @@ test("advisor role hides earlier rounds after a new topic", async () => {
 
 const CONFIG_BASE = {
   provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
-  maxCalls: 5, timeoutSeconds: 600, queueWaitSeconds: 30, contextChars: 12_000,
+  maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
 };
 
 function startFakeAdvisor(h: ReturnType<typeof executorHarness>, replyDelayMs = 0) {
