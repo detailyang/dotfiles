@@ -21,13 +21,10 @@ import type { Config } from './core.ts'
 
 export const STATUS_KEY = 'language-learn'
 
-/** Refresh the persistent status-bar segment from config. */
+/** Show a status only while automatic review is active; idle settings stay silent. */
 export function updateStatus(ctx: ExtensionContext, cfg: Config): void {
   if (!ctx.hasUI) return
-  const parts: string[] = []
-  if (cfg.check === 'off') parts.push('✏ lang off')
-  if (cfg.auto) parts.push('🌐 auto')
-  ctx.ui.setStatus(STATUS_KEY, parts.length > 0 ? parts.join('  ') : undefined)
+  ctx.ui.setStatus(STATUS_KEY, cfg.auto ? '🌐 auto' : undefined)
 }
 
 /** Warn when a model override defeats the whole point of context mode. */
