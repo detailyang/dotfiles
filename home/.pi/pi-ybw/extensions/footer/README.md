@@ -3,7 +3,7 @@
 A one-line footer that fits phone and desktop terminals:
 
 ```text
-dotfiles (main)     Advisor · waiting  opus xhigh · 42%/356k · 87%(命中率)
+dotfiles (main)     Advisor · waiting  opus xhigh · 42%/356k · 87%
 dotfiles (main)                                          opus xhigh · 42%
 ```
 
@@ -14,8 +14,7 @@ the model ID), thinking level, context usage, and the latest prompt cache-hit
 rate.
 
 Usage stays text-only: no progress bar. The context percentage is green below
-70%, yellow above 70%, and red above 90%. The hit rate is green at 90% or more
-and muted otherwise; its `(命中率)` label is always dim.
+70%, yellow above 70%, and red above 90%. The hit rate is green at 90% or more and muted otherwise.
 
 Extension statuses always occupy one separate line when present, so the footer
 height never changes with terminal width; stable chrome avoids reflow artifacts
