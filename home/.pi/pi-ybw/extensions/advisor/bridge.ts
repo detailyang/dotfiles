@@ -133,44 +133,64 @@ function toolCalls(content: unknown): Array<{ name: string; arguments: unknown }
     part?.type === "toolCall" && typeof part.name === "string");
 }
 
-/** Render executor session entries as a compact transcript, keeping the newest blocks within maxChars. */
+/**
+ * Render executor session entries as a compact transcript. The task itself is
+ * pinned: the first user message and any compaction summary survive even when a
+ * long run overflows, so the advisor never loses the requirements. Everything
+ * else is filled newest-first, because recent steps matter most.
+ */
 export function renderTranscript(entries: readonly LooseEntry[], maxChars: number, skipTool: string): string {
-  const blocks: string[] = [];
+  const blocks: Array<{ text: string; pin: boolean }> = [];
+  let pinnedUser = false;
   for (const entry of entries) {
     if (entry.type === "compaction" || entry.type === "branch_summary") {
-      if (entry.summary) blocks.push(`### Earlier context (summary)\n${truncate(entry.summary, 2_000)}`);
+      if (entry.summary) blocks.push({ text: `### Earlier context (summary)\n${truncate(entry.summary, 3_000)}`, pin: true });
       continue;
     }
     if (entry.type !== "message" || !entry.message) continue;
     const message = entry.message as LooseMessage;
     const text = extractTextContent(message.content);
     if (message.role === "user" && text) {
-      blocks.push(`### User\n${truncate(text, 2_000)}`);
+      blocks.push({ text: `### User\n${truncate(text, 2_000)}`, pin: !pinnedUser });
+      pinnedUser = true;
     } else if (message.role === "assistant") {
       const calls = toolCalls(message.content)
         .filter((call) => call.name !== skipTool)
         .map((call) => `→ ${call.name} ${truncate(JSON.stringify(call.arguments), 300)}`);
       const parts = [text && truncate(text, 2_000), ...calls].filter(Boolean);
-      if (parts.length > 0) blocks.push(`### Executor\n${parts.join("\n")}`);
+      if (parts.length > 0) blocks.push({ text: `### Executor\n${parts.join("\n")}`, pin: false });
     } else if (message.role === "toolResult" && message.toolName !== skipTool) {
-      blocks.push(`← ${message.toolName}${message.isError ? " (error)" : ""}: ${truncate(text, 800)}`);
+      blocks.push({ text: `← ${message.toolName}${message.isError ? " (error)" : ""}: ${truncate(text, 800)}`, pin: false });
     } else if (message.role === "bashExecution" && message.command) {
-      blocks.push(`$ ${message.command} (exit ${message.exitCode ?? "?"})\n${truncate(message.output ?? "", 800)}`);
+      const output = truncate(message.output ?? "", 800);
+      blocks.push({ text: `$ ${message.command} (exit ${message.exitCode ?? "?"})\n${output}`, pin: false });
     }
   }
 
-  const kept: string[] = [];
-  let size = 0;
+  const pinnedBudget = Math.floor(maxChars * 0.4);
+  const pinned = new Set<number>();
+  const head: string[] = [];
+  let headSize = 0;
+  blocks.forEach((block, index) => {
+    if (!block.pin || headSize + block.text.length > pinnedBudget) return;
+    head.push(block.text);
+    pinned.add(index);
+    headSize += block.text.length + 2;
+  });
+
+  const tail: string[] = [];
+  let size = headSize;
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    if (pinned.has(index)) continue;
     const block = blocks[index]!;
-    if (size + block.length > maxChars && kept.length > 0) {
-      kept.unshift("[earlier context omitted]");
-      break;
-    }
-    kept.unshift(block.length > maxChars ? truncate(block, maxChars) : block);
-    size += block.length + 2;
+    if (size + block.text.length > maxChars) break;
+    tail.unshift(block.text);
+    size += block.text.length + 2;
   }
-  return kept.join("\n\n");
+
+  const omitted = blocks.filter((_, index) => !pinned.has(index)).length - tail.length;
+  const marker = omitted > 0 ? [`[earlier context omitted: ${omitted} blocks]`] : [];
+  return [...head, ...marker, ...tail].join("\n\n");
 }
 
 export function requestIndex(entries: readonly LooseEntry[], id: string): number {

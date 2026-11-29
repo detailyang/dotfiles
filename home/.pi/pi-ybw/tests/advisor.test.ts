@@ -192,6 +192,21 @@ test("transcript keeps the newest context and skips advisor tool traffic", () =>
   assert.match(bridge.renderTranscript(entries as never, 10_000, "ask_advisor"), /→ read \{"path":"a.ts"\}/);
 });
 
+test("the task stays pinned when a long run overflows the budget", () => {
+  const entries = [user("THE REQUIREMENTS: keep it read-only", "spec")];
+  for (let index = 0; index < 200; index += 1) {
+    entries.push({ type: "message", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: `noise ${index} `.repeat(20) }] } } as never);
+  }
+  entries.push(user("THE QUESTION IS NOW", "last"));
+
+  const text = bridge.renderTranscript(entries as never, 3_000, "ask_advisor");
+  assert.match(text, /THE REQUIREMENTS/);
+  assert.match(text, /THE QUESTION IS NOW/);
+  assert.match(text, /earlier context omitted/);
+  assert.ok(text.length < 3_600, `stayed near budget, got ${text.length}`);
+  assert.doesNotMatch(text, /noise 0 /);
+});
+
 function executorHarness(options: { authOk?: boolean } = {}) {
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
