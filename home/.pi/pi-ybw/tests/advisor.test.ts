@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -54,6 +54,12 @@ test("config persists settings but never the mode", () => {
     provider: "p", modelId: "big", thinking: "high", splitRatio: 0.5,
     maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
   });
+
+  // A valid JSON scalar is not a config object.
+  writeFileSync(CONFIG, "null");
+  assert.deepEqual(advisor.loadConfig(CONFIG), {
+    thinking: "high", splitRatio: 0.5, maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
+  });
 });
 
 test("a stale heartbeat marks the pane dead", () => {
@@ -74,6 +80,27 @@ test("a stale heartbeat marks the pane dead", () => {
     assert.equal(advisor.paneHealthy(dir, process.pid), false, "missing heartbeat");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruning keeps a live executor bridge and removes dead owners", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-advisor-prune-"));
+  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await new Promise((resolve) => dead.on("exit", resolve));
+  const live = join(root, `pi-advisor-${process.pid}-live`);
+  const stale = join(root, `pi-advisor-${dead.pid}-stale`);
+  const old = new Date(Date.now() - 120_000);
+  try {
+    for (const dir of [live, stale]) {
+      mkdirSync(dir, { mode: 0o700 });
+      writeFileSync(join(dir, "launch.pid"), String(dead.pid));
+      utimesSync(dir, old, old);
+    }
+    advisor.pruneStaleBridges(root);
+    assert.equal(existsSync(live), true, "the live executor still owns its bridge");
+    assert.equal(existsSync(stale), false, "the dead executor's bridge is removed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -112,11 +139,12 @@ test("launch script restricts the advisor to read-only tools and quotes every wo
   assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
   assert.match(script, /PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE='\/tmp\/pi-advisor-1-ab'/);
   for (const flag of [
-    "'--no-session'", "'--tools' 'read,grep,find,ls'", "'--exclude-tools' 'mcp__*'",
-    "'--no-mcp'", "'--no-approve'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
+    "'--no-session'", "'--tools' 'read,grep,find,ls'",
+    "'--no-approve'", "'-nc'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
   ]) {
     assert.ok(script.includes(flag), flag);
   }
+  assert.doesNotMatch(script, /--no-mcp|--exclude-tools/, "no unsupported or redundant flags");
   assert.match(script, /printf '%s' "\$\$" > "\$PI_ADVISOR_BRIDGE\/launch\.pid"/);
   assert.match(script, /\nexec '/);
 });
@@ -166,6 +194,19 @@ test("outcome waits for a clean answer and reports steering", () => {
   assert.match(empty?.error ?? "", /without an answer/);
   const cut = bridge.collectOutcome([user(marker), assistant("", { stopReason: "length" })], "r1");
   assert.match(cut?.error ?? "", /output limit/);
+  const cutWithText = bridge.collectOutcome([user(marker), assistant("partial answer", { stopReason: "length" })], "r1");
+  assert.match(cutWithText?.error ?? "", /output limit/, "partial text is not a complete answer");
+
+  // A tool call is not a final answer even when the assistant wrote a preamble.
+  const toolUse = bridge.collectOutcome([user(marker), assistant("let me check", { stopReason: "toolUse" })], "r1");
+  assert.equal(toolUse, undefined);
+});
+
+test("review plans only read shell fences, not expected output", () => {
+  const outputOnly = "The command prints:\n\n```text\n5\n```\n";
+  assert.deepEqual(bridge.parseReviewPlan(outputOnly), { commands: [], verdict: undefined });
+  const plan = bridge.parseReviewPlan('```sh\n$ python -c "print(2+3)"\n# comment\n```');
+  assert.deepEqual(plan, { commands: ['python -c "print(2+3)"'], verdict: undefined });
 });
 
 test("request ids do not collide across round numbers", () => {
@@ -207,7 +248,7 @@ test("the task stays pinned when a long run overflows the budget", () => {
   assert.doesNotMatch(text, /noise 0 /);
 });
 
-function executorHarness(options: { authOk?: boolean } = {}) {
+function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } = {}) {
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
@@ -216,6 +257,16 @@ function executorHarness(options: { authOk?: boolean } = {}) {
   const statuses: Array<string | undefined> = [];
   const notices: string[] = [];
   const sent: string[] = [];
+  const branch: any[] = [user("fix the bug", "e1")];
+  const say = (text: string, stopReason = "stop") => {
+    branch.push({
+      type: "message", id: `a${branch.length}`,
+      message: {
+        role: "assistant", content: [{ type: "text", text }], stopReason,
+        provider: "p", model: "big", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+      },
+    });
+  };
   const execResult = (args: string[]) => {
     if (args[1] === "split") return { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" };
     if (args[0] === "status") return { code: 0, stdout: " M src/calc.py\n", stderr: "" };
@@ -229,7 +280,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
     registerShortcut() {},
     getActiveTools: () => [...active],
     setActiveTools: (next: string[]) => { active = [...next]; },
-    sendUserMessage: async (text: string) => { sent.push(text); },
+    sendUserMessage: async (text: string) => { sent.push(text); branch.push(user(text, `u${branch.length}`)); },
     exec: async (command: string, args: string[]) => { execCalls.push([command, ...args]); return execResult(args); },
   };
   const model = { provider: "p", id: "big", reasoning: true };
@@ -237,7 +288,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
     cwd: "/work", hasUI: true, model,
     isIdle: () => true,
     hasPendingMessages: () => false,
-    sessionManager: { getBranch: () => [user("fix the bug", "e1")] },
+    sessionManager: { getBranch: () => branch },
     modelRegistry: {
       find: (provider: string, id: string) => (provider === "p" && id === "big" ? model : undefined),
       getAvailable: () => [model],
@@ -247,6 +298,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
       setStatus: (_key: string, text: string | undefined) => statuses.push(text),
       notify: (text: string) => notices.push(text),
       select: async () => undefined,
+      confirm: async () => options.confirmChecks ?? true,
     },
   };
   advisor.default(pi as never);
@@ -256,7 +308,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
     return results;
   };
   return {
-    tools, ctx, sent, statuses, notices, execCalls, emit,
+    tools, ctx, sent, statuses, notices, execCalls, emit, say, branch: () => branch,
     active: () => active,
     command: (name: string, args = "") => commands.get(name).handler(args, ctx),
   };
@@ -267,17 +319,17 @@ test("/ask keeps the advisor on across runs until it is turned off", async () =>
   const h = executorHarness();
   await h.emit("session_start");
   assert.deepEqual(h.active(), ["read", "bash"]);
-  assert.equal(h.statuses.at(-1), undefined);
+  assert.equal(h.statuses.length, 0, "the executor does not use the footer");
 
   await h.command("ask", "should I split this module?");
   assert.ok(h.active().includes("ask_advisor"));
   assert.match(h.sent[0]!, /should I split this module\?[\s\S]*ask_advisor/);
-  assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high]");
+  assert.equal(h.statuses.length, 0, "mode changes do not write the footer");
 
   // A task spans many runs; the advisor must survive each settled run.
-  await h.emit("agent_settled", { aborted: false });
+  await h.emit("agent_settled");
   await h.emit("agent_start");
-  await h.emit("agent_settled", { aborted: false });
+  await h.emit("agent_settled");
   assert.ok(h.active().includes("ask_advisor"), "still on after two runs");
 
   await h.command("advisor", "off");
@@ -331,7 +383,7 @@ test("ask_advisor round-trips through the bridge and enforces the per-run cap", 
     const second = await tool.execute("t2", { question: "and now?" }, undefined, undefined, h.ctx);
     assert.match(second.content[0].text, /answer to R2: no context/, "later rounds send only new entries");
     assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1, "the pane is reused");
-    assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high] · R2");
+    assert.equal(h.statuses.length, 0, "the executor never writes an Advisor footer line");
 
     // Fill the per-run budget regardless of its configured size.
     let answered = 2;
@@ -465,6 +517,22 @@ test("advisor role aborts its turn when the executor cancels", async () => {
     await waitFor(() => (h.aborts() > 0 ? true : undefined));
     assert.equal(bridge.readJson(dir, "response.json"), undefined);
     assert.ok(h.statuses.some((text) => text?.includes("cancelled")));
+  } finally {
+    await h.emitted("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor role ignores a request cancelled before its first poll", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-advisor-role-"));
+  const h = advisorRoleHarness(dir);
+  try {
+    await h.emitted("session_start");
+    bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-cancel"));
+    bridge.writeJsonAtomic(dir, "cancel.json", { id: "r-cancel" });
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(h.sent.length, 0, "a cancelled request is never sent");
+    assert.equal(existsSync(join(dir, "request.json")), false, "the cancelled request is removed");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
@@ -649,18 +717,19 @@ test("the advisor plans acceptance checks, and their output decides", async () =
   await h.command("advisor", "on");
   await h.emit("agent_start");
   const fake = startFakeAdvisor(h, 0, (request) => {
-    if (request.body.includes("· verdict]")) return "VERDICT: PASS\n\nThe check prints 5, so add works.";
-    if (request.body.includes("· checks]")) return 'Run this:\n\n```sh\n$ python -c "print(2+3)"\n```';
+    if (request.body.includes("· verdict")) return "VERDICT: PASS\n\nThe check prints 5, so add works.";
+    if (request.body.includes("· checks")) return 'Run this:\n\n```sh\n$ python -c "print(2+3)"\n```';
     return "answer";
   });
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
     await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
-    await h.emit("agent_settled", { aborted: false });
+    h.say("changed add()");
+    await h.emit("agent_settled");
 
     assert.equal(h.sent.length, 1, "the agent is asked to run the checks");
     assert.match(h.sent[0]!, /python -c "print\(2\+3\)"/);
-    const plan = fake.bodies.find((body) => body.includes("· checks]"));
+    const plan = fake.bodies.find((body) => body.includes("· checks"));
     assert.match(plan!, /## Files this run changed\n\n- src\/calc\.py/);
     assert.ok(!plan!.includes("## Workspace changes"), "no diff is sent");
 
@@ -669,13 +738,58 @@ test("the advisor plans acceptance checks, and their output decides", async () =
       toolName: "bash", input: { command: 'python -c "print(2+3)"' }, isError: false,
       content: [{ type: "text", text: "5" }],
     });
-    await h.emit("agent_settled", { aborted: false });
+    h.say("checks pass: 5");
+    await h.emit("agent_settled");
 
-    const verdict = fake.bodies.find((body) => body.includes("· verdict]"));
+    const verdict = fake.bodies.find((body) => body.includes("· verdict"));
+    assert.match(verdict!, /## Task\n\nfix the bug/);
+    assert.doesNotMatch(verdict!, /The advisor set acceptance checks/);
     assert.match(verdict!, /## Acceptance checks requested[\s\S]*python -c "print\(2\+3\)"/);
     assert.match(verdict!, /Commands run in this run[\s\S]*```\n5\n```/);
     assert.equal(h.sent.length, 1, "PASS sends nothing back");
     assert.ok(h.notices.some((notice) => /review: PASS/.test(notice)), h.notices.join(" | "));
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("unapproved acceptance checks are not sent to the agent", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness({ confirmChecks: false });
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· checks")) return "```sh\nprintenv SECRET\n```";
+    return "answer";
+  });
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
+    h.say("changed add()");
+    await h.emit("agent_settled");
+    assert.equal(h.sent.length, 0, "no command runs without approval");
+    assert.ok(h.notices.some((notice) => /not approved/.test(notice)), h.notices.join(" | "));
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("an aborted run is not reviewed", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+  const fake = startFakeAdvisor(h);
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
+    h.say("partial", "aborted");
+    await h.emit("agent_settled");
+    assert.ok(!h.notices.some((notice) => /review/.test(notice)), h.notices.join(" | "));
   } finally {
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });
@@ -689,20 +803,22 @@ test("a failing verdict goes back with the checks to re-run, twice at most", asy
   await h.command("advisor", "on");
   await h.emit("agent_start");
   const fake = startFakeAdvisor(h, 0, (request) => {
-    if (request.body.includes("· verdict]")) return "VERDICT: FAIL\n\nsrc/calc.py:2 is still wrong.";
-    if (request.body.includes("· checks]")) return "```sh\nprintf ok\n```";
+    if (request.body.includes("· verdict")) return "VERDICT: FAIL\n\nsrc/calc.py:2 is still wrong.";
+    if (request.body.includes("· checks")) return "```sh\nprintf ok\n```";
     return "answer";
   });
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
     await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
-    await h.emit("agent_settled", { aborted: false });
+    h.say("changed add()");
+    await h.emit("agent_settled");
     assert.equal(h.sent.length, 1);
 
     const failOnce = async () => {
       await h.emit("agent_start");
       await h.emit("tool_result", { toolName: "bash", input: { command: "printf ok" }, isError: false, content: [{ type: "text", text: "ok" }] });
-      await h.emit("agent_settled", { aborted: false });
+      h.say("checks report");
+      await h.emit("agent_settled");
     };
 
     await failOnce();
@@ -730,7 +846,8 @@ test("a run without edits is not reviewed", async () => {
   const fake = startFakeAdvisor(h);
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
-    await h.emit("agent_settled", { aborted: false });
+    h.say("no edits");
+    await h.emit("agent_settled");
     assert.ok(!h.notices.some((notice) => /review/.test(notice)), h.notices.join(" | "));
   } finally {
     fake.stop();
