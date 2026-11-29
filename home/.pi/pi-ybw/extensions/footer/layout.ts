@@ -13,7 +13,7 @@ export interface FooterInfo {
 
 export type FooterRole =
   | "dir" | "branch" | "model" | "thinking"
-  | "success" | "warning" | "error" | "muted" | "label" | "status" | "separator";
+  | "success" | "warning" | "error" | "muted" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
 
@@ -33,7 +33,6 @@ const BRANCH_FULL = 32;
 const MODEL_SHORT = 20;
 const MODEL_FULL = 48;
 const ELLIPSIS = "…";
-const CACHE_LABEL = "(命中率)";
 
 const width = (tokens: Token[]) => tokens.reduce((sum, [, text]) => sum + visibleWidth(text), 0);
 
@@ -88,7 +87,7 @@ function compose(info: FooterInfo, level: number) {
   if (info.context) groups.push([contextTokens(info.context, on("window"))]);
   if (info.cacheHit !== undefined && on("cache")) {
     const hit = Math.round(info.cacheHit);
-    groups.push([[hit >= 90 ? "success" : "muted", `${hit}%`], ["label", CACHE_LABEL]]);
+    groups.push([[hit >= 90 ? "success" : "muted", `${hit}%`]]);
   }
   const right = groups.flatMap((group, index) => (index ? [["separator", " · "] as Token, ...group] : group));
   return { branch, right };

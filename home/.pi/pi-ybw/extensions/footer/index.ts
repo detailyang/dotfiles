@@ -26,7 +26,6 @@ const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeCol
   warning: "warning",
   error: "error",
   muted: "muted",
-  label: "dim",
   status: "muted",
   separator: "dim",
 };

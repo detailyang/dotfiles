@@ -20,7 +20,7 @@ test("desktop width shows every field on one line, plus statuses below", () => {
   assert.equal(lines.length, 2);
   for (const text of [
     "dotfiles (feat/responsive-footer)", "group/opus-20251101 xhigh",
-    "42%/356k", "87%(命中率)",
+    "42%/356k", "87%",
   ]) {
     assert.ok(lines[0].includes(text), `${text} missing from ${lines[0]}`);
   }
@@ -53,7 +53,7 @@ test("fields drop in priority order as the terminal narrows", () => {
   };
   const order = [
     "42%", "opus", "feat/", "xhigh", "/356k",
-    "responsive-footer", "20251101", "命中率",
+    "responsive-footer", "20251101", "87%",
   ].map(firstWidth);
   assert.deepEqual([...order].sort((a, b) => a - b), order, `appearance widths: ${order.join(", ")}`);
   assert.ok(order.every(Number.isFinite));
@@ -62,10 +62,9 @@ test("fields drop in priority order as the terminal narrows", () => {
 test("usage fields stay text-only and color the hit rate by health", () => {
   const roles: Array<[string, string]> = [];
   const [line] = layoutFooter({ ...full, cacheHit: 100 }, 160, (role, text) => { roles.push([role, text]); return text; });
-  assert.match(line, /42%\/356k · 100%\(命中率\)/);
-  assert.doesNotMatch(line, /[▰▱]/);
+  assert.match(line, /42%\/356k · 100%$/);
+  assert.doesNotMatch(line, /[▰▱]|命中率/);
   assert.deepEqual(roles.find(([, text]) => text === "100%"), ["success", "100%"]);
-  assert.deepEqual(roles.find(([, text]) => text === "(命中率)"), ["label", "(命中率)"]);
   roles.length = 0;
   layoutFooter({ ...full, cacheHit: 40 }, 160, (role, text) => { roles.push([role, text]); return text; });
   assert.deepEqual(roles.find(([, text]) => text === "40%"), ["muted", "40%"]);
