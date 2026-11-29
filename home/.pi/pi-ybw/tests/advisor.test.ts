@@ -272,6 +272,17 @@ test("review plans only read shell fences, not expected output", () => {
   assert.equal(bridge.parseVerdict('```\nVERDICT: PASS\n```\nVERDICT: FAIL'), "fail");
   assert.equal(bridge.parseVerdict("**VERDICT: PASS**"), "pass");
   assert.equal(bridge.parseVerdict("I will reply VERDICT: PASS if it works."), undefined);
+
+  // Models often bold only the label or use a heading.
+  assert.equal(bridge.parseVerdict("**VERDICT:** PASS"), "pass");
+  assert.equal(bridge.parseVerdict("## Verdict: FAIL\n\nsrc/a.ts:3 is wrong."), "fail");
+  assert.equal(bridge.parseVerdict("__Verdict__: pass"), "pass");
+  assert.equal(bridge.parseVerdict("**Decision:** I will reply VERDICT: PASS later."), undefined);
+
+  // A continued line is one command, not two.
+  assert.deepEqual(bridge.parseReviewPlan("```sh\nnode --test \\\n  tests/a.test.ts\nnpm run lint\n```").commands, [
+    "node --test tests/a.test.ts", "npm run lint",
+  ]);
 });
 
 test("request ids do not collide across round numbers", () => {
@@ -311,6 +322,58 @@ test("the task stays pinned when a long run overflows the budget", () => {
   assert.match(text, /earlier context omitted/);
   assert.ok(text.length < 3_600, `stayed near budget, got ${text.length}`);
   assert.doesNotMatch(text, /noise 0 /);
+});
+
+test("long tool output keeps its end, where errors and summaries are", () => {
+  const output = `progress ${"x".repeat(5_000)} FINAL ERROR: boom`;
+  const entries = [
+    user("run the tests", "u1"),
+    { type: "message", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: output }] } },
+    { type: "message", message: { role: "bashExecution", command: "make", output: `start ${"y".repeat(5_000)} make: *** [all] Error 2`, exitCode: 2 } },
+  ];
+  const text = bridge.renderTranscript(entries as never, 10_000, "ask_advisor");
+  assert.match(text, /progress/);
+  assert.match(text, /FINAL ERROR: boom/);
+  assert.match(text, /make: \*\*\* \[all\] Error 2/);
+  assert.ok(text.length < 3_000, `output stays clipped, got ${text.length}`);
+});
+
+test("bash writes are detected with flags, and quoted words are not writes", () => {
+  for (const command of [
+    "mkdir -p build", "rm -f out.txt", "cp -r a b", "mv -f a b", "chmod +x run.sh", "ln -s a b",
+    "printf x | tee -a log", "patch -p1 < fix.diff", "sed -i.bak 's/a/b/' f", "perl -pi -e 's/a/b/' f",
+    "find . -name '*.pyc' -delete", "echo x > src/a.py", "git stash", "curl -fsSL -o tool.tgz https://example.test/t",
+  ]) {
+    assert.equal(advisor.writesWorkspace(command), true, command);
+  }
+  for (const command of [
+    'grep -rn "mkdir" src', "node -e 'const f = (x) => x'", "ls missing 2>/dev/null", "npm test 2>&1",
+    "git log --oneline -5", "sed -n 1,5p f", "git commit -m 'rm the old cp helper'",
+  ]) {
+    assert.equal(advisor.writesWorkspace(command), false, command);
+  }
+});
+
+test("checks that delete, edit in place, or change history are unsafe", () => {
+  for (const command of [
+    "rm notes.txt", "git stash", "git checkout -- .", "git restore src/a.py", "sed -i 's/a/b/' f",
+    "find . -name '*.tmp' -delete", "git push origin main", "git clean -fd", "sh -c 'rm -rf build'",
+    "sudo make install", "mv a.py b.py",
+  ]) {
+    assert.equal(advisor.unsafeCheck(command), true, command);
+  }
+  for (const command of [
+    "npm test", "python -m pytest -q", 'grep -n "TODO" src/a.py', "git diff --stat",
+    "node --test tests/a.test.ts", "sed -n 1,20p src/a.py", "printenv HOME",
+  ]) {
+    assert.equal(advisor.unsafeCheck(command), false, command);
+  }
+});
+
+test("the advisor prompt defers to the review request format", () => {
+  const prompt = readFileSync(new URL("../extensions/advisor/advisor-prompt.md", import.meta.url), "utf8");
+  assert.match(prompt, /· checks/);
+  assert.match(prompt, /· verdict/);
 });
 
 test("a small context still keeps most of the task", () => {
@@ -416,6 +479,11 @@ test("/ask keeps the advisor on across runs until it is turned off", async () =>
   // Old muscle memory: "once" now means on, not one run.
   await h.command("advisor", "once");
   assert.ok(h.active().includes("ask_advisor"));
+
+  await h.command("advisor", "off");
+  await h.command("ask");
+  assert.ok(h.active().includes("ask_advisor"));
+  assert.equal(h.notices.at(-1), "Advisor: on.", "the advisor stays on, not just for the next run");
 });
 
 test("ask_advisor round-trips through the bridge and enforces the per-run cap", async () => {
@@ -724,7 +792,8 @@ const CONFIG_BASE = {
 function startFakeAdvisor(
   h: ReturnType<typeof executorHarness>,
   replyDelayMs = 0,
-  reply?: (request: { id: string; body: string }) => string,
+  /** Return undefined to leave the request unanswered. */
+  reply?: (request: { id: string; body: string }) => string | undefined,
 ) {
   const child = spawn("sleep", ["60"], { stdio: "ignore" });
   const bridgeDir = () => {
@@ -744,8 +813,10 @@ function startFakeAdvisor(
     if (!request || answered.has(request.id)) return;
     answered.add(request.id);
     bodies.push(request.body);
+    const text = reply ? reply(request) : `answer ${request.id}`;
+    if (text === undefined) return;
     const write = () => bridge.writeJsonAtomic(dir, "response.json", {
-      id: request.id, reply: reply ? reply(request) : `answer ${request.id}`, steering: [], model: "p/big",
+      id: request.id, reply: text, steering: [], model: "p/big",
       usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
     });
     if (replyDelayMs > 0) setTimeout(write, replyDelayMs);
@@ -1249,6 +1320,156 @@ test("agent_settled does not wait for a slow advisor", async () => {
     const started = Date.now();
     await h.emit("agent_settled");
     assert.ok(Date.now() - started < 200, `settled returned in ${Date.now() - started}ms`);
+    await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+/** Run the review up to the verdict request: edit, approve the checks, and report them. */
+async function reachVerdict(
+  h: ReturnType<typeof executorHarness>,
+  report: Array<{ command: string; output: string; isError?: boolean }>,
+) {
+  await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+  await h.emit("tool_result", { toolName: "edit", input: { path: "src/calc.py" }, isError: false });
+  h.say("changed add()");
+  await h.emit("agent_settled");
+  await waitFor(() => (h.sent.length > 0 ? true : undefined));
+  await h.startRun(h.sent.at(-1)!);
+  for (const entry of report) {
+    await h.emit("tool_result", {
+      toolName: "bash", input: { command: entry.command }, isError: entry.isError ?? false,
+      content: [{ type: "text", text: entry.output }],
+    });
+  }
+  h.say("checks report");
+  await h.emit("agent_settled");
+}
+
+test("a new prompt withdraws a pending verdict and frees the bridge", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ ...CONFIG_BASE, queueWaitSeconds: 3 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict")) return undefined;
+    if (request.body.includes("· checks")) return "```sh\nprintf ok\n```";
+    return "answer";
+  });
+  try {
+    await reachVerdict(h, [{ command: "printf ok", output: "ok" }]);
+    await waitFor(() => (fake.bodies.some((body) => body.includes("· verdict")) ? true : undefined));
+
+    await h.startRun("a different task");
+    const result = await h.tools.get("ask_advisor").execute("t2", { question: "next?" }, undefined, undefined, h.ctx);
+    assert.equal(result.isError, undefined, result.content[0].text);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a review says the pane closed instead of timing out", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· checks")) return undefined;
+    return "answer";
+  });
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_result", { toolName: "edit", input: { path: "src/calc.py" }, isError: false });
+    h.say("changed add()");
+    await h.emit("agent_settled");
+    await waitFor(() => (fake.bodies.some((body) => body.includes("· checks")) ? true : undefined));
+    fake.child.kill("SIGKILL");
+    const notice = await waitFor(() => h.notices.find((text) => /Advisor review failed/.test(text)), 6_000);
+    assert.match(notice, /pane closed/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("checks run together or with extra spaces still count as run", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict")) return "VERDICT: PASS";
+    if (request.body.includes("· checks")) return "```sh\nprintf one\nprintf two\nnpm test\n```";
+    return "answer";
+  });
+  try {
+    await reachVerdict(h, [
+      { command: "printf one && printf two", output: "onetwo" },
+      { command: "npm  test", output: `${"ok\n".repeat(1_000)}# fail 1\n# pass 41`, isError: true },
+    ]);
+    await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
+    assert.match(h.sent[0]!, /in its own bash call/);
+    const verdict = fake.bodies.find((body) => body.includes("· verdict"))!;
+    assert.doesNotMatch(verdict, /NOT RUN/);
+    assert.match(verdict, /1\. `printf one` — ran within `printf one && printf two`, exit 0/);
+    assert.match(verdict, /2\. `printf two` — ran within `printf one && printf two`, exit 0/);
+    assert.match(verdict, /3\. `npm test` — FAILED[\s\S]*# fail 1\n# pass 41/, "the end of long output survives");
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a verdict reply without a verdict line gets one corrective retry", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  let verdictReplies = 0;
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict")) {
+      verdictReplies += 1;
+      return verdictReplies === 1 ? "1. **Decision** — the fix holds." : "VERDICT: PASS";
+    }
+    if (request.body.includes("· checks")) return "```sh\nprintf ok\n```";
+    return "answer";
+  });
+  try {
+    await reachVerdict(h, [{ command: "printf ok", output: "ok" }]);
+    await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
+    const verdicts = fake.bodies.filter((body) => body.includes("· verdict"));
+    assert.equal(verdicts.length, 2);
+    assert.match(verdicts[1]!, /## Format reminder/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a flagged bash write such as mkdir -p is reviewed", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  const fake = startFakeAdvisor(h, 0, (request) => (
+    request.body.includes("· checks") ? "VERDICT: PASS" : "answer"
+  ));
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_result", {
+      toolName: "bash", input: { command: "mkdir -p build && rm -f build/old" }, isError: false,
+      content: [{ type: "text", text: "" }],
+    });
+    h.say("made the build dir");
+    await h.emit("agent_settled");
     await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
   } finally {
     fake.stop();
