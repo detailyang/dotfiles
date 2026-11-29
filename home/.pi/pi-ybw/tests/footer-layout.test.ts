@@ -20,7 +20,7 @@ test("desktop width shows every field on one line, plus statuses below", () => {
   assert.equal(lines.length, 2);
   for (const text of [
     "dotfiles (feat/responsive-footer)", "group/opus-20251101 xhigh",
-    "▰▰▰▱▱▱▱▱ 42%/356k", "CH 87%",
+    "42%/356k", "87%(命中率)",
   ]) {
     assert.ok(lines[0].includes(text), `${text} missing from ${lines[0]}`);
   }
@@ -42,7 +42,7 @@ test("phone width keeps location, model, and context, and moves statuses below",
   assert.match(lines[0], /^dotfiles/);
   assert.match(lines[0], /\bopus\b/);
   assert.match(lines[0], /42%/);
-  assert.doesNotMatch(lines[0], /group\/|20251101|\/356k|CH |▰|Advisor/);
+  assert.doesNotMatch(lines[0], /group\/|20251101|\/356k|命中率|Advisor/);
   assert.match(lines[1], /^Advisor · waiting {2}🌐 auto$/);
 });
 
@@ -53,26 +53,22 @@ test("fields drop in priority order as the terminal narrows", () => {
   };
   const order = [
     "42%", "opus", "feat/", "xhigh", "/356k",
-    "▰▰▰", "responsive-footer", "20251101", "CH 87%",
+    "responsive-footer", "20251101", "命中率",
   ].map(firstWidth);
   assert.deepEqual([...order].sort((a, b) => a - b), order, `appearance widths: ${order.join(", ")}`);
   assert.ok(order.every(Number.isFinite));
 });
 
-test("the meter fills in eighths and follows the severity color", () => {
-  const at = (tokens: number) => {
-    const roles: string[] = [];
-    const line = layoutFooter({ ...full, context: { tokens, window: 100_000 } }, 160, (role, text) => {
-      roles.push(role);
-      return text;
-    })[0];
-    return { line, role: roles.find((role) => role === "warning" || role === "error" || role === "context") };
-  };
-  assert.match(at(50_000).line, /▰▰▰▰▱▱▱▱ 50%\/100k/);
-  assert.equal(at(50_000).role, "context");
-  assert.equal(at(80_000).role, "warning");
-  assert.equal(at(95_000).role, "error");
-  assert.match(at(0).line, /▱▱▱▱▱▱▱▱ 0%/);
+test("usage fields stay text-only and color the hit rate by health", () => {
+  const roles: Array<[string, string]> = [];
+  const [line] = layoutFooter({ ...full, cacheHit: 100 }, 160, (role, text) => { roles.push([role, text]); return text; });
+  assert.match(line, /42%\/356k · 100%\(命中率\)/);
+  assert.doesNotMatch(line, /[▰▱]/);
+  assert.deepEqual(roles.find(([, text]) => text === "100%"), ["success", "100%"]);
+  assert.deepEqual(roles.find(([, text]) => text === "(命中率)"), ["label", "(命中率)"]);
+  roles.length = 0;
+  layoutFooter({ ...full, cacheHit: 40 }, 160, (role, text) => { roles.push([role, text]); return text; });
+  assert.deepEqual(roles.find(([, text]) => text === "40%"), ["muted", "40%"]);
 });
 
 test("a long directory name is clipped instead of hiding other fields", () => {
@@ -127,5 +123,5 @@ test("context severity follows Pi's default thresholds", () => {
   for (const tokens of [70_000, 70_001, 90_001]) {
     layoutFooter({ dir: "~", context: { tokens, window: 100_000 } }, 80, tracking);
   }
-  assert.deepEqual(roles, ["context", "warning", "error"]);
+  assert.deepEqual(roles, ["success", "warning", "error"]);
 });

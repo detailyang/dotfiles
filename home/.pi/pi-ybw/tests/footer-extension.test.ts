@@ -37,7 +37,7 @@ test("installs a footer that renders the session snapshot in the TUI", async (t)
   t.after(() => footer.dispose());
   const [line, status] = footer.render(100);
   assert.ok(line.startsWith(`${basename(tmpdir())} `), line);
-  assert.match(line, /Opus 4\.5 high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
+  assert.match(line, /Opus 4\.5 high · 25%\/200k$/);
   assert.equal(line.length, 100);
   assert.equal(status, "first line  second");
 });

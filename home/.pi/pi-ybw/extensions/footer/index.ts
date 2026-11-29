@@ -22,10 +22,11 @@ interface Snapshot {
 
 const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
   branch: "muted",
-  context: "dim",
+  success: "success",
   warning: "warning",
   error: "error",
-  cache: "dim",
+  muted: "muted",
+  label: "dim",
   status: "muted",
   separator: "dim",
 };

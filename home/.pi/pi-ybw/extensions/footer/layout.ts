@@ -13,13 +13,13 @@ export interface FooterInfo {
 
 export type FooterRole =
   | "dir" | "branch" | "model" | "thinking"
-  | "context" | "warning" | "error" | "cache" | "status" | "separator";
+  | "success" | "warning" | "error" | "muted" | "label" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
 
 // Each width step adds the next field. Earlier fields matter more on a phone.
 const FEATURES = [
-  "context", "model", "branch", "thinking", "window", "meter",
+  "context", "model", "branch", "thinking", "window",
   "branchFull", "fullModel", "cache",
 ] as const;
 type Feature = (typeof FEATURES)[number];
@@ -32,10 +32,8 @@ const BRANCH_SHORT = 14;
 const BRANCH_FULL = 32;
 const MODEL_SHORT = 20;
 const MODEL_FULL = 48;
-const METER_CELLS = 8;
 const ELLIPSIS = "…";
-const FILLED = "▰";
-const EMPTY = "▱";
+const CACHE_LABEL = "(命中率)";
 
 const width = (tokens: Token[]) => tokens.reduce((sum, [, text]) => sum + visibleWidth(text), 0);
 
@@ -62,18 +60,13 @@ function percentOf(context: NonNullable<FooterInfo["context"]>): number | null {
 
 /** Pi's default footer uses the same thresholds. */
 function severity(percent: number): FooterRole {
-  return percent > 90 ? "error" : percent > 70 ? "warning" : "context";
+  return percent > 90 ? "error" : percent > 70 ? "warning" : "success";
 }
 
 function contextTokens(context: NonNullable<FooterInfo["context"]>, withWindow: boolean): Token {
   const percent = percentOf(context);
   const text = `${percent === null ? "?" : `${Math.round(percent)}%`}${withWindow ? `/${formatTokens(context.window)}` : ""}`;
-  return [percent === null ? "context" : severity(percent), text];
-}
-
-function meter(percent: number): string {
-  const filled = Math.min(METER_CELLS, Math.max(0, Math.round((percent / 100) * METER_CELLS)));
-  return FILLED.repeat(filled) + EMPTY.repeat(METER_CELLS - filled);
+  return [percent === null ? "muted" : severity(percent), text];
 }
 
 const has = (level: number, feature: Feature) => FEATURES.indexOf(feature) <= level;
@@ -92,14 +85,11 @@ function compose(info: FooterInfo, level: number) {
     if (info.thinking && on("thinking")) model.push([null, " "], ["thinking", info.thinking]);
     groups.push(model);
   }
-  if (info.context) {
-    const percent = percentOf(info.context);
-    const group: Token[] = [];
-    if (percent !== null && on("meter")) group.push([severity(percent), meter(percent)], [null, " "]);
-    group.push(contextTokens(info.context, on("window")));
-    groups.push(group);
+  if (info.context) groups.push([contextTokens(info.context, on("window"))]);
+  if (info.cacheHit !== undefined && on("cache")) {
+    const hit = Math.round(info.cacheHit);
+    groups.push([[hit >= 90 ? "success" : "muted", `${hit}%`], ["label", CACHE_LABEL]]);
   }
-  if (info.cacheHit !== undefined && on("cache")) groups.push([["cache", `CH ${Math.round(info.cacheHit)}%`]]);
   const right = groups.flatMap((group, index) => (index ? [["separator", " · "] as Token, ...group] : group));
   return { branch, right };
 }
