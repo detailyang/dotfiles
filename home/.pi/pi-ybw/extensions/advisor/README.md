@@ -16,6 +16,18 @@ Advisor is on. `/ask` turns it on and leaves it on: a task spans many runs, so t
 Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are capped
 (5 by default), so leaving it on does not allow unbounded calls in one turn.
 
+## Final review
+
+When the advisor is on, its pane is open, and a run edited files, the advisor
+audits the finished work as soon as the agent stops. It receives the last request,
+the agent's final summary, and `git status` / `git diff`, and must start its reply
+with `VERDICT: PASS` or `VERDICT: FAIL`.
+
+- `PASS` ends the task.
+- `FAIL` sends the issues back to the agent as a follow-up. One more review is
+  allowed; after that the advisor only reports and the loop stops.
+- Reviews do not count toward `maxCalls`.
+
 The pane opens without focus on the first call and stays open between calls. To
 take over, focus the pane, press `Esc`, and type: the next complete answer goes
 back to the Executor with your steering listed. Closing the pane is safe; the next

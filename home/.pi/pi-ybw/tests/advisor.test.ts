@@ -214,10 +214,14 @@ function executorHarness(options: { authOk?: boolean } = {}) {
   const execCalls: string[][] = [];
   let active = ["read", "bash", "ask_advisor"];
   const statuses: Array<string | undefined> = [];
+  const notices: string[] = [];
   const sent: string[] = [];
-  const execResult = (args: string[]) => args[1] === "split"
-    ? { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" }
-    : { code: 0, stdout: "{}", stderr: "" };
+  const execResult = (args: string[]) => {
+    if (args[1] === "split") return { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" };
+    if (args[0] === "status") return { code: 0, stdout: " M src/calc.py\n", stderr: "" };
+    if (args[0] === "diff") return { code: 0, stdout: "diff --git a/src/calc.py b/src/calc.py\n-    return a - b\n+    return a + b\n", stderr: "" };
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
   const pi = {
     on: (name: string, handler: any) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
     registerTool: (tool: any) => tools.set(tool.name, tool),
@@ -232,13 +236,18 @@ function executorHarness(options: { authOk?: boolean } = {}) {
   const ctx = {
     cwd: "/work", hasUI: true, model,
     isIdle: () => true,
+    hasPendingMessages: () => false,
     sessionManager: { getBranch: () => [user("fix the bug", "e1")] },
     modelRegistry: {
       find: (provider: string, id: string) => (provider === "p" && id === "big" ? model : undefined),
       getAvailable: () => [model],
       getApiKeyAndHeaders: async () => ({ ok: options.authOk ?? true }),
     },
-    ui: { setStatus: (_key: string, text: string | undefined) => statuses.push(text), notify() {}, select: async () => undefined },
+    ui: {
+      setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      notify: (text: string) => notices.push(text),
+      select: async () => undefined,
+    },
   };
   advisor.default(pi as never);
   const emit = async (name: string, event: any = {}) => {
@@ -247,7 +256,7 @@ function executorHarness(options: { authOk?: boolean } = {}) {
     return results;
   };
   return {
-    tools, ctx, sent, statuses, execCalls, emit,
+    tools, ctx, sent, statuses, notices, execCalls, emit,
     active: () => active,
     command: (name: string, args = "") => commands.get(name).handler(args, ctx),
   };
@@ -536,7 +545,11 @@ const CONFIG_BASE = {
   maxCalls: 8, timeoutSeconds: 600, queueWaitSeconds: 120, contextChars: 24_000,
 };
 
-function startFakeAdvisor(h: ReturnType<typeof executorHarness>, replyDelayMs = 0) {
+function startFakeAdvisor(
+  h: ReturnType<typeof executorHarness>,
+  replyDelayMs = 0,
+  reply?: (request: { id: string; body: string }) => string,
+) {
   const child = spawn("sleep", ["60"], { stdio: "ignore" });
   const bridgeDir = () => {
     const call = h.execCalls.find((args) => args[2] === "run");
@@ -554,7 +567,7 @@ function startFakeAdvisor(h: ReturnType<typeof executorHarness>, replyDelayMs = 
     if (!request || answered.has(request.id)) return;
     answered.add(request.id);
     const write = () => bridge.writeJsonAtomic(dir, "response.json", {
-      id: request.id, reply: `answer ${request.id}`, steering: [], model: "p/big",
+      id: request.id, reply: reply ? reply(request) : `answer ${request.id}`, steering: [], model: "p/big",
       usage: bridge.emptyUsage(), durationMs: 10, completedAt: Date.now(),
     });
     if (replyDelayMs > 0) setTimeout(write, replyDelayMs);
@@ -618,6 +631,76 @@ test("a second call fails fast when the queue wait is zero", async () => {
     assert.equal(first.isError, undefined);
     assert.equal(second.isError, true);
     assert.match(second.content[0].text, /still running/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a changed run gets a final review, and PASS ends the task", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+  const fake = startFakeAdvisor(h, 0, (request) =>
+    request.body.includes("## Workspace changes") ? "VERDICT: PASS\n\nTask met; fix is complete." : "answer");
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_call", { toolName: "edit" });
+    await h.emit("agent_settled", { aborted: false });
+
+    assert.equal(h.sent.length, 0, "PASS sends nothing back");
+    assert.ok(h.notices.some((notice) => /review: PASS/.test(notice)), h.notices.join(" | "));
+    const review = h.execCalls.filter((args) => args[1] === "diff").length;
+    assert.ok(review > 0, "the review collected a diff");
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a failing review goes back to the agent, twice at most", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+  const fake = startFakeAdvisor(h, 0, (request) =>
+    request.body.includes("## Workspace changes")
+      ? "VERDICT: FAIL\n\nsrc/calc.py:2 still subtracts.\nFix the operator."
+      : "answer");
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_call", { toolName: "edit" });
+    await h.emit("agent_settled", { aborted: false });
+    assert.equal(h.sent.length, 1);
+    assert.match(h.sent[0]!, /VERDICT: FAIL/);
+    assert.match(h.sent[0]!, /src\/calc\.py:2/);
+
+    // The fix run edits again; its review fails too, and the loop stops.
+    await h.emit("agent_start");
+    await h.emit("tool_call", { toolName: "edit" });
+    await h.emit("agent_settled", { aborted: false });
+    assert.equal(h.sent.length, 1, "no third pass");
+    assert.ok(h.notices.some((notice) => /still FAIL after 2/.test(notice)), h.notices.join(" | "));
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a run without edits is not reviewed", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+  const fake = startFakeAdvisor(h);
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("agent_settled", { aborted: false });
+    assert.ok(!h.notices.some((notice) => /review/.test(notice)), h.notices.join(" | "));
   } finally {
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });

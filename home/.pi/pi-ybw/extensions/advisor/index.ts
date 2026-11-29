@@ -14,6 +14,7 @@ import {
   FILES,
   findLastIndex,
   isProcessAlive,
+  parseVerdict,
   removeFile,
   renderTranscript,
   requestIndex,
@@ -28,6 +29,7 @@ import {
   type ReadyInfo,
   type ThinkingLevel,
 } from "./bridge.ts";
+import { extractTextContent } from "../shared/transcript.ts";
 import { closePane, openPane, resolveMuxHost, type MuxHost, type MuxPane } from "./mux.ts";
 
 export const TOOL_NAME = "ask_advisor";
@@ -38,6 +40,10 @@ const POLL_MS = 250;
 const HEARTBEAT_MS = 2_000;
 const HEARTBEAT_STALE_MS = 8_000;
 const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
+/** Tools whose use means the run changed the workspace, so a review is warranted. */
+const EDIT_TOOLS = new Set(["edit", "write", "multi_edit", "apply_patch"]);
+const MAX_REVIEWS_PER_RUN = 2;
+const MAX_DIFF_CHARS = 8_000;
 const STALE_BRIDGE_MS = 60_000;
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
@@ -389,6 +395,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let nextFresh = true;
   let requestSeq = 0;
   let busy = false;
+  let changedThisRun = false;
+  let reviewsThisRun = 0;
+  let reviewFollowUp = false;
 
   const modelLabel = () => (config.provider && config.modelId ? `${config.provider}/${config.modelId}` : "current model");
 
@@ -491,6 +500,120 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   // Build without touching state: round and lastEntryId only advance once the
   // advisor answers, so a failed call does not skip transcript.
+  const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}… (${text.length - max} more chars)`);
+
+  const lastMessageText = (ctx: ExtensionContext, role: "user" | "assistant"): string => {
+    const branch = ctx.sessionManager.getBranch() as Array<{ type: string; message?: { role?: string; content?: unknown } }>;
+    for (let index = branch.length - 1; index >= 0; index -= 1) {
+      const entry = branch[index]!;
+      if (entry.type !== "message" || entry.message?.role !== role) continue;
+      const text = extractTextContent(entry.message.content);
+      if (text) return text;
+    }
+    return "";
+  };
+
+  const readWorkspaceChanges = async (ctx: ExtensionContext): Promise<string> => {
+    const git = async (args: string[]): Promise<string> => {
+      try {
+        const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout: 10_000 });
+        return result.code === 0 ? result.stdout : "";
+      } catch {
+        return "";
+      }
+    };
+    const status = await git(["status", "--porcelain"]);
+    if (!status.trim()) return "";
+    let diff = await git(["diff", "HEAD"]);
+    if (!diff.trim()) diff = await git(["diff"]);
+    return [
+      `### Status\n\`\`\`\n${clip(status.trim(), 1_500)}\n\`\`\``,
+      diff.trim() ? `### Diff\n\`\`\`diff\n${clip(diff.trim(), MAX_DIFF_CHARS)}\n\`\`\`` : "",
+    ].filter(Boolean).join("\n\n");
+  };
+
+  const reviewBody = (ctx: ExtensionContext, id: string, changes: string): string => {
+    const task = lastMessageText(ctx, "user") || "(the session has no user message)";
+    const summary = lastMessageText(ctx, "assistant") || "(no summary)";
+    return [
+      `${requestMarker(id)} · review]`,
+      `## Task\n\n${clip(task, 3_000)}`,
+      `## Executor's final summary\n\n${clip(summary, 2_000)}`,
+      `## Workspace changes\n\n${changes}`,
+      `## Your job\n\nJudge whether this work satisfies the task. Reply on the first line with exactly \`VERDICT: PASS\` or \`VERDICT: FAIL\`, then list concrete issues as file:line with the required fix. PASS only when the task is met and no required part is missing or unverified. Ignore style preferences.`,
+    ].join("\n\n");
+  };
+
+  const waitForReview = async (dir: string, id: string, ctx: ExtensionContext): Promise<AdvisorResponse | undefined> => {
+    const started = Date.now();
+    let lastCheck = 0;
+    while (Date.now() - started < config.timeoutSeconds * 1_000) {
+      const response = tryReadJson<AdvisorResponse>(dir, FILES.response);
+      if (response?.id === id) return response;
+      const elapsed = Date.now() - started;
+      if (elapsed - lastCheck >= 2_000) {
+        lastCheck = elapsed;
+        if (!paneAlive()) return undefined;
+        ctx.ui.setStatus(STATUS_KEY, `Advisor · reviewing · ${Math.round(elapsed / 1_000)}s`);
+      }
+      await delay(POLL_MS);
+    }
+    return undefined;
+  };
+
+  /** After a run that changed files, let the advisor accept or reject the work. */
+  const runFinalReview = async (ctx: ExtensionContext) => {
+    const resolved = resolveModel(ctx);
+    if (!bridgeDir || !resolved || !paneAlive()) return;
+    const changes = await readWorkspaceChanges(ctx);
+    if (!changes) return;
+
+    const dir = bridgeDir;
+    const id = `${process.pid}-${++requestSeq}`;
+    reviewsThisRun += 1;
+    removeFile(dir, FILES.response);
+    removeFile(dir, FILES.cancel);
+    writeJsonAtomic(dir, FILES.request, {
+      id, round, fresh: false, model: resolved.request, body: reviewBody(ctx, id, changes), createdAt: Date.now(),
+    } satisfies AdvisorRequest);
+    ctx.ui.setStatus(STATUS_KEY, "Advisor · reviewing");
+    const response = await waitForReview(dir, id, ctx);
+    updateStatus(ctx);
+
+    if (!response) {
+      ctx.ui.notify("Advisor review timed out; the pane keeps its work.", "error");
+      return;
+    }
+    if (response.error) {
+      ctx.ui.notify(`Advisor review failed: ${response.error}`, "error");
+      return;
+    }
+    const verdict = parseVerdict(response.reply ?? "");
+    if (verdict === "pass") {
+      ctx.ui.notify("Advisor review: PASS.", "info");
+      return;
+    }
+    if (verdict !== "fail") {
+      ctx.ui.notify("Advisor review gave no VERDICT line; read its pane.", "error");
+      return;
+    }
+    if (reviewsThisRun >= MAX_REVIEWS_PER_RUN) {
+      ctx.ui.notify(`Advisor review still FAIL after ${MAX_REVIEWS_PER_RUN} passes. Read its pane.`, "error");
+      return;
+    }
+
+    reviewFollowUp = true;
+    const text = [
+      `The advisor reviewed your finished work and rejected it (${reviewsThisRun}/${MAX_REVIEWS_PER_RUN}):`,
+      "",
+      response.reply ?? "",
+      "",
+      "Fix these issues, verify the fixes, then summarize again.",
+    ].join("\n");
+    await pi.sendUserMessage(text, ctx.isIdle() && !ctx.hasPendingMessages() ? undefined : { deliverAs: "followUp" });
+    ctx.ui.notify("Advisor review: FAIL. Sending the issues back to the agent.", "info");
+  };
+
   const buildRequest = (
     ctx: ExtensionContext,
     question: string,
@@ -764,6 +887,21 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   pi.on("agent_start", () => {
     callsThisRun = 0;
+    changedThisRun = false;
+    // A run started by a rejected review shares its budget with the run it fixes.
+    if (reviewFollowUp) reviewFollowUp = false;
+    else reviewsThisRun = 0;
+  });
+
+  pi.on("tool_call", (event) => {
+    if (EDIT_TOOLS.has((event as { toolName?: string }).toolName ?? "")) changedThisRun = true;
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    if ((event as { aborted?: boolean }).aborted) return;
+    if (mode !== "on" || !changedThisRun) return;
+    changedThisRun = false;
+    await runFinalReview(ctx);
   });
 
   // Rewinding the transcript makes the advisor's later rounds stale.

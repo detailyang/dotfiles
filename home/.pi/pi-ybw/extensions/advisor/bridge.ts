@@ -193,6 +193,12 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
   return [...head, ...marker, ...tail].join("\n\n");
 }
 
+/** Read the advisor's verdict line from a review reply. */
+export function parseVerdict(reply: string): "pass" | "fail" | undefined {
+  const match = /\bVERDICT:\s*(PASS|FAIL)\b/i.exec(reply);
+  return match ? (match[1]!.toLowerCase() as "pass" | "fail") : undefined;
+}
+
 export function requestIndex(entries: readonly LooseEntry[], id: string): number {
   const marker = requestMarker(id);
   return findLastIndex(entries, (entry) => {
