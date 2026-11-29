@@ -139,23 +139,32 @@ test("thinking levels follow the model's capabilities", () => {
   assert.equal(advisor.clampThinking({ provider: "p", id: "x" }, "high"), "off");
 });
 
-test("launch script restricts the advisor to read-only tools and quotes every word", () => {
-  const script = advisor.buildLaunchScript({
+test("launch script inherits trust but restricts the advisor to read-only tools and quotes every word", () => {
+  const base = {
     bridgeDir: "/tmp/pi-advisor-1-ab", cwd: "/work/it's", promptFile: "/tmp/pi-advisor-1-ab/advisor-prompt.md",
-    model: { provider: "p", modelId: "big", thinking: "high" },
+    model: { provider: "p", modelId: "big", thinking: "high" } as const,
+  };
+  const script = advisor.buildLaunchScript({
+    ...base, projectTrusted: true, systemPromptFile: "/tmp/pi-agent/SYSTEM.md",
   });
   assert.match(script, /^#!\/bin\/sh\n/);
   assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
   assert.match(script, /PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE='\/tmp\/pi-advisor-1-ab'/);
   for (const flag of [
     "'--no-session'", "'--tools' 'read,grep,find,ls'",
-    "'--no-approve'", "'-nc'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
+    "'--approve'", "'-nc'", "'-ns'", "'-np'", "'-ne'", "'--thinking' 'high'",
+    "'--system-prompt' '/tmp/pi-agent/SYSTEM.md'",
   ]) {
     assert.ok(script.includes(flag), flag);
   }
+  assert.doesNotMatch(script, /--no-approve/);
   assert.doesNotMatch(script, /--no-mcp|--exclude-tools/, "no unsupported or redundant flags");
   assert.match(script, /printf '%s' "\$\$" > "\$PI_ADVISOR_BRIDGE\/launch\.pid"/);
   assert.match(script, /\nexec '/);
+
+  const untrusted = advisor.buildLaunchScript({ ...base, projectTrusted: false });
+  assert.ok(untrusted.includes("'--no-approve'"));
+  assert.doesNotMatch(untrusted, /--approve|--system-prompt/);
 });
 
 test("mux host prefers the terminal named by TERM_PROGRAM", () => {
@@ -304,6 +313,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
   const ctx = {
     cwd: "/work", hasUI: true, model,
     isIdle: () => true,
+    isProjectTrusted: () => true,
     hasPendingMessages: () => false,
     sessionManager: { getBranch: () => branch },
     modelRegistry: {

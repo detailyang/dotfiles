@@ -43,9 +43,10 @@ complete answer goes back to the Executor with your steering listed. Closing the
 pane is safe; the next call reopens it. Quitting or replacing the Executor
 session closes it.
 
-The pane starts with project trust off and with context files, skills, prompt
-templates, and other extensions disabled, so it does not load project
-instructions or hooks. Missing credentials are reported before a pane is opened.
+The pane follows the Executor's project trust decision but starts with context
+files, skills, prompt templates, and other extensions disabled. Its system prompt
+is pinned to `~/.pi/agent/SYSTEM.md`, so it does not load project instructions or
+hooks. Missing credentials are reported before a pane is opened.
 The Advisor sees the Executor transcript and can read any file your user can
 read; requests go to the provider you selected, which may differ from the
 Executor's provider.

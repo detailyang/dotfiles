@@ -200,13 +200,18 @@ export function buildLaunchScript(options: {
   cwd: string;
   model: AdvisorModel;
   promptFile: string;
+  /** Follow the Executor's trust decision so pi does not warn about an untrusted pane. */
+  projectTrusted: boolean;
+  /** Pin the global system prompt so a trusted project cannot replace it with .pi/SYSTEM.md. */
+  systemPromptFile?: string;
 }): string {
   const argv = [
     process.execPath, process.argv[1] ?? "pi",
     "--no-session", "--offline", "--name", "Advisor",
-    // No project trust, context files, skills, prompt templates, or extensions:
+    // Context files, skills, prompt templates, and other extensions stay off:
     // the advisor is read-only and must not inherit project instructions or hooks.
-    "--no-approve", "-nc", "-ns", "-np",
+    options.projectTrusted ? "--approve" : "--no-approve", "-nc", "-ns", "-np",
+    ...(options.systemPromptFile ? ["--system-prompt", options.systemPromptFile] : []),
     "--provider", options.model.provider, "--model", options.model.modelId, "--thinking", options.model.thinking,
     "--tools", ADVISOR_TOOLS.join(","),
     "-ne", "-e", ENTRY_FILE, "--append-system-prompt", options.promptFile,
@@ -595,8 +600,14 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       removeFile(dir, name);
     }
     const launch = join(dir, FILES.launch);
+    const systemPromptFile = join(getAgentDir(), "SYSTEM.md");
     writeFileSync(launch, buildLaunchScript({
-      bridgeDir: dir, cwd: ctx.cwd, model, promptFile: join(dir, "advisor-prompt.md"),
+      bridgeDir: dir,
+      cwd: ctx.cwd,
+      model,
+      promptFile: join(dir, "advisor-prompt.md"),
+      projectTrusted: ctx.isProjectTrusted(),
+      systemPromptFile: existsSync(systemPromptFile) ? systemPromptFile : undefined,
     }), { mode: 0o700 });
 
     const opened = await openPane(pi, host, ctx.cwd, config.splitRatio, launch);
