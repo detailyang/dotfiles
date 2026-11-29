@@ -1,0 +1,192 @@
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { extractTextContent } from "../shared/transcript.ts";
+
+// Bridge files shared by the executor and the advisor pane. The executor owns
+// request.json and launch.sh; the advisor owns ready.json, accepted.json, and
+// response.json. Only one request is outstanding at a time.
+export const FILES = {
+  ready: "ready.json",
+  request: "request.json",
+  accepted: "accepted.json",
+  response: "response.json",
+  launch: "launch.sh",
+} as const;
+
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+export type ReadyInfo = { pid: number; startedAt: number };
+export type AdvisorModel = { provider: string; modelId: string; thinking: ThinkingLevel };
+export type AdvisorRequest = {
+  id: string;
+  round: number;
+  /** Start a new topic: the advisor drops its context before this request. */
+  fresh: boolean;
+  model: AdvisorModel;
+  body: string;
+  createdAt: number;
+};
+export type AdvisorUsage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+export type AdvisorResponse = {
+  id: string;
+  reply?: string;
+  error?: string;
+  steering: string[];
+  model: string;
+  usage: AdvisorUsage;
+  durationMs: number;
+  completedAt: number;
+};
+
+export function writeJsonAtomic(dir: string, name: string, value: unknown): void {
+  const path = join(dir, name);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+export function readJson<T>(dir: string, name: string): T | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(dir, name), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  return JSON.parse(text) as T;
+}
+
+export function removeFile(dir: string, name: string): void {
+  rmSync(join(dir, name), { force: true });
+}
+
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Array.prototype.findLastIndex without the ES2023 lib. */
+export function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) if (predicate(items[index]!)) return index;
+  return -1;
+}
+
+export function requestMarker(id: string): string {
+  return `[Advisor request ${id}`;
+}
+
+type LooseMessage = {
+  role?: string;
+  content?: unknown;
+  toolName?: string;
+  isError?: boolean;
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  stopReason?: string;
+  errorMessage?: string;
+  provider?: string;
+  model?: string;
+  usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
+};
+type LooseEntry = { type: string; id?: string; message?: unknown; summary?: string };
+
+function truncate(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}… (${trimmed.length - max} more chars)`;
+}
+
+function toolCalls(content: unknown): Array<{ name: string; arguments: unknown }> {
+  if (!Array.isArray(content)) return [];
+  return content.filter((part): part is { type: "toolCall"; name: string; arguments: unknown } =>
+    part?.type === "toolCall" && typeof part.name === "string");
+}
+
+/** Render executor session entries as a compact transcript, keeping the newest blocks within maxChars. */
+export function renderTranscript(entries: readonly LooseEntry[], maxChars: number, skipTool: string): string {
+  const blocks: string[] = [];
+  for (const entry of entries) {
+    if (entry.type === "compaction" || entry.type === "branch_summary") {
+      if (entry.summary) blocks.push(`### Earlier context (summary)\n${truncate(entry.summary, 2_000)}`);
+      continue;
+    }
+    if (entry.type !== "message" || !entry.message) continue;
+    const message = entry.message as LooseMessage;
+    const text = extractTextContent(message.content);
+    if (message.role === "user" && text) {
+      blocks.push(`### User\n${truncate(text, 2_000)}`);
+    } else if (message.role === "assistant") {
+      const calls = toolCalls(message.content)
+        .filter((call) => call.name !== skipTool)
+        .map((call) => `→ ${call.name} ${truncate(JSON.stringify(call.arguments), 300)}`);
+      const parts = [text && truncate(text, 2_000), ...calls].filter(Boolean);
+      if (parts.length > 0) blocks.push(`### Executor\n${parts.join("\n")}`);
+    } else if (message.role === "toolResult" && message.toolName !== skipTool) {
+      blocks.push(`← ${message.toolName}${message.isError ? " (error)" : ""}: ${truncate(text, 800)}`);
+    } else if (message.role === "bashExecution" && message.command) {
+      blocks.push(`$ ${message.command} (exit ${message.exitCode ?? "?"})\n${truncate(message.output ?? "", 800)}`);
+    }
+  }
+
+  const kept: string[] = [];
+  let size = 0;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    if (size + block.length > maxChars && kept.length > 0) {
+      kept.unshift("[earlier context omitted]");
+      break;
+    }
+    kept.unshift(block.length > maxChars ? truncate(block, maxChars) : block);
+    size += block.length + 2;
+  }
+  return kept.join("\n\n");
+}
+
+export type AdvisorOutcome = Omit<AdvisorResponse, "id" | "durationMs" | "completedAt">;
+
+/**
+ * Read the advisor's answer to request `id` from its session branch. Returns
+ * undefined while the answer is incomplete: the user aborted the turn or it
+ * produced no text, so the user can steer and the next clean answer counts.
+ */
+export function collectOutcome(entries: readonly LooseEntry[], id: string): AdvisorOutcome | undefined {
+  const marker = requestMarker(id);
+  const start = findLastIndex(entries, (entry) => {
+    const message = entry.message as LooseMessage | undefined;
+    return entry.type === "message" && message?.role === "user" && extractTextContent(message.content).startsWith(marker);
+  });
+  if (start === -1) return undefined;
+
+  const steering: string[] = [];
+  const usage: AdvisorUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  let last: LooseMessage | undefined;
+  for (const entry of entries.slice(start + 1)) {
+    if (entry.type !== "message" || !entry.message) continue;
+    const message = entry.message as LooseMessage;
+    if (message.role === "user") {
+      const text = extractTextContent(message.content);
+      if (text) steering.push(text);
+    } else if (message.role === "assistant") {
+      last = message;
+      usage.input += message.usage?.input ?? 0;
+      usage.output += message.usage?.output ?? 0;
+      usage.cacheRead += message.usage?.cacheRead ?? 0;
+      usage.cacheWrite += message.usage?.cacheWrite ?? 0;
+      usage.cost += message.usage?.cost?.total ?? 0;
+    }
+  }
+  if (!last || last.stopReason === "aborted") return undefined;
+
+  const model = `${last.provider ?? "?"}/${last.model ?? "?"}`;
+  if (last.stopReason === "error") {
+    return { error: last.errorMessage || "the advisor model returned an error", steering, model, usage };
+  }
+  const reply = extractTextContent(last.content);
+  return reply ? { reply, steering, model, usage } : undefined;
+}

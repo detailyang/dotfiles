@@ -1,0 +1,234 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-advisor-test-"));
+process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
+delete process.env.PI_ADVISOR_ROLE;
+for (const key of ["TERM_PROGRAM", "REX_SESSION", "REX_BLOCK", "HERDR_BIN_PATH"]) delete process.env[key];
+process.env.HERDR_PANE_ID = "w1:p1";
+
+const advisor = await import("../extensions/advisor/index.ts");
+const bridge = await import("../extensions/advisor/bridge.ts");
+const mux = await import("../extensions/advisor/mux.ts");
+
+const CONFIG = join(AGENT_DIR, "advisor.json");
+const REASONING = { provider: "p", id: "big", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", minimal: null } };
+
+function user(text: string, id = text) {
+  return { type: "message", id, message: { role: "user", content: [{ type: "text", text }] } };
+}
+function assistant(text: string, extra: Record<string, unknown> = {}) {
+  return {
+    type: "message", id: `a-${text}`,
+    message: {
+      role: "assistant", content: [{ type: "text", text }], provider: "p", model: "big", stopReason: "stop",
+      usage: { input: 10, output: 5, cacheRead: 1, cacheWrite: 0, cost: { total: 0.01 } }, ...extra,
+    },
+  };
+}
+
+test("config persists model, thinking, and ratio but never the mode", () => {
+  advisor.saveConfig({ provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5, mode: "on" } as never, CONFIG);
+  assert.deepEqual(JSON.parse(readFileSync(CONFIG, "utf8")), { provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5 });
+  assert.deepEqual(advisor.loadConfig(CONFIG), { provider: "p", modelId: "big", thinking: "xhigh", splitRatio: 0.5 });
+  writeFileSync(CONFIG, JSON.stringify({ thinking: "bogus", splitRatio: 5 }));
+  assert.deepEqual(advisor.loadConfig(CONFIG), { thinking: "high", splitRatio: 0.4 });
+});
+
+test("thinking levels follow the model's capabilities", () => {
+  assert.deepEqual(advisor.supportedThinkingLevels(REASONING), ["off", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(advisor.supportedThinkingLevels({ provider: "p", id: "x" }), ["off"]);
+  assert.equal(advisor.clampThinking(REASONING, "max"), "xhigh");
+  assert.equal(advisor.clampThinking(REASONING, "minimal"), "low");
+  assert.equal(advisor.clampThinking({ provider: "p", id: "x" }, "high"), "off");
+});
+
+test("launch script restricts the advisor to read-only tools and quotes every word", () => {
+  const script = advisor.buildLaunchScript({
+    bridgeDir: "/tmp/pi-advisor-1-ab", cwd: "/work/it's", promptFile: "/tmp/pi-advisor-1-ab/advisor-prompt.md",
+    model: { provider: "p", modelId: "big", thinking: "high" },
+  });
+  assert.match(script, /^#!\/bin\/sh\n/);
+  assert.match(script, /cd '\/work\/it'\\''s' \|\| exit 1/);
+  assert.match(script, /PI_ADVISOR_ROLE=advisor PI_ADVISOR_BRIDGE='\/tmp\/pi-advisor-1-ab'/);
+  for (const flag of ["'--no-session'", "'--tools' 'read,grep,find,ls'", "'--exclude-tools' 'mcp__*'", "'--no-mcp'", "'-ne'", "'--thinking' 'high'"]) {
+    assert.ok(script.includes(flag), flag);
+  }
+  assert.match(script, /\nexec '/);
+});
+
+test("mux host prefers the terminal named by TERM_PROGRAM", () => {
+  const both = { HERDR_PANE_ID: "w1:p1", REX_SESSION: "s", REX_BLOCK: "b", REX_BIN_DIR: "/opt/rex/bin" };
+  assert.deepEqual(mux.resolveMuxHost({ ...both, TERM_PROGRAM: "rex" }),
+    { provider: "rex", command: "/opt/rex/bin/rex", sessionId: "s", blockId: "b" });
+  assert.deepEqual(mux.resolveMuxHost(both), { provider: "herdr", command: "herdr", paneId: "w1:p1" });
+  assert.ok("error" in mux.resolveMuxHost({}));
+});
+
+test("herdr split gives the advisor its share and runs the launch script", async () => {
+  const calls: string[][] = [];
+  const pi = {
+    exec: async (command: string, args: string[]) => {
+      calls.push([command, ...args]);
+      return args[1] === "split"
+        ? { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p2" } } }), stderr: "" }
+        : { code: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  const pane = await mux.openPane(pi as never, { provider: "herdr", command: "herdr", paneId: "w1:p1" }, "/w", 0.4, "/tmp/d/launch.sh");
+  assert.deepEqual(pane, { provider: "herdr", id: "w1:p2" });
+  assert.deepEqual(calls[0], ["herdr", "pane", "split", "w1:p1", "--direction", "right", "--ratio", "0.60", "--cwd", "/w", "--no-focus"]);
+  assert.deepEqual(calls[1], ["herdr", "pane", "run", "w1:p2", "exec /tmp/d/launch.sh"]);
+});
+
+test("outcome waits for a clean answer and reports steering", () => {
+  const marker = `${bridge.requestMarker("r1")} · R1]`;
+  assert.equal(bridge.collectOutcome([user(marker), assistant("partial", { stopReason: "aborted" })], "r1"), undefined);
+  assert.equal(bridge.collectOutcome([user("other")], "r1"), undefined);
+
+  const outcome = bridge.collectOutcome([
+    user(marker), assistant("partial", { stopReason: "aborted" }), user("focus on auth"), assistant("Use plan B."),
+  ], "r1");
+  assert.equal(outcome?.reply, "Use plan B.");
+  assert.deepEqual(outcome?.steering, ["focus on auth"]);
+  assert.equal(outcome?.model, "p/big");
+  assert.equal(outcome?.usage.input, 20);
+
+  const failed = bridge.collectOutcome([user(marker), assistant("", { stopReason: "error", errorMessage: "429" })], "r1");
+  assert.equal(failed?.error, "429");
+});
+
+test("transcript keeps the newest context and skips advisor tool traffic", () => {
+  const entries = [
+    user("old ".repeat(200), "u1"),
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "ask_advisor", arguments: {} }, { type: "toolCall", name: "read", arguments: { path: "a.ts" } }] } },
+    { type: "message", message: { role: "toolResult", toolName: "ask_advisor", content: [{ type: "text", text: "SECRET" }] } },
+    user("newest question", "u2"),
+  ];
+  const text = bridge.renderTranscript(entries as never, 200, "ask_advisor");
+  assert.match(text, /newest question/);
+  assert.match(text, /earlier context omitted/);
+  assert.doesNotMatch(text, /SECRET/);
+  assert.match(bridge.renderTranscript(entries as never, 10_000, "ask_advisor"), /→ read \{"path":"a.ts"\}/);
+});
+
+function executorHarness() {
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const execCalls: string[][] = [];
+  let active = ["read", "bash", "ask_advisor"];
+  const statuses: Array<string | undefined> = [];
+  const sent: string[] = [];
+  const execResult = (args: string[]) => args[1] === "split"
+    ? { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" }
+    : { code: 0, stdout: "{}", stderr: "" };
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    registerShortcut() {},
+    getActiveTools: () => [...active],
+    setActiveTools: (next: string[]) => { active = [...next]; },
+    sendUserMessage: async (text: string) => { sent.push(text); },
+    exec: async (command: string, args: string[]) => { execCalls.push([command, ...args]); return execResult(args); },
+  };
+  const model = { provider: "p", id: "big", reasoning: true };
+  const ctx = {
+    cwd: "/work", hasUI: true, model,
+    isIdle: () => true,
+    sessionManager: { getBranch: () => [user("fix the bug", "e1")] },
+    modelRegistry: { find: (provider: string, id: string) => (provider === "p" && id === "big" ? model : undefined), getAvailable: () => [model] },
+    ui: { setStatus: (_key: string, text: string | undefined) => statuses.push(text), notify() {}, select: async () => undefined },
+  };
+  advisor.default(pi as never);
+  const emit = async (name: string, event: any = {}) => {
+    for (const handler of handlers.get(name) ?? []) await handler({ type: name, ...event }, ctx);
+  };
+  return {
+    tools, ctx, sent, statuses, execCalls, emit,
+    active: () => active,
+    command: (name: string, args = "") => commands.get(name).handler(args, ctx),
+  };
+}
+
+test("tool stays hidden while off and once disarms after a completed run", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  assert.deepEqual(h.active(), ["read", "bash"]);
+  assert.equal(h.statuses.at(-1), undefined);
+
+  await h.command("ask", "should I split this module?");
+  assert.ok(h.active().includes("ask_advisor"));
+  assert.match(h.sent[0]!, /should I split this module\?[\s\S]*ask_advisor/);
+  assert.equal(h.statuses.at(-1), "Advisor (once): p/big [high]");
+
+  await h.emit("agent_settled", { aborted: true });
+  assert.ok(h.active().includes("ask_advisor"), "an aborted run keeps once armed");
+  await h.emit("agent_settled", { aborted: false });
+  assert.deepEqual(h.active(), ["read", "bash"]);
+
+  const result = await h.tools.get("ask_advisor").execute("t", { question: "q" }, undefined, undefined, h.ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /off/);
+});
+
+test("ask_advisor round-trips through the bridge and enforces the per-run cap", async () => {
+  writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4 }));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.emit("agent_start");
+
+  // Stand-in for the advisor pane: a live process id and a responder loop.
+  const fakeAdvisor = spawn("sleep", ["60"], { stdio: "ignore" });
+  const bridgeDir = () => {
+    const call = h.execCalls.find((args) => args[2] === "run");
+    return call ? call[4]!.replace(/^exec /, "").replace(/\/launch\.sh$/, "") : undefined;
+  };
+  let seen = "";
+  const responder = setInterval(() => {
+    const dir = bridgeDir();
+    if (!dir) return;
+    if (!existsSync(join(dir, "ready.json"))) bridge.writeJsonAtomic(dir, "ready.json", { pid: fakeAdvisor.pid, startedAt: Date.now() });
+    const request = bridge.readJson<any>(dir, "request.json");
+    if (!request || request.id === seen) return;
+    seen = request.id;
+    bridge.writeJsonAtomic(dir, "response.json", {
+      id: request.id, reply: `answer to R${request.round}: ${request.body.includes("fix the bug") ? "saw context" : "no context"}`,
+      steering: [], model: "p/big", usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      durationMs: 1500, completedAt: Date.now(),
+    });
+  }, 20);
+
+  try {
+    const tool = h.tools.get("ask_advisor");
+    const first = await tool.execute("t1", { question: "plan ok?" }, undefined, undefined, h.ctx);
+    assert.equal(first.isError, undefined);
+    assert.match(first.content[0].text, /^\[Advisor R1 · p\/big · 2s · 120 tokens\]\n\nanswer to R1: saw context/);
+    const script = readFileSync(join(bridgeDir()!, "launch.sh"), "utf8");
+    assert.match(script, /'--model' 'big'/);
+
+    const second = await tool.execute("t2", { question: "and now?" }, undefined, undefined, h.ctx);
+    assert.match(second.content[0].text, /answer to R2: no context/, "later rounds send only new entries");
+    assert.equal(h.execCalls.filter((args) => args[2] === "split").length, 1, "the pane is reused");
+    assert.equal(h.statuses.at(-1), "Advisor (on): p/big [high] · R2");
+
+    for (let index = 0; index < 3; index += 1) await tool.execute(`t${index + 3}`, { question: "more" }, undefined, undefined, h.ctx);
+    const capped = await tool.execute("t6", { question: "again" }, undefined, undefined, h.ctx);
+    assert.match(capped.content[0].text, /limit reached/);
+    await h.emit("agent_start");
+    const reset = await tool.execute("t7", { question: "new run", new_topic: true }, undefined, undefined, h.ctx);
+    assert.match(reset.content[0].text, /^\[Advisor R1 /);
+  } finally {
+    clearInterval(responder);
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+  assert.ok(h.execCalls.some((args) => args[2] === "close" && args[3] === "w1:p9"));
+  assert.equal(fakeAdvisor.signalCode ?? "SIGTERM", "SIGTERM");
+});

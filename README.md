@@ -31,6 +31,8 @@ guides you through GSC data and business context, then prioritizes SEO content w
 [`/continue 2h`](home/.pi/pi-ybw/extensions/continue/README.md) sends `continue`
 after two hours; `/continue` sends it now.
 `/btw` forks the current conversation into a new pane or tab, or a Rex floating window.
+[`/ask`](home/.pi/pi-ybw/extensions/advisor/README.md) consults a read-only
+Advisor model in a side pane; `/advisor` configures it.
 [Translate](home/.pi/pi-ybw/extensions/translate/README.md) reviews prompts in the
 language you're learning, teaches native-language prompts, and offers `/t` and
 `/flashcards`.
