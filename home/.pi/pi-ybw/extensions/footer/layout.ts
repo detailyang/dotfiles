@@ -1,40 +1,45 @@
 import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export interface FooterInfo {
-  cwd: string;
+  /** Current directory name only, not the full path. */
+  dir: string;
   branch?: string | null;
   ahead?: number;
   behind?: number;
   model?: string;
   thinking?: string;
   context?: { tokens: number | null; window: number };
-  cost?: number;
+  cacheHit?: number;
   statuses?: string[];
 }
 
 export type FooterRole =
-  | "path" | "branch" | "sync" | "model" | "thinking" | "context" | "warning" | "error"
-  | "cost" | "status" | "separator";
+  | "dir" | "branch" | "sync" | "model" | "thinking"
+  | "context" | "warning" | "error" | "cache" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
 
 // Each width step adds the next field. Earlier fields matter more on a phone.
-// Before "path", the directory may shorten; from "path" on, it keeps up to PATH_FULL columns.
 const FEATURES = [
-  "context", "model", "branch", "sync", "thinking", "path", "window", "branchFull", "fullModel", "cost", "statuses",
+  "context", "model", "branch", "sync", "thinking", "window", "meter",
+  "branchFull", "fullModel", "cache", "statuses",
 ] as const;
 type Feature = (typeof FEATURES)[number];
 
 const GROUP_GAP = 2;
-const PATH_MIN = 12;
-const PATH_FULL = 40;
+// Keep the whole name until the name itself exceeds this budget.
+const DIR_FULL = 16;
 const BRANCH_SHORT = 14;
 const BRANCH_FULL = 32;
 const MODEL_SHORT = 20;
 const MODEL_FULL = 48;
+const METER_CELLS = 8;
 const ELLIPSIS = "…";
+const FILLED = "▰";
+const EMPTY = "▱";
 
 const width = (tokens: Token[]) => tokens.reduce((sum, [, text]) => sum + visibleWidth(text), 0);
+
 /** Clip unstyled text without the reset codes that truncateToWidth inserts. */
 function clip(text: string, max: number): string {
   if (visibleWidth(text) <= max) return text;
@@ -52,22 +57,24 @@ export function formatTokens(count: number): string {
   return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
 }
 
-/** Keep the deepest directories: `~/a/b/c` becomes `…/b/c`, then `c`, then `c…`. */
-function fitPath(path: string, max: number): string {
-  if (visibleWidth(path) <= max) return path;
-  const parts = path.split("/");
-  for (let start = 1; start < parts.length; start++) {
-    const candidate = `${ELLIPSIS}/${parts.slice(start).join("/")}`;
-    if (visibleWidth(candidate) <= max) return candidate;
-  }
-  return clip(parts.at(-1) || path, max);
+function percentOf(context: NonNullable<FooterInfo["context"]>): number | null {
+  return context.tokens === null || context.window <= 0 ? null : (context.tokens / context.window) * 100;
+}
+
+/** Pi's default footer uses the same thresholds. */
+function severity(percent: number): FooterRole {
+  return percent > 90 ? "error" : percent > 70 ? "warning" : "context";
 }
 
 function contextTokens(context: NonNullable<FooterInfo["context"]>, withWindow: boolean): Token {
-  const percent = context.tokens === null || context.window <= 0 ? null : (context.tokens / context.window) * 100;
+  const percent = percentOf(context);
   const text = `${percent === null ? "?" : `${Math.round(percent)}%`}${withWindow ? `/${formatTokens(context.window)}` : ""}`;
-  // Pi's default footer uses the same thresholds.
-  return [percent !== null && percent > 90 ? "error" : percent !== null && percent > 70 ? "warning" : "context", text];
+  return [percent === null ? "context" : severity(percent), text];
+}
+
+function meter(percent: number): string {
+  const filled = Math.min(METER_CELLS, Math.max(0, Math.round((percent / 100) * METER_CELLS)));
+  return FILLED.repeat(filled) + EMPTY.repeat(METER_CELLS - filled);
 }
 
 const has = (level: number, feature: Feature) => FEATURES.indexOf(feature) <= level;
@@ -87,9 +94,15 @@ function compose(info: FooterInfo, level: number) {
     if (info.thinking && on("thinking")) model.push([null, " "], ["thinking", info.thinking]);
     groups.push(model);
   }
-  if (info.context) groups.push([contextTokens(info.context, on("window"))]);
-  if (info.cost && on("cost")) groups.push([["cost", `$${info.cost.toFixed(3)}`]]);
-  const right = groups.flatMap((group, index) => (index ? [[ "separator", " · " ] as Token, ...group] : group));
+  if (info.context) {
+    const percent = percentOf(info.context);
+    const group: Token[] = [];
+    if (percent !== null && on("meter")) group.push([severity(percent), meter(percent)], [null, " "]);
+    group.push(contextTokens(info.context, on("window")));
+    groups.push(group);
+  }
+  if (info.cacheHit !== undefined && on("cache")) groups.push([["cache", `CH ${Math.round(info.cacheHit)}%`]]);
+  const right = groups.flatMap((group, index) => (index ? [["separator", " · "] as Token, ...group] : group));
 
   const statuses = info.statuses?.filter(Boolean) ?? [];
   const statusText = statuses.join("  ");
@@ -111,16 +124,14 @@ function line(left: Token[], right: Token[], total: number, style: FooterStyle):
  */
 export function layoutFooter(info: FooterInfo, total: number, style: FooterStyle): string[] {
   if (total <= 0) return [];
-  const pathMin = Math.min(PATH_MIN, visibleWidth(info.cwd.split("/").at(-1) || info.cwd));
 
   let chosen: { left: Token[]; right: Token[]; overflow: string } | undefined;
   for (let level = FEATURES.length - 1; level >= 1 && !chosen; level--) {
     const { branch, right, overflow } = compose(info, level);
     const fixed = width(branch) + (branch.length ? GROUP_GAP : 0) + width(right) + (right.length ? GROUP_GAP : 0);
     const room = total - fixed;
-    if (room < (has(level, "path") ? Math.min(visibleWidth(info.cwd), PATH_FULL) : pathMin)) continue;
-    const path = fitPath(info.cwd, room);
-    const left: Token[] = path ? [["path", path]] : [];
+    if (room < Math.min(visibleWidth(info.dir), DIR_FULL)) continue;
+    const left: Token[] = info.dir ? [["dir", clip(info.dir, room)]] : [];
     if (branch.length) left.push(...(left.length ? [[null, " ".repeat(GROUP_GAP)] as Token] : []), ...branch);
     chosen = { left, right, overflow };
   }

@@ -1,51 +1,47 @@
 /**
- * Responsive footer: location on the left, model and context on the right.
+ * Responsive footer: directory and branch on the left, model and usage on the right.
  *
- *   ~/art/github/dotfiles  main ↑2      Advisor · waiting  group/opus xhigh · 42%/356k · $0.123
- *   dotfiles  main ↑2                                                   opus xhigh · 42%
+ *   dotfiles  main ↑2↓1     Advisor · waiting  opus xhigh · ▰▰▰▱▱▱▱▱ 42%/356k · CH 87%
+ *   pi-ybw  main ↑2↓1                                  opus xhigh · 42%
  *
  * `/footer` switches between this footer and Pi's default until the next reload.
  */
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { homedir } from "node:os";
-import { sep } from "node:path";
+import { basename } from "node:path";
 import { readDivergence } from "./git.ts";
-import { layoutFooter, type FooterInfo, type FooterRole } from "./layout.ts";
+import { layoutFooter, type FooterInfo, type FooterRole, type FooterStyle } from "./layout.ts";
 
-type Snapshot = Pick<FooterInfo, "cwd" | "model" | "context" | "cost"> & { thinking?: ThinkingLevel };
+interface Snapshot {
+  dir: string;
+  model?: string;
+  thinking?: ThinkingLevel;
+  context?: FooterInfo["context"];
+  cacheHit?: number;
+}
 
-const COLORS: Record<Exclude<FooterRole, "thinking">, ThemeColor> = {
-  path: "dim",
+const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
   branch: "muted",
   sync: "accent",
-  model: "text",
   context: "dim",
   warning: "warning",
   error: "error",
-  cost: "dim",
+  cache: "dim",
   status: "muted",
   separator: "dim",
 };
 
-function displayPath(cwd: string): string {
-  const home = homedir();
-  if (cwd === home) return "~";
-  return cwd.startsWith(home + sep) ? `~${cwd.slice(home.length)}` : cwd;
-}
-
-/** Session total like Pi's footer; subscription logins have no meaningful price. */
-function sessionCost(ctx: ExtensionContext): number | undefined {
-  let total = 0;
+/** Cache-hit rate of the latest assistant response, like Pi's footer. */
+function cacheHitRate(ctx: ExtensionContext): number | undefined {
+  let rate: number | undefined;
   for (const entry of ctx.sessionManager.getEntries()) {
-    const usage = entry.type === "message"
-      ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
-      : (entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
-    total += usage?.cost.total ?? 0;
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    const usage = entry.message.usage;
+    const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
+    if (prompt > 0) rate = (usage.cacheRead / prompt) * 100;
   }
-  if (!(total > 0) || (ctx.model && ctx.modelRegistry.isUsingOAuth(ctx.model))) return undefined;
-  return total;
+  return rate;
 }
 
 function sanitize(text: string): string {
@@ -55,7 +51,7 @@ function sanitize(text: string): string {
 export default function footer(pi: ExtensionAPI) {
   let enabled = true;
   let cwd = process.cwd();
-  let snapshot: Snapshot = { cwd: displayPath(cwd) };
+  let snapshot: Snapshot = { dir: basename(cwd) || cwd };
   let divergence: { ahead: number; behind: number } | undefined;
   let gitRequest = 0;
   let mounted: { requestRender(): void; branch(): string | null } | undefined;
@@ -79,11 +75,11 @@ export default function footer(pi: ExtensionAPI) {
     const usage = ctx.getContextUsage();
     const thinking = ctx.model?.reasoning ? pi.getThinkingLevel() : undefined;
     snapshot = {
-      cwd: displayPath(cwd),
+      dir: basename(cwd) || cwd,
       model: ctx.model?.id,
       thinking: thinking === "off" ? undefined : thinking,
       context: usage ? { tokens: usage.tokens, window: usage.contextWindow } : undefined,
-      cost: sessionCost(ctx),
+      cacheHit: cacheHitRate(ctx),
     };
     refreshGit();
     mounted?.requestRender();
@@ -104,9 +100,11 @@ export default function footer(pi: ExtensionAPI) {
         tui.requestRender();
       });
       refreshGit();
-      const style = (role: FooterRole, text: string) => role === "thinking"
-        ? theme.getThinkingBorderColor(snapshot.thinking ?? "off")(text)
-        : theme.fg(COLORS[role], text);
+      const style: FooterStyle = (role, text) => {
+        if (role === "thinking") return theme.getThinkingBorderColor(snapshot.thinking ?? "off")(text);
+        if (role === "dir" || role === "model") return theme.bold(theme.fg("text", text));
+        return theme.fg(COLORS[role], text);
+      };
       return {
         render(width: number): string[] {
           const statuses = [...footerData.getExtensionStatuses()]

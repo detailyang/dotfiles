@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import footerExtension from "../extensions/footer/index.ts";
 import { readDivergence } from "../extensions/footer/git.ts";
@@ -19,7 +19,11 @@ function setup(mode = "tui") {
   });
   harness.ctx.ui.setFooter = (factory: any) => installs.push(factory);
   harness.pi.getThinkingLevel = () => "high";
-  const theme = { fg: (_color: string, text: string) => text, getThinkingBorderColor: () => (text: string) => text };
+  const theme = {
+    fg: (_color: string, text: string) => text,
+    bold: (text: string) => text,
+    getThinkingBorderColor: () => (text: string) => text,
+  };
   const footerData = {
     getGitBranch: () => null,
     getExtensionStatuses: () => new Map([["b", "second"], ["a", "first\nline"], ["c", "  "]]),
@@ -35,7 +39,8 @@ test("installs a footer that renders the session snapshot in the TUI", async (t)
   const footer = mount();
   t.after(() => footer.dispose());
   const [line] = footer.render(100);
-  assert.match(line, /first line {2}second {2}group\/opus high · 25%\/200k$/);
+  assert.ok(line.startsWith(`${basename(tmpdir())} `), line);
+  assert.match(line, /first line {2}second {2}group\/opus high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
   assert.equal(line.length, 100);
 });
 
