@@ -20,7 +20,7 @@ type Token = [role: FooterRole | null, text: string];
 // Each width step adds the next field. Earlier fields matter more on a phone.
 const FEATURES = [
   "context", "model", "branch", "thinking", "window", "meter",
-  "branchFull", "fullModel", "cache", "statuses",
+  "branchFull", "fullModel", "cache",
 ] as const;
 type Feature = (typeof FEATURES)[number];
 
@@ -101,12 +101,7 @@ function compose(info: FooterInfo, level: number) {
   }
   if (info.cacheHit !== undefined && on("cache")) groups.push([["cache", `CH ${Math.round(info.cacheHit)}%`]]);
   const right = groups.flatMap((group, index) => (index ? [["separator", " · "] as Token, ...group] : group));
-
-  const statuses = info.statuses?.filter(Boolean) ?? [];
-  const statusText = statuses.join("  ");
-  const inline = statusText !== "" && on("statuses");
-  if (inline) right.unshift(["status", statusText], [null, "  "]);
-  return { branch, right, overflow: inline ? "" : statusText };
+  return { branch, right };
 }
 
 function line(left: Token[], right: Token[], total: number, style: FooterStyle): string {
@@ -117,30 +112,32 @@ function line(left: Token[], right: Token[], total: number, style: FooterStyle):
 }
 
 /**
- * Render a one-line footer, plus a status line when extension statuses do not fit.
+ * Render the footer line, plus one status line when any extension status exists.
+ * The status line is independent of width, so resizing never changes the footer height.
  * Fields appear in FEATURES order as width grows, so resizing never swaps one field for another.
  */
 export function layoutFooter(info: FooterInfo, total: number, style: FooterStyle): string[] {
   if (total <= 0) return [];
 
-  let chosen: { left: Token[]; right: Token[]; overflow: string } | undefined;
+  let chosen: { left: Token[]; right: Token[] } | undefined;
   for (let level = FEATURES.length - 1; level >= 1 && !chosen; level--) {
-    const { branch, right, overflow } = compose(info, level);
+    const { branch, right } = compose(info, level);
     const fixed = width(branch) + (branch.length ? LEFT_GAP : 0) + width(right) + (right.length ? GROUP_GAP : 0);
     const room = total - fixed;
     if (room < Math.min(visibleWidth(info.dir), DIR_FULL)) continue;
     const left: Token[] = info.dir ? [["dir", clip(info.dir, room)]] : [];
     if (branch.length) left.push(...(left.length ? [[null, " ".repeat(LEFT_GAP)] as Token] : []), ...branch);
-    chosen = { left, right, overflow };
+    chosen = { left, right };
   }
   // Too narrow for a location: keep the model if possible, then context alone.
   for (let level = 1; level >= 0 && !chosen; level--) {
-    const { right, overflow } = compose(info, level);
-    if (width(right) <= total || level === 0) chosen = { left: [], right, overflow };
+    const { right } = compose(info, level);
+    if (width(right) <= total || level === 0) chosen = { left: [], right };
   }
 
-  const { left, right, overflow } = chosen!;
+  const { left, right } = chosen!;
   const lines = [line(left, right, total, style)];
-  if (overflow) lines.push(truncateToWidth(style("status", overflow), total, ELLIPSIS));
+  const statusText = (info.statuses ?? []).filter(Boolean).join("  ");
+  if (statusText) lines.push(truncateToWidth(style("status", statusText), total, ELLIPSIS));
   return lines;
 }
