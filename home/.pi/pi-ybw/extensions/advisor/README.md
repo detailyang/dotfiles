@@ -44,13 +44,22 @@ open:
 2. **Approval and verdict.** The Executor shows you the exact command list and
    asks for confirmation before running it. It then reports each approved check
    with its exit status and output (or `NOT RUN`), and the advisor replies
-   `VERDICT: PASS` or `VERDICT: FAIL`.
+   `VERDICT: PASS` or `VERDICT: FAIL`. A check counts as run when quoting or
+   spacing differs, or when the agent chained it as `a && b`; the report then
+   names the chain whose status it shares. Long output keeps its start and end.
 
+A reply that the extension cannot parse gets one retry with a format reminder.
 `FAIL` sends the issues back, and the agent re-runs the same approved checks;
-after two fix rounds the loop stops. Obvious destructive commands are filtered
-out before approval, shown in a warning, and reported to the advisor as dropped;
-the command list still comes from a model, so always read it before approving
-it. Reviews do not count toward `maxCalls`.
+after two fix rounds the loop stops. A new prompt withdraws a pending review
+request, so the next `ask_advisor` call does not wait behind it.
+
+The extension reads each command into words and operators, not only text
+patterns. Write detection follows flags, redirects, `sh -c`, and
+`find -exec`, and ignores words inside quotes: `mkdir -p` is a write and
+`grep "mkdir"` is not. Checks that write files, change Git history, use
+`sudo`, or change shared services are dropped before approval, shown in a
+warning, and reported to the advisor. The list still comes from a model, so
+always read it before approving it. Reviews do not count toward `maxCalls`.
 
 The Executor footer does not show an Advisor status; the mode and model stay in
 `/advisor` and in the advisor pane's own footer. The pane opens without focus on
@@ -60,10 +69,10 @@ pane is safe; the next call reopens it. Quitting or replacing the Executor
 session closes it.
 
 The pane follows the Executor's project trust decision but starts with context
-files, skills, prompt templates, and other extensions disabled. Its system prompt
-is always pinned: a copy of `~/.pi/agent/SYSTEM.md` when it exists, otherwise a
-minimal advisor prompt. A trusted project's `.pi/SYSTEM.md` is therefore never
-loaded. Missing credentials are reported before a pane is opened.
+files, skills, prompt templates, and other extensions disabled. Its whole system
+prompt is `advisor-prompt.md`: the global `~/.pi/agent/SYSTEM.md` and a trusted
+project's `.pi/SYSTEM.md` are never loaded. Missing credentials are reported
+before a pane is opened.
 The Advisor starts with `--no-tools`, and its extension blocks any tool call.
 It sees the Executor transcript and the evidence the Executor sends; requests go
 to the provider you selected, which may differ from the Executor's provider.

@@ -127,6 +127,19 @@ function truncate(text: string, max: number): string {
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}… (${trimmed.length - max} more chars)`;
 }
 
+/**
+ * Clip command output to `max` characters, keeping both ends. Test runners,
+ * compilers, and make print the failure and the summary last, so a head-only
+ * clip would hide exactly the evidence the advisor needs.
+ */
+export function clipOutput(text: string, max: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  const head = Math.floor(max / 3);
+  const tail = max - head;
+  return `${trimmed.slice(0, head)}\n… (${trimmed.length - max} chars omitted) …\n${trimmed.slice(-tail)}`;
+}
+
 function toolCalls(content: unknown): Array<{ name: string; arguments: unknown }> {
   if (!Array.isArray(content)) return [];
   return content.filter((part): part is { type: "toolCall"; name: string; arguments: unknown } =>
@@ -160,9 +173,9 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
       const parts = [text && truncate(text, 2_000), ...calls].filter(Boolean);
       if (parts.length > 0) blocks.push({ text: `### Executor\n${parts.join("\n")}`, pin: false });
     } else if (message.role === "toolResult" && message.toolName !== skipTool) {
-      blocks.push({ text: `← ${message.toolName}${message.isError ? " (error)" : ""}: ${truncate(text, 800)}`, pin: false });
+      blocks.push({ text: `← ${message.toolName}${message.isError ? " (error)" : ""}: ${clipOutput(text, 800)}`, pin: false });
     } else if (message.role === "bashExecution" && message.command) {
-      const output = truncate(message.output ?? "", 800);
+      const output = clipOutput(message.output ?? "", 800);
       blocks.push({ text: `$ ${message.command} (exit ${message.exitCode ?? "?"})\n${output}`, pin: false });
     }
   }
@@ -206,15 +219,17 @@ export type ReviewPlan = { commands: string[]; verdict?: "pass" | "fail" };
 
 /**
  * Read the acceptance checks from a review-plan reply: the first fenced `sh`
- * block, one command per line, with `$ ` prompts and comments stripped. Only
- * shell fences count, so an expected-output block is not mistaken for commands.
+ * block, one command per line, with `$ ` prompts and comments stripped. A line
+ * that ends in a backslash continues on the next line. Only shell fences
+ * count, so an expected-output block is not mistaken for commands.
  * A verdict only applies when the reply has no commands: a command or prose
  * that happens to contain "VERDICT: PASS" must not skip the checks.
  */
 export function parseReviewPlan(reply: string): ReviewPlan {
   const commands: string[] = [];
   for (const fence of reply.matchAll(/```(?:sh|bash|shell|zsh)\b[^\n]*\n([\s\S]*?)```/g)) {
-    for (const line of fence[1]!.split("\n")) {
+    const joined = fence[1]!.replace(/[ \t]*\\\n[ \t]*/g, " ");
+    for (const line of joined.split("\n")) {
       const command = line.trim().replace(/^\$\s+/, "");
       if (!command || command.startsWith("#") || command.length > 500) continue;
       if (commands.length < 5) commands.push(command);
@@ -228,7 +243,8 @@ export function parseReviewPlan(reply: string): ReviewPlan {
  * Read the advisor's verdict from the first un-fenced line that starts with
  * `VERDICT:`. Command blocks and quoted expected output are ignored, and the
  * match is anchored so prose such as "I will reply VERDICT: PASS" is not a
- * verdict.
+ * verdict. Markdown around the label (`**VERDICT:** PASS`, `## Verdict: FAIL`)
+ * is accepted, because models add it even when told not to.
  */
 export function parseVerdict(reply: string): "pass" | "fail" | undefined {
   let inFence = false;
@@ -239,7 +255,7 @@ export function parseVerdict(reply: string): "pass" | "fail" | undefined {
       continue;
     }
     if (inFence || !line) continue;
-    const match = /^(?:\*\*)?VERDICT:\s*(?:\*\*)?(PASS|FAIL)\b/i.exec(line);
+    const match = /^(?:#{1,6}\s*)?(?:[*_]{1,2})?VERDICT(?:[*_]{1,2})?\s*:\s*(?:[*_]{1,2})?\s*(PASS|FAIL)\b/i.exec(line);
     if (match) return match[1]!.toLowerCase() as "pass" | "fail";
   }
   return undefined;

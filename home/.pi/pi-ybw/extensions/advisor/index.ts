@@ -11,6 +11,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/
 import { Type } from "typebox";
 
 import {
+  clipOutput,
   collectOutcome,
   emptyUsage,
   FILES,
@@ -34,6 +35,9 @@ import {
 } from "./bridge.ts";
 import { extractTextContent } from "../shared/transcript.ts";
 import { closePane, openPane, resolveMuxHost, type MuxHost, type MuxPane } from "./mux.ts";
+import { checkCoverage, unsafeCheck, writesWorkspace } from "./shell.ts";
+
+export { unsafeCheck, writesWorkspace };
 
 export const TOOL_NAME = "ask_advisor";
 const STATUS_KEY = "advisor";
@@ -44,21 +48,13 @@ const HEARTBEAT_STALE_MS = 8_000;
 const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
 /** Tools whose use means the run changed the workspace, so a review is warranted. */
 const EDIT_TOOLS = new Set(["edit", "write", "multi_edit", "apply_patch"]);
-/** A successful command that likely writes files even when no edit tool ran. */
-const MUTATING_COMMAND = /\b(?:sed\s+-[a-z]*i|perl\s+-[a-z]*i|git\s+(?:apply|am|cherry-pick|rebase|merge|checkout|restore)|patch(?:\s|$)|tee(?:\s|$)|mv(?:\s|$)|cp(?:\s|$)|rm(?:\s|$)|mkdir(?:\s|$)|touch(?:\s|$)|ln(?:\s|$)|chmod(?:\s|$)|chown(?:\s|$)|truncate(?:\s|$)|dd(?:\s|$)|npm\s+(?:install|ci|update)|pnpm\s+(?:add|install)|yarn\s+(?:add|install)|pip(?:3)?\s+install|cargo\s+(?:add|install)|go\s+get|curl\s+[^|]*-[oO]\s|wget\s)\b/i;
-/** Shell redirection that writes a real path; ignore 2>/dev/null and 2>&1. */
-const WRITE_REDIRECT = /(^|[^>])>{1,2}\s*(?!\/dev\/null)[^\s&|]/;
 const MAX_REVIEWS_PER_RUN = 2;
 const REVIEW_PROMPT_START_TIMEOUT_MS = 15_000;
 const REVIEW_CHECK_PREFIX = "The advisor set acceptance checks";
 const REVIEW_FIX_PREFIX = "The advisor reviewed your finished work and rejected it";
-/** Acceptance commands come from a model, so refuse anything that writes or deploys. */
-const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push|reset\s+--hard|clean\s+-[a-z]*f[a-z]*)|drop\s+(table|database)|truncate\s+table|npm\s+publish|docker\s+(rm|system\s+prune)|kubectl\s+(delete|apply)|terraform\s+(apply|destroy))\b/i;
 const STALE_BRIDGE_MS = 60_000;
 const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
-/** Used when the user has no global SYSTEM.md, so a trusted project cannot supply one. */
-const ADVISOR_BASE_PROMPT = "You are Pi running as the Advisor. Follow the role instructions appended to this system prompt.\n";
 
 export type AdvisorMode = "off" | "on";
 export type AdvisorLimits = {
@@ -196,8 +192,6 @@ export function buildLaunchScript(options: {
   promptFile: string;
   /** Follow the Executor's trust decision so pi does not warn about an untrusted pane. */
   projectTrusted: boolean;
-  /** Pin the global system prompt so a trusted project cannot replace it with .pi/SYSTEM.md. */
-  systemPromptFile?: string;
 }): string {
   const argv = [
     process.execPath, process.argv[1] ?? "pi",
@@ -205,12 +199,15 @@ export function buildLaunchScript(options: {
     // Context files, skills, prompt templates, and other extensions stay off:
     // the advisor must not inherit project instructions or hooks.
     options.projectTrusted ? "--approve" : "--no-approve", "-nc", "-ns", "-np",
-    ...(options.systemPromptFile ? ["--system-prompt", options.systemPromptFile] : []),
+    // Pin the whole system prompt to the advisor role: without --system-prompt,
+    // pi's default prompt applies and a trusted project's .pi/SYSTEM.md can be
+    // discovered instead.
+    "--system-prompt", options.promptFile,
     "--provider", options.model.provider, "--model", options.model.modelId, "--thinking", options.model.thinking,
     // The advisor model is expensive: it plans and decides, the executor runs
     // every tool and reports the evidence back.
     "--no-tools",
-    "-ne", "-e", ENTRY_FILE, "--append-system-prompt", options.promptFile,
+    "-ne", "-e", ENTRY_FILE,
   ];
   return [
     "#!/bin/sh",
@@ -630,24 +627,12 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       removeFile(dir, name);
     }
     const launch = join(dir, FILES.launch);
-    // Always pin the system prompt: without --system-prompt, a trusted project's
-    // .pi/SYSTEM.md would be discovered and injected into the advisor.
-    const systemPromptFile = join(dir, "system-prompt.md");
-    const globalSystemPrompt = join(getAgentDir(), "SYSTEM.md");
-    let basePrompt = ADVISOR_BASE_PROMPT;
-    try {
-      if (existsSync(globalSystemPrompt)) basePrompt = readFileSync(globalSystemPrompt, "utf8");
-    } catch {
-      // Fall back to the minimal advisor base prompt.
-    }
-    writeFileSync(systemPromptFile, basePrompt, { mode: 0o600 });
     writeFileSync(launch, buildLaunchScript({
       bridgeDir: dir,
       cwd: ctx.cwd,
       model,
       promptFile: join(dir, "advisor-prompt.md"),
       projectTrusted: ctx.isProjectTrusted(),
-      systemPromptFile,
     }), { mode: 0o700 });
 
     let opened: MuxPane;
@@ -754,7 +739,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
           "## Commands run in this run",
           "",
           ...runVerifications.slice(-8).map((entry) =>
-            `$ ${clip(entry.command, 300)}${entry.isError ? "  (failed)" : ""}\n\`\`\`\n${clip(entry.output, 600)}\n\`\`\``),
+            `$ ${clip(entry.command, 300)}${entry.isError ? "  (failed)" : ""}\n\`\`\`\n${clipOutput(entry.output, 600)}\n\`\`\``),
         ].join("\n")
       : "";
     const wanted = checks.length > 0
@@ -762,18 +747,26 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       : "";
     // Match the approved commands to what actually ran. The advisor must be able
     // to tell a passed check from a check that was never executed, even after a
-    // busy run pushes its command out of the last-eight window.
+    // busy run pushes its command out of the last-eight window. Quoting and
+    // spacing do not matter, and a check chained as `a && b` still ran; its
+    // status is then the chain's, which the line says.
     const checkResults = checks.length > 0
       ? [
           "## Acceptance check results",
           "",
           ...checks.flatMap((command, index) => {
-            const matches = runVerifications.filter((entry) => entry.command.trim() === command.trim());
-            const last = matches.at(-1);
-            if (!last) return [`${index + 1}. \`${clip(command, 300)}\` — NOT RUN`];
+            let match: { entry: (typeof runVerifications)[number]; how: "exact" | "within" } | undefined;
+            for (const entry of runVerifications) {
+              const how = checkCoverage(entry.command, command);
+              if (how === "exact" || (how === "within" && match?.how !== "exact")) match = { entry, how };
+            }
+            if (!match) return [`${index + 1}. \`${clip(command, 300)}\` — NOT RUN`];
+            const { entry, how } = match;
+            const status = entry.isError ? "FAILED" : "exit 0";
+            const label = how === "exact" ? status : `ran within \`${clip(entry.command, 300)}\`, ${status}`;
             return [
-              `${index + 1}. \`${clip(command, 300)}\` — ${last.isError ? "FAILED" : "exit 0"}`,
-              `\`\`\`\n${clip(last.output, 600)}\n\`\`\``,
+              `${index + 1}. \`${clip(command, 300)}\` — ${label}`,
+              `\`\`\`\n${clipOutput(entry.output, 1_500)}\n\`\`\``,
             ];
           }),
         ].join("\n")
@@ -812,15 +805,20 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     ].join("\n\n");
   };
 
+  /**
+   * One review request and its answer. A failure carries its reason, so the
+   * user sees "the pane closed" instead of a generic timeout.
+   */
   const exchange = async (
     ctx: ExtensionContext,
     build: (id: string) => string,
-    signal?: AbortSignal,
-  ): Promise<AdvisorResponse | undefined> => {
+    signal: AbortSignal,
+  ): Promise<{ reply: string } | { error: string }> => {
     const dir = bridgeDir;
     const resolved = resolveModel(ctx);
-    if (!dir || !resolved) return undefined;
-    if ((await acquireBridge(signal)) !== "ok") return undefined;
+    if (!dir || !resolved) return { error: "the advisor pane or model is unavailable" };
+    const lock = await acquireBridge(signal);
+    if (lock !== "ok") return { error: lock === "busy" ? "another advisor call held the pane too long" : "cancelled" };
     try {
       const id = `${process.pid}-${++requestSeq}`;
       removeFile(dir, FILES.response);
@@ -831,27 +829,28 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       const started = Date.now();
       let lastCheck = 0;
       while (Date.now() - started < config.timeoutSeconds * 1_000) {
-        if (signal?.aborted) {
+        if (signal.aborted) {
           cancelRequest(dir, id);
-          return undefined;
+          return { error: "cancelled" };
         }
         const response = tryReadJson<AdvisorResponse>(dir, FILES.response);
         if (response?.id === id) {
           clearRequest(dir, id);
-          return response;
+          return response.error ? { error: response.error } : { reply: response.reply ?? "" };
         }
         const elapsed = Date.now() - started;
         if (elapsed - lastCheck >= 2_000) {
           lastCheck = elapsed;
           if (!paneAlive()) {
+            // Keep `pane`: the next ask_advisor call closes it before it reopens.
             cancelRequest(dir, id);
-            return undefined;
+            return { error: "the advisor pane closed before it answered" };
           }
         }
         await delay(POLL_MS);
       }
       cancelRequest(dir, id);
-      return undefined;
+      return { error: `no answer within ${config.timeoutSeconds}s` };
     } finally {
       releaseBridge();
     }
@@ -942,6 +941,29 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     );
   };
 
+  /**
+   * Ask once, and once more with a format reminder when `parsed` rejects the
+   * reply. Models occasionally wrap commands in prose, forget the fence, or
+   * bury the verdict; one corrective round is cheaper than abandoning an
+   * otherwise good review.
+   */
+  const exchangeParsed = async (
+    ctx: ExtensionContext,
+    build: (id: string) => string,
+    parsed: (reply: string) => boolean,
+    reminder: string,
+    signal: AbortSignal,
+  ): Promise<{ reply: string } | { error: string }> => {
+    const first = await exchange(ctx, build, signal);
+    if ("error" in first || parsed(first.reply) || signal.aborted) return first;
+    return exchange(ctx, (id) => [build(id), "## Format reminder", reminder].join("\n\n"), signal);
+  };
+
+  const reviewFailed = (ctx: ExtensionContext, error: string) => {
+    finishReview();
+    ctx.ui.notify(`Advisor review failed: ${error}.`, "error");
+  };
+
   /** Ask for acceptance checks first, then judge the output of running them. */
   const advanceReview = async (ctx: ExtensionContext, epoch: number, signal: AbortSignal) => {
     const current = () => !signal.aborted && epoch === reviewEpoch;
@@ -963,41 +985,34 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       // Keep files from an earlier task pass when a direct FAIL sends us back
       // for another round of acceptance checks.
       reviewFiles = [...new Set([...reviewFiles, ...changedPaths])];
-      let response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles), signal);
+      const readable = (reply: string) => {
+        const plan = parseReviewPlan(reply);
+        return plan.commands.length > 0 || plan.verdict !== undefined;
+      };
+      const response = await exchangeParsed(
+        ctx,
+        (id) => checkBody(ctx, id, reviewFiles),
+        readable,
+        "Your previous reply had neither a shell block nor a verdict. Reply again with exactly one fenced sh block (at most five commands, one per line), or put VERDICT: PASS or VERDICT: FAIL on its own first line.",
+        signal,
+      );
       if (!current()) return;
-      if (!response || response.error) {
-        finishReview();
-        ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
+      if ("error" in response) {
+        reviewFailed(ctx, response.error);
         return;
       }
-      let plan = parseReviewPlan(response.reply ?? "");
-      if (plan.commands.length === 0 && !plan.verdict) {
-        // Models occasionally wrap commands in prose or forget the fence. One
-        // corrective round is cheaper than abandoning an otherwise good review.
-        response = await exchange(ctx, (id) => [
-          checkBody(ctx, id, reviewFiles),
-          "## Format reminder",
-          "Your previous reply had neither a shell block nor a verdict. Reply again with exactly one fenced sh block (at most five commands, one per line), or put VERDICT: PASS or VERDICT: FAIL on its own first line.",
-        ].join("\n\n"), signal);
-        if (!current()) return;
-        if (!response || response.error) {
-          finishReview();
-          ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
-          return;
-        }
-        plan = parseReviewPlan(response.reply ?? "");
-      }
+      const plan = parseReviewPlan(response.reply);
       if (plan.commands.length === 0) {
         if (!plan.verdict) {
           finishReview();
           ctx.ui.notify("Advisor review reply had no parsable checks or verdict; read its pane.", "error");
           return;
         }
-        await handleVerdict(ctx, response.reply ?? "");
+        await handleVerdict(ctx, response.reply);
         return;
       }
-      const rejected = plan.commands.filter((command) => UNSAFE_COMMAND.test(command));
-      const commands = plan.commands.filter((command) => !UNSAFE_COMMAND.test(command));
+      const rejected = plan.commands.filter(unsafeCheck);
+      const commands = plan.commands.filter((command) => !unsafeCheck(command));
       reviewDropped = rejected;
       if (rejected.length > 0) {
         ctx.ui.notify(
@@ -1020,7 +1035,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       reviewChecks = commands;
       reviewStage = "verdict";
       await sendBack(ctx, [
-        `${REVIEW_CHECK_PREFIX} for this task. Run each one exactly from the project root, without changing code first, and report every command with its exit status and key output:`,
+        `${REVIEW_CHECK_PREFIX} for this task. Run each one exactly as written, in its own bash call, from the project root, without changing code first. Report every command with its exit status and key output:`,
         "",
         ...commands.map((command, index) => `${index + 1}. \`${command}\``),
       ].join("\n"));
@@ -1031,14 +1046,21 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     if (reviewStage === "verdict") {
       // A fix round may touch new files; include them in the verdict evidence.
       reviewFiles = [...new Set([...reviewFiles, ...changedPaths])];
-      const response = await exchange(ctx, (id) => verdictBody(ctx, id, reviewFiles, reviewChecks));
+      // Pass the signal: a new prompt must withdraw this request and free the
+      // bridge, not hold it until the answer timeout.
+      const response = await exchangeParsed(
+        ctx,
+        (id) => verdictBody(ctx, id, reviewFiles, reviewChecks),
+        (reply) => parseVerdict(reply) !== undefined,
+        "Your previous reply had no verdict line. Reply again with `VERDICT: PASS` or `VERDICT: FAIL` alone on the first line, then the issues as file:line with the required fix.",
+        signal,
+      );
       if (!current()) return;
-      if (!response || response.error) {
-        finishReview();
-        ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
+      if ("error" in response) {
+        reviewFailed(ctx, response.error);
         return;
       }
-      await handleVerdict(ctx, response.reply ?? "");
+      await handleVerdict(ctx, response.reply);
     }
   };
 
@@ -1307,7 +1329,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       if (mode === "off") setMode("on");
       const question = args.trim();
       if (!question) {
-        ctx.ui.notify("Advisor armed for the next run.", "info");
+        ctx.ui.notify("Advisor: on.", "info");
         return;
       }
       const prompt = `${question}\n\nConsult the advisor with ${TOOL_NAME} about this before you act.`;
@@ -1377,7 +1399,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     });
     // Bash can edit files without an edit tool (sed -i, redirection, package
     // installs). Treat a successful write-like command as review-worthy.
-    if (tool.isError !== true && (MUTATING_COMMAND.test(command) || WRITE_REDIRECT.test(command))) {
+    if (tool.isError !== true && writesWorkspace(command)) {
       changedThisRun = true;
       bashChangedThisRun = true;
     }
