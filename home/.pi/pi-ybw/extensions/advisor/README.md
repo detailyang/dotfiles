@@ -28,6 +28,16 @@ Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are cappe
 3. The Executor carries out the plan, then calls `ask_advisor` again with the
    results in `evidence`. Later rounds send only the transcript since the last
    answer, so the Advisor's conversation keeps the context.
+4. Each answer ends with `NEXT: CONTINUE`, `NEXT: DONE`, or `NEXT: ASK_USER`.
+   A missing line counts as `CONTINUE`.
+
+A task started with `/ask` is driven by the Advisor. When the Executor stops
+before the Advisor said `DONE` or `ASK_USER`, the extension sends it back with
+a follow-up to report to `ask_advisor` instead of waiting for you. The
+follow-up continues the same run, so the call cap still applies. The drive
+ends on `DONE`, on `Esc`, at the call cap, after two ignored follow-ups, or
+with `/advisor off`. After `ASK_USER`, your answer resumes it. Turning the
+Advisor on with `/advisor` or `Alt+A` alone does not drive the task.
 
 ## Final review
 

@@ -18,6 +18,7 @@ import {
   findLastIndex,
   isProcessAlive,
   parseReviewPlan,
+  parseNext,
   parseVerdict,
   removeFile,
   renderTranscript,
@@ -28,6 +29,7 @@ import {
   tryReadJson,
   writeJsonAtomic,
   type AdvisorModel,
+  type AdvisorNext,
   type AdvisorRequest,
   type AdvisorResponse,
   type ReadyInfo,
@@ -53,7 +55,14 @@ const REVIEW_PROMPT_START_TIMEOUT_MS = 15_000;
 const REVIEW_CHECK_PREFIX = "The advisor set acceptance checks";
 const REVIEW_FIX_PREFIX = "The advisor reviewed your finished work and rejected it";
 const STALE_BRIDGE_MS = 60_000;
-const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
+const REPORT_BACK: Record<AdvisorNext, string> = {
+  continue: "\n\n[Carry out this plan yourself, then call ask_advisor again with the results in `evidence`. Ask the advisor, not the user, for the next decision; stop only when it replies NEXT: DONE or NEXT: ASK_USER.]",
+  done: "\n\n[The advisor considers the task done. Summarize the result for the user.]",
+  ask_user: "\n\n[The advisor needs the user's decision. Put its question to the user and stop.]",
+};
+/** Follow-ups in a row that the executor may ignore before the drive stops. */
+const MAX_IDLE_NUDGES = 2;
+const DRIVE_MESSAGE_TYPE = "advisor-drive";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
 export type AdvisorMode = "off" | "on";
@@ -507,6 +516,17 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let reviewEpoch = 0;
   let reviewController: AbortController | undefined;
   let reviewPromptTimer: ReturnType<typeof setTimeout> | undefined;
+  // A task started with /ask is driven by the advisor: when the executor stops
+  // before the advisor says DONE or ASK_USER, it is sent back to report.
+  let driving = false;
+  let lastNext: AdvisorNext | undefined;
+  let idleNudges = 0;
+
+  const stopDrive = () => {
+    driving = false;
+    lastNext = undefined;
+    idleNudges = 0;
+  };
 
   const clearReviewPromptTimer = () => {
     if (reviewPromptTimer) clearTimeout(reviewPromptTimer);
@@ -533,7 +553,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   const setMode = (next: AdvisorMode) => {
     mode = next;
-    if (next === "off") abortReview();
+    if (next === "off") {
+      abortReview();
+      stopDrive();
+    }
     syncTools();
   };
 
@@ -1189,6 +1212,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
             round = roundNumber;
             nextFresh = false;
             lastEntryId = endId;
+            const next = parseNext(response.reply ?? "") ?? "continue";
+            lastNext = next;
+            idleNudges = 0;
+            if (next === "done") driving = false;
             const seconds = Math.round(response.durationMs / 1000);
             const tokens = response.usage.input + response.usage.output + response.usage.cacheRead;
             const header = `[Advisor R${roundNumber} · ${response.model} · ${seconds}s · ${tokens} tokens]`;
@@ -1196,8 +1223,8 @@ function registerExecutorRole(pi: ExtensionAPI): void {
               ? `\n\nThe user steered the advisor in its pane:\n${response.steering.map((text) => `- ${text}`).join("\n")}`
               : "";
             return {
-              content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}${REPORT_BACK}` }],
-              details: { round: roundNumber, model: response.model, usage: response.usage, durationMs: response.durationMs },
+              content: [{ type: "text", text: `${header}\n\n${response.reply ?? ""}${steering}${REPORT_BACK[next]}` }],
+              details: { round: roundNumber, next, model: response.model, usage: response.usage, durationMs: response.durationMs },
             };
           }
           const elapsed = Date.now() - started;
@@ -1332,7 +1359,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         ctx.ui.notify("Advisor: on.", "info");
         return;
       }
-      const prompt = `${question}\n\nConsult the advisor with ${TOOL_NAME} about this before you act.`;
+      const prompt = `${question}\n\nThe advisor drives this task. Consult it with ${TOOL_NAME} before you act, carry out each plan, and report the results back with ${TOOL_NAME}. Ask it, not me, for decisions; stop only when it replies NEXT: DONE or NEXT: ASK_USER.`;
+      stopDrive();
+      driving = true;
       await pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
     },
   });
@@ -1370,6 +1399,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       return;
     }
     bashChangedThisRun = false;
+    // A new prompt (an /ask task, or your answer to ASK_USER) needs a fresh
+    // decision; the drive itself lasts until DONE, Esc, or /advisor off.
+    lastNext = undefined;
+    idleNudges = 0;
     runTask = event.prompt;
     runStartIndex = ctx.sessionManager.getBranch().length;
     if (reviewStage !== "off") finishReview();
@@ -1405,6 +1438,41 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     }
   });
 
+  // Send the executor back to the advisor when it stops mid-task. agent_end
+  // still runs inside the agent run, so a follow-up queued here continues the
+  // same run: the call cap, the run's evidence, and the final review carry over.
+  pi.on("agent_end", (event, ctx) => {
+    if (!driving) return;
+    const messages = (event as { messages?: Array<{ role?: string; stopReason?: string }> }).messages ?? [];
+    const last = [...messages].reverse().find((message) => message.role === "assistant");
+    if (ctx.signal?.aborted || last?.stopReason === "aborted") {
+      // Esc means the user takes over.
+      stopDrive();
+      return;
+    }
+    if (last?.stopReason !== "stop" || mode !== "on" || reviewStage !== "off") return;
+    if (lastNext === "done" || lastNext === "ask_user" || ctx.hasPendingMessages()) return;
+    if (callsThisRun >= config.maxCalls) {
+      stopDrive();
+      ctx.ui.notify(`Advisor drive stopped: ${config.maxCalls} calls in this run.`, "info");
+      return;
+    }
+    if (idleNudges >= MAX_IDLE_NUDGES) {
+      stopDrive();
+      ctx.ui.notify("Advisor drive stopped: the agent did not report back.", "info");
+      return;
+    }
+    idleNudges += 1;
+    const asked = lastNext === undefined
+      ? `You have not consulted the advisor for this step. Call ${TOOL_NAME} now with your progress and open questions in \`evidence\`.`
+      : `The advisor has not said the task is done. Call ${TOOL_NAME} now with the results of its last plan in \`evidence\`, including any question you were about to ask the user.`;
+    pi.sendMessage({
+      customType: DRIVE_MESSAGE_TYPE,
+      content: `${asked} Do not wait for the user unless the advisor replies NEXT: ASK_USER.`,
+      display: true,
+    }, { deliverAs: "followUp", triggerTurn: true });
+  });
+
   pi.on("agent_settled", (_event, ctx) => {
     // AgentSettledEvent has no `aborted` field. A non-stop last assistant means
     // the run was aborted or otherwise did not finish, so its work is not ready
@@ -1428,6 +1496,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
 
   // Rewinding the transcript makes the advisor's later rounds stale.
   pi.on("session_tree", () => {
+    stopDrive();
     nextFresh = true;
     lastEntryId = undefined;
     finishReview();

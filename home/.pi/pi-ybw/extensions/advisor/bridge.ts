@@ -261,6 +261,29 @@ export function parseVerdict(reply: string): "pass" | "fail" | undefined {
   return undefined;
 }
 
+export type AdvisorNext = "continue" | "done" | "ask_user";
+
+/**
+ * Read the advisor's `NEXT:` line, which says whether the executor should keep
+ * reporting back, has finished, or must hand a decision to the human. The last
+ * un-fenced match wins, because the format puts it at the end of the reply.
+ */
+export function parseNext(reply: string): AdvisorNext | undefined {
+  let inFence = false;
+  let next: AdvisorNext | undefined;
+  for (const raw of reply.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !line) continue;
+    const match = /^(?:\d+\.\s*)?(?:#{1,6}\s*)?(?:[*_]{1,2})?NEXT(?:[*_]{1,2})?\s*:\s*(?:[*_`]{1,2})?\s*(CONTINUE|DONE|ASK[_ ]USER)\b/i.exec(line);
+    if (match) next = match[1]!.toLowerCase().replace(" ", "_") as AdvisorNext;
+  }
+  return next;
+}
+
 export function requestIndex(entries: readonly LooseEntry[], id: string): number {
   const marker = requestMarker(id);
   return findLastIndex(entries, (entry) => {
