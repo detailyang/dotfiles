@@ -7,8 +7,8 @@ dotfiles (main)     Advisor · waiting  opus xhigh · 42%/356k · 87%
 dotfiles (main)                                          opus xhigh · 42%
 ```
 
-The left group shows the current directory name, then the Git branch in
-parentheses. The full path, parent directories, and upstream divergence counts
+The left group shows the current directory name in bold accent color, then the
+Git branch in parentheses in the link color. The full path, parent directories, and upstream divergence counts
 are intentionally hidden. The right group shows the model name (falling back to
 the model ID), thinking level, context usage, and the latest prompt cache-hit
 rate.
