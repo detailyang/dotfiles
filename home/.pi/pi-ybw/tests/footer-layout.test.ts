@@ -15,17 +15,25 @@ const full: FooterInfo = {
 };
 const render = (width: number, info: FooterInfo = full) => layoutFooter(info, width, plain);
 
-test("desktop width shows every field on one line", () => {
+test("desktop width shows every field on one line, plus statuses below", () => {
   const lines = render(160);
-  assert.equal(lines.length, 1);
+  assert.equal(lines.length, 2);
   for (const text of [
     "dotfiles (feat/responsive-footer)", "group/opus-20251101 xhigh",
-    "▰▰▰▱▱▱▱▱ 42%/356k", "CH 87%", "Advisor · waiting", "🌐 auto",
+    "▰▰▰▱▱▱▱▱ 42%/356k", "CH 87%",
   ]) {
     assert.ok(lines[0].includes(text), `${text} missing from ${lines[0]}`);
   }
-  assert.doesNotMatch(lines[0], /art\/github|\$0\.|↑|↓/);
+  assert.equal(lines[1], "Advisor · waiting  🌐 auto");
+  assert.doesNotMatch(lines[0], /art\/github|\$0\.|↑|↓|Advisor/);
   assert.equal(visibleWidth(lines[0]), 160);
+});
+
+test("the footer height depends on statuses, never on width", () => {
+  for (let width = 10; width <= 200; width++) {
+    assert.equal(render(width).length, 2, `statuses at width ${width}`);
+    assert.equal(render(width, { ...full, statuses: [] }).length, 1, `no statuses at width ${width}`);
+  }
 });
 
 test("phone width keeps location, model, and context, and moves statuses below", () => {
@@ -45,7 +53,7 @@ test("fields drop in priority order as the terminal narrows", () => {
   };
   const order = [
     "42%", "opus", "feat/", "xhigh", "/356k",
-    "▰▰▰", "responsive-footer", "20251101", "CH 87%", "Advisor",
+    "▰▰▰", "responsive-footer", "20251101", "CH 87%",
   ].map(firstWidth);
   assert.deepEqual([...order].sort((a, b) => a - b), order, `appearance widths: ${order.join(", ")}`);
   assert.ok(order.every(Number.isFinite));

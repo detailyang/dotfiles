@@ -35,10 +35,11 @@ test("installs a footer that renders the session snapshot in the TUI", async (t)
   await harness.emit("session_start");
   const footer = mount();
   t.after(() => footer.dispose());
-  const [line] = footer.render(100);
+  const [line, status] = footer.render(100);
   assert.ok(line.startsWith(`${basename(tmpdir())} `), line);
-  assert.match(line, /first line {2}second {2}Opus 4\.5 high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
+  assert.match(line, /Opus 4\.5 high · ▰▰▱▱▱▱▱▱ 25%\/200k$/);
   assert.equal(line.length, 100);
+  assert.equal(status, "first line  second");
 });
 
 test("/footer toggles between this footer and Pi's default", async () => {
