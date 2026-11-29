@@ -47,9 +47,10 @@ open:
    `VERDICT: PASS` or `VERDICT: FAIL`.
 
 `FAIL` sends the issues back, and the agent re-runs the same approved checks;
-after two fix rounds the loop stops. Obvious destructive commands are refused,
-but the command list comes from a model: always read it before approving it.
-Reviews do not count toward `maxCalls`.
+after two fix rounds the loop stops. Obvious destructive commands are filtered
+out before approval, shown in a warning, and reported to the advisor as dropped;
+the command list still comes from a model, so always read it before approving
+it. Reviews do not count toward `maxCalls`.
 
 The Executor footer does not show an Advisor status; the mode and model stay in
 `/advisor` and in the advisor pane's own footer. The pane opens without focus on

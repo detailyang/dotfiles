@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
 import {
@@ -52,7 +53,7 @@ const REVIEW_PROMPT_START_TIMEOUT_MS = 15_000;
 const REVIEW_CHECK_PREFIX = "The advisor set acceptance checks";
 const REVIEW_FIX_PREFIX = "The advisor reviewed your finished work and rejected it";
 /** Acceptance commands come from a model, so refuse anything that writes or deploys. */
-const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push|reset\s+--hard|clean\s+-[a-z]*f)|drop\s+(table|database)|truncate\s+table|npm\s+publish|docker\s+(rm|system\s+prune)|kubectl\s+(delete|apply)|terraform\s+(apply|destroy))\b/i;
+const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push|reset\s+--hard|clean\s+-[a-z]*f[a-z]*)|drop\s+(table|database)|truncate\s+table|npm\s+publish|docker\s+(rm|system\s+prune)|kubectl\s+(delete|apply)|terraform\s+(apply|destroy))\b/i;
 const STALE_BRIDGE_MS = 60_000;
 const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
@@ -179,23 +180,13 @@ export function paneHealthy(
 
 type ModelLike = { provider: string; id: string; reasoning?: boolean; thinkingLevelMap?: Record<string, unknown> };
 
-/** Same rule as pi-ai getSupportedThinkingLevels; kept local because the extension view does not export it. */
+/** Thin wrappers keep the executor and advisor on pi-ai's thinking-level rules. */
 export function supportedThinkingLevels(model: ModelLike): ThinkingLevel[] {
-  if (!model.reasoning) return ["off"];
-  return THINKING_LEVELS.filter((level) => {
-    const mapped = model.thinkingLevelMap?.[level];
-    if (mapped === null) return false;
-    return level === "xhigh" || level === "max" ? mapped !== undefined : true;
-  });
+  return getSupportedThinkingLevels(model as never) as ThinkingLevel[];
 }
 
 export function clampThinking(model: ModelLike, level: ThinkingLevel): ThinkingLevel {
-  const supported = supportedThinkingLevels(model);
-  if (supported.includes(level)) return level;
-  const index = THINKING_LEVELS.indexOf(level);
-  return supported.find((candidate) => THINKING_LEVELS.indexOf(candidate) > index)
-    ?? [...supported].reverse().find((candidate) => THINKING_LEVELS.indexOf(candidate) < index)
-    ?? "off";
+  return clampThinkingLevel(model as never, level) as ThinkingLevel;
 }
 
 export function buildLaunchScript(options: {
@@ -504,11 +495,15 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let requestSeq = 0;
   let busy = false;
   let changedThisRun = false;
+  let bashChangedThisRun = false;
   let changedPaths = new Set<string>();
   let runVerifications: Array<{ command: string; isError: boolean; output: string }> = [];
+  let runTask = "";
+  let runStartIndex = 0;
   let reviewStage: "off" | "checks" | "verdict" = "off";
   let reviewTask = "";
   let reviewChecks: string[] = [];
+  let reviewDropped: string[] = [];
   let reviewFiles: string[] = [];
   let reviewCycles = 0;
   let reviewRunning = false;
@@ -697,6 +692,39 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     return "";
   };
 
+  const isReviewPrompt = (text: string): boolean => {
+    const trimmed = text.trimStart();
+    return trimmed.startsWith(REVIEW_CHECK_PREFIX) || trimmed.startsWith(REVIEW_FIX_PREFIX);
+  };
+
+  /** The last real user task, never a synthetic review prompt. */
+  const lastTaskText = (ctx: ExtensionContext): string => {
+    const branch = ctx.sessionManager.getBranch() as Array<{ type: string; message?: { role?: string; content?: unknown } }>;
+    for (let index = branch.length - 1; index >= 0; index -= 1) {
+      const entry = branch[index]!;
+      if (entry.type !== "message" || entry.message?.role !== "user") continue;
+      const text = extractTextContent(entry.message.content);
+      if (text && !isReviewPrompt(text)) return text;
+    }
+    return "";
+  };
+
+  /** Keep the top-level prompt and any steering messages from this run. */
+  const composeTask = (ctx: ExtensionContext): string => {
+    if (!runTask) return lastTaskText(ctx);
+    const texts = [runTask];
+    const branch = ctx.sessionManager.getBranch() as Array<{ type: string; message?: { role?: string; content?: unknown } }>;
+    for (const entry of branch.slice(runStartIndex)) {
+      if (entry.type !== "message" || entry.message?.role !== "user") continue;
+      const text = extractTextContent(entry.message.content);
+      if (!text || isReviewPrompt(text)) continue;
+      // The prompt is usually already the first slice entry; do not duplicate it.
+      if (text === texts[0]) continue;
+      texts.push(text);
+    }
+    return texts.join("\n\n");
+  };
+
   const lastAssistantStopReason = (ctx: ExtensionContext): string | undefined => {
     const branch = ctx.sessionManager.getBranch() as Array<{ type: string; message?: { role?: string; stopReason?: string } }>;
     // Only the assistant that answered the current prompt counts. An abort
@@ -717,9 +745,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   };
 
   const evidenceSections = (files: string[], checks: string[]): string => {
+    const bashNote = bashChangedThisRun ? "(Bash commands also changed the workspace; only edit/write paths are listed.)" : "";
     const fileList = files.length > 0
-      ? `## Files this run changed\n\n${files.slice(0, 30).map((path) => `- ${path}`).join("\n")}`
-      : "";
+      ? `## Files this run changed\n\n${files.slice(0, 30).map((path) => `- ${path}`).join("\n")}${bashNote ? `\n\n${bashNote}` : ""}`
+      : bashNote ? `## Files this run changed\n\n${bashNote}` : "";
     const results = runVerifications.length > 0
       ? [
           "## Commands run in this run",
@@ -749,11 +778,18 @@ function registerExecutorRole(pi: ExtensionAPI): void {
           }),
         ].join("\n")
       : "";
-    return [fileList, wanted, checkResults, results].filter(Boolean).join("\n\n");
+    const dropped = reviewDropped.length > 0
+      ? [
+          "## Checks dropped as unsafe",
+          "",
+          ...reviewDropped.map((command, index) => `${index + 1}. \`${clip(command, 300)}\``),
+        ].join("\n")
+      : "";
+    return [fileList, wanted, checkResults, dropped, results].filter(Boolean).join("\n\n");
   };
 
   const checkBody = (ctx: ExtensionContext, id: string, files: string[]): string => {
-    const task = reviewTask || lastMessageText(ctx, "user") || "(the session has no user message)";
+    const task = reviewTask || lastTaskText(ctx) || "(the session has no user message)";
     const summary = lastMessageText(ctx, "assistant") || "(no summary)";
     return [
       `${requestMarker(id)} · checks`,
@@ -765,7 +801,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   };
 
   const verdictBody = (ctx: ExtensionContext, id: string, files: string[], checks: string[]): string => {
-    const task = reviewTask || lastMessageText(ctx, "user") || "(the session has no user message)";
+    const task = reviewTask || lastTaskText(ctx) || "(the session has no user message)";
     const summary = lastMessageText(ctx, "assistant") || "(no summary)";
     return [
       `${requestMarker(id)} · verdict`,
@@ -826,6 +862,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     reviewStage = "off";
     reviewTask = "";
     reviewChecks = [];
+    reviewDropped = [];
     reviewFiles = [];
     reviewCycles = 0;
   };
@@ -920,7 +957,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     if (reviewStage === "off" || reviewStage === "checks") {
       if (reviewStage === "off") {
         // Snapshot the real task before sendBack() adds synthetic user messages.
-        reviewTask = lastMessageText(ctx, "user") || "(the session has no user message)";
+        reviewTask = composeTask(ctx) || "(the session has no user message)";
       }
       reviewStage = "checks";
       // Keep files from an earlier task pass when a direct FAIL sends us back
@@ -959,7 +996,15 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         await handleVerdict(ctx, response.reply ?? "");
         return;
       }
+      const rejected = plan.commands.filter((command) => UNSAFE_COMMAND.test(command));
       const commands = plan.commands.filter((command) => !UNSAFE_COMMAND.test(command));
+      reviewDropped = rejected;
+      if (rejected.length > 0) {
+        ctx.ui.notify(
+          `Advisor proposed ${rejected.length} unsafe check${rejected.length === 1 ? "" : "s"}; dropped before approval.`,
+          "warning",
+        );
+      }
       if (commands.length === 0) {
         finishReview();
         ctx.ui.notify("Advisor review proposed no safe checks; read its pane.", "error");
@@ -1288,16 +1333,24 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   // top-level prompt also starts a run; agent_start is not a safe reset point
   // because Pi emits it again for retries, overflow recovery, and loop
   // follow-ups, which must keep the run's review and verification evidence.
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     syncTools();
     callsThisRun = 0;
     changedThisRun = false;
     changedPaths = new Set();
     runVerifications = [];
     const prompt = event.prompt.trimStart();
-    const reviewPrompt = prompt.startsWith(REVIEW_CHECK_PREFIX) || prompt.startsWith(REVIEW_FIX_PREFIX);
-    if (reviewStage !== "off" && reviewPrompt) clearReviewPromptTimer();
-    else if (reviewStage !== "off") finishReview();
+    const reviewPrompt = isReviewPrompt(prompt);
+    if (reviewPrompt) {
+      if (reviewStage !== "off") clearReviewPromptTimer();
+      // Keep the task run's bash-write flag so the verdict evidence still says
+      // the file list may be incomplete after the check run starts.
+      return;
+    }
+    bashChangedThisRun = false;
+    runTask = event.prompt;
+    runStartIndex = ctx.sessionManager.getBranch().length;
+    if (reviewStage !== "off") finishReview();
   });
 
   pi.on("tool_result", (event) => {
@@ -1326,6 +1379,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     // installs). Treat a successful write-like command as review-worthy.
     if (tool.isError !== true && (MUTATING_COMMAND.test(command) || WRITE_REDIRECT.test(command))) {
       changedThisRun = true;
+      bashChangedThisRun = true;
     }
   });
 

@@ -860,6 +860,30 @@ test("the advisor plans acceptance checks, and their output decides", async () =
   }
 });
 
+test("the review task keeps steering messages from the same run", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  h.branch().push(user("also keep it read-only", "u-follow"));
+  const fake = startFakeAdvisor(h, 0, (request) => (
+    request.body.includes("· checks") ? "VERDICT: PASS" : "answer"
+  ));
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_result", { toolName: "edit", input: { path: "src/calc.py" }, isError: false });
+    h.say("changed add()");
+    await h.emit("agent_settled");
+    await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
+    const checks = fake.bodies.find((body) => body.includes("· checks"));
+    assert.match(checks!, /## Task\n\nfix the bug\n\nalso keep it read-only/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
 test("a verdict token in a check command does not skip the checks", async () => {
   writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
   const h = executorHarness();
@@ -1027,6 +1051,45 @@ test("a direct checks FAIL keeps the original files for the next round", async (
   }
 });
 
+test("unsafe checks are dropped, shown to you, and reported to the advisor", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict")) return "VERDICT: PASS";
+    if (request.body.includes("· checks")) return "```sh\nprintf ok\ngit push origin main\ngit clean -fd\n```";
+    return "answer";
+  });
+  try {
+    await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
+    await h.emit("tool_result", { toolName: "edit", input: { path: "src/calc.py" }, isError: false });
+    h.say("changed add()");
+    await h.emit("agent_settled");
+    await waitFor(() => (h.sent.length > 0 ? true : undefined));
+    assert.match(h.sent[0]!, /printf ok/);
+    assert.doesNotMatch(h.sent[0]!, /git push/);
+    assert.ok(h.notices.some((notice) => /unsafe check/.test(notice)), h.notices.join(" | "));
+
+    await h.startRun(h.sent.at(-1)!);
+    await h.emit("tool_result", {
+      toolName: "bash", input: { command: "printf ok" }, isError: false,
+      content: [{ type: "text", text: "ok" }],
+    });
+    h.say("checks report");
+    await h.emit("agent_settled");
+    await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
+    const verdict = fake.bodies.find((body) => body.includes("· verdict"));
+    assert.match(verdict!, /## Checks dropped as unsafe[\s\S]*git push origin main/);
+    assert.match(verdict!, /## Checks dropped as unsafe[\s\S]*git clean -fd/);
+    assert.match(verdict!, /## Acceptance check results[\s\S]*printf ok` — exit 0/);
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
 test("unapproved acceptance checks are not sent to the agent", async () => {
   writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
   const h = executorHarness({ confirmChecks: false });
@@ -1137,6 +1200,8 @@ test("a successful bash write is reviewed", async () => {
     await h.emit("agent_settled");
     await waitFor(() => (h.notices.some((notice) => /review: PASS/.test(notice)) ? true : undefined));
     assert.ok(h.notices.some((notice) => /review: PASS/.test(notice)), h.notices.join(" | "));
+    const checks = fake.bodies.find((body) => body.includes("· checks"));
+    assert.match(checks!, /## Files this run changed\n\n\(Bash commands also changed the workspace/);
   } finally {
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });
