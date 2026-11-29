@@ -193,6 +193,25 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
   return [...head, ...marker, ...tail].join("\n\n");
 }
 
+export type ReviewPlan = { commands: string[]; verdict?: "pass" | "fail" };
+
+/**
+ * Read the acceptance checks from a review-plan reply: the first fenced block,
+ * one command per line, with `$ ` prompts and comments stripped.
+ */
+export function parseReviewPlan(reply: string): ReviewPlan {
+  const commands: string[] = [];
+  for (const fence of reply.matchAll(/```(?:sh|bash|shell|zsh|console)?\s*\n([\s\S]*?)```/g)) {
+    for (const line of fence[1]!.split("\n")) {
+      const command = line.trim().replace(/^\$\s+/, "");
+      if (!command || command.startsWith("#") || command.length > 500) continue;
+      if (commands.length < 5) commands.push(command);
+    }
+    if (commands.length > 0) break;
+  }
+  return { commands, verdict: parseVerdict(reply) };
+}
+
 /** Read the advisor's verdict line from a review reply. */
 export function parseVerdict(reply: string): "pass" | "fail" | undefined {
   const match = /\bVERDICT:\s*(PASS|FAIL)\b/i.exec(reply);

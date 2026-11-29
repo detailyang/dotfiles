@@ -14,6 +14,7 @@ import {
   FILES,
   findLastIndex,
   isProcessAlive,
+  parseReviewPlan,
   parseVerdict,
   removeFile,
   renderTranscript,
@@ -43,7 +44,8 @@ const ENTRY_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
 /** Tools whose use means the run changed the workspace, so a review is warranted. */
 const EDIT_TOOLS = new Set(["edit", "write", "multi_edit", "apply_patch"]);
 const MAX_REVIEWS_PER_RUN = 2;
-const MAX_DIFF_CHARS = 8_000;
+/** Acceptance commands come from a model, so refuse anything that writes or deploys. */
+const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push|reset\s+--hard|clean\s+-[a-z]*f)|drop\s+(table|database)|truncate\s+table|npm\s+publish|docker\s+(rm|system\s+prune)|kubectl\s+(delete|apply)|terraform\s+(apply|destroy))\b/i;
 const STALE_BRIDGE_MS = 60_000;
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
 
@@ -70,7 +72,7 @@ export const LIMIT_RANGES = {
 
 const DEFAULT_CONFIG: AdvisorConfig = {
   thinking: "high",
-  splitRatio: 0.4,
+  splitRatio: 0.5,
   maxCalls: 8,
   timeoutSeconds: 1_800,
   queueWaitSeconds: 120,
@@ -398,7 +400,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let changedThisRun = false;
   let changedPaths = new Set<string>();
   let runVerifications: Array<{ command: string; isError: boolean; output: string }> = [];
-  let reviewsThisRun = 0;
+  let reviewStage: "off" | "checks" | "verdict" = "off";
+  let reviewChecks: string[] = [];
+  let reviewFiles: string[] = [];
+  let reviewCycles = 0;
   let reviewFollowUp = false;
 
   const modelLabel = () => (config.provider && config.modelId ? `${config.provider}/${config.modelId}` : "current model");
@@ -515,122 +520,175 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     return "";
   };
 
-  /** Evidence from this run only: the files it touched, its commands, and a scoped diff. */
-  const collectEvidence = async (ctx: ExtensionContext): Promise<string> => {
-    const git = async (args: string[]): Promise<string> => {
-      try {
-        const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout: 10_000 });
-        return result.code === 0 ? result.stdout : "";
-      } catch {
-        return "";
-      }
-    };
-    const paths = [...changedPaths];
-    const status = await git(["status", "--porcelain", "--", ...paths]);
-    const scoped = paths.length > 0 ? ["--", ...paths] : [];
-    let diff = await git(["diff", "HEAD", ...scoped]);
-    if (!diff.trim()) diff = await git(["diff", ...scoped]);
-
-    const files = paths.length > 0
-      ? `## Files this run changed\n\n${paths.slice(0, 30).map((path) => `- ${path}`).join("\n")}`
+  const evidenceSections = (files: string[], checks: string[]): string => {
+    const fileList = files.length > 0
+      ? `## Files this run changed\n\n${files.slice(0, 30).map((path) => `- ${path}`).join("\n")}`
       : "";
-    const verification = runVerifications.length > 0
+    const results = runVerifications.length > 0
       ? [
-          "## Verification commands from this run",
+          "## Commands run in this run",
           "",
-          ...runVerifications.slice(-6).map((entry) =>
+          ...runVerifications.slice(-8).map((entry) =>
             `$ ${clip(entry.command, 300)}${entry.isError ? "  (failed)" : ""}\n\`\`\`\n${clip(entry.output, 600)}\n\`\`\``),
         ].join("\n")
       : "";
-    const workspace = [
-      status.trim() ? `### Status\n\`\`\`\n${clip(status.trim(), 1_200)}\n\`\`\`` : "",
-      diff.trim() ? `### Diff\n\`\`\`diff\n${clip(diff.trim(), MAX_DIFF_CHARS)}\n\`\`\`` : "",
-    ].filter(Boolean).join("\n\n");
-
-    return [files, verification, workspace ? `## Workspace changes\n\n${workspace}` : ""]
-      .filter(Boolean).join("\n\n");
+    const wanted = checks.length > 0
+      ? ["## Acceptance checks requested", "", ...checks.map((command, index) => `${index + 1}. \`${command}\``)].join("\n")
+      : "";
+    return [fileList, wanted, results].filter(Boolean).join("\n\n");
   };
 
-  const reviewBody = (ctx: ExtensionContext, id: string, evidence: string): string => {
+  const checkBody = (ctx: ExtensionContext, id: string, files: string[]): string => {
     const task = lastMessageText(ctx, "user") || "(the session has no user message)";
     const summary = lastMessageText(ctx, "assistant") || "(no summary)";
     return [
-      `${requestMarker(id)} · review]`,
+      `${requestMarker(id)} · checks]`,
       `## Task\n\n${clip(task, 3_000)}`,
       `## Executor's final summary\n\n${clip(summary, 2_000)}`,
-      evidence,
-      `## Your job\n\nJudge whether this work satisfies the task. Reply on the first line with exactly \`VERDICT: PASS\` or \`VERDICT: FAIL\`, then list concrete issues as file:line with the required fix. PASS only when the task is met and no required part is missing or unverified. The diff is evidence, not proof: read the changed files, and check that a verification command actually exercises the requirement. Untracked files may be missing from the diff. Ignore style preferences.`,
+      evidenceSections(files, []),
+      `## Your job\n\nYou are the acceptance reviewer. Decide what would prove the task is really done. Reply with the exact non-destructive commands the executor must run from the project root, in one fenced sh block, one command per line, at most 5. Tests, linters, and running the changed program are ideal. Never propose commands that modify files, services, or data. If the evidence above already proves the task holds, reply with \`VERDICT: PASS\` or \`VERDICT: FAIL\` instead.`,
     ].join("\n\n");
   };
 
-  const waitForReview = async (dir: string, id: string, ctx: ExtensionContext): Promise<AdvisorResponse | undefined> => {
+  const verdictBody = (ctx: ExtensionContext, id: string, files: string[], checks: string[]): string => {
+    const task = lastMessageText(ctx, "user") || "(the session has no user message)";
+    const summary = lastMessageText(ctx, "assistant") || "(no summary)";
+    return [
+      `${requestMarker(id)} · verdict]`,
+      `## Task\n\n${clip(task, 3_000)}`,
+      `## Executor's final summary\n\n${clip(summary, 2_000)}`,
+      evidenceSections(files, checks),
+      `## Your job\n\nJudge whether the task is met, using the commands and outputs above. Reply on the first line with exactly \`VERDICT: PASS\` or \`VERDICT: FAIL\`, then list concrete issues as file:line with the required fix. PASS only when a check actually exercises the requirement and its output shows it holds. Missing or skipped checks are FAIL. Ignore style preferences.`,
+    ].join("\n\n");
+  };
+
+  const exchange = async (
+    ctx: ExtensionContext,
+    build: (id: string) => string,
+    label: string,
+  ): Promise<AdvisorResponse | undefined> => {
+    const dir = bridgeDir;
+    const resolved = resolveModel(ctx);
+    if (!dir || !resolved) return undefined;
+    const id = `${process.pid}-${++requestSeq}`;
+    removeFile(dir, FILES.response);
+    removeFile(dir, FILES.cancel);
+    writeJsonAtomic(dir, FILES.request, {
+      id, round, fresh: false, model: resolved.request, body: build(id), createdAt: Date.now(),
+    } satisfies AdvisorRequest);
+    ctx.ui.setStatus(STATUS_KEY, `Advisor · ${label}`);
+
     const started = Date.now();
     let lastCheck = 0;
     while (Date.now() - started < config.timeoutSeconds * 1_000) {
       const response = tryReadJson<AdvisorResponse>(dir, FILES.response);
-      if (response?.id === id) return response;
+      if (response?.id === id) {
+        updateStatus(ctx);
+        return response;
+      }
       const elapsed = Date.now() - started;
       if (elapsed - lastCheck >= 2_000) {
         lastCheck = elapsed;
-        if (!paneAlive()) return undefined;
-        ctx.ui.setStatus(STATUS_KEY, `Advisor · reviewing · ${Math.round(elapsed / 1_000)}s`);
+        if (!paneAlive()) {
+          updateStatus(ctx);
+          return undefined;
+        }
+        ctx.ui.setStatus(STATUS_KEY, `Advisor · ${label} · ${Math.round(elapsed / 1_000)}s`);
       }
       await delay(POLL_MS);
     }
+    updateStatus(ctx);
     return undefined;
   };
 
-  /** After a run that changed files, let the advisor accept or reject the work. */
-  const runFinalReview = async (ctx: ExtensionContext) => {
-    const resolved = resolveModel(ctx);
-    if (!bridgeDir || !resolved || !paneAlive()) return;
-    const evidence = await collectEvidence(ctx);
-    if (!evidence) return;
+  const finishReview = () => {
+    reviewStage = "off";
+    reviewChecks = [];
+    reviewFiles = [];
+    reviewCycles = 0;
+  };
 
-    const dir = bridgeDir;
-    const id = `${process.pid}-${++requestSeq}`;
-    reviewsThisRun += 1;
-    removeFile(dir, FILES.response);
-    removeFile(dir, FILES.cancel);
-    writeJsonAtomic(dir, FILES.request, {
-      id, round, fresh: false, model: resolved.request, body: reviewBody(ctx, id, evidence), createdAt: Date.now(),
-    } satisfies AdvisorRequest);
-    ctx.ui.setStatus(STATUS_KEY, "Advisor · reviewing");
-    const response = await waitForReview(dir, id, ctx);
-    updateStatus(ctx);
+  const sendBack = async (ctx: ExtensionContext, text: string) => {
+    reviewFollowUp = true;
+    await pi.sendUserMessage(text, ctx.isIdle() && !ctx.hasPendingMessages() ? undefined : { deliverAs: "followUp" });
+  };
 
-    if (!response) {
-      ctx.ui.notify("Advisor review timed out; the pane keeps its work.", "error");
-      return;
-    }
-    if (response.error) {
-      ctx.ui.notify(`Advisor review failed: ${response.error}`, "error");
-      return;
-    }
-    const verdict = parseVerdict(response.reply ?? "");
+  const handleVerdict = async (ctx: ExtensionContext, reply: string) => {
+    const verdict = parseVerdict(reply);
     if (verdict === "pass") {
+      finishReview();
       ctx.ui.notify("Advisor review: PASS.", "info");
       return;
     }
     if (verdict !== "fail") {
+      finishReview();
       ctx.ui.notify("Advisor review gave no VERDICT line; read its pane.", "error");
       return;
     }
-    if (reviewsThisRun >= MAX_REVIEWS_PER_RUN) {
+    if (reviewCycles >= MAX_REVIEWS_PER_RUN) {
+      finishReview();
       ctx.ui.notify(`Advisor review still FAIL after ${MAX_REVIEWS_PER_RUN} passes. Read its pane.`, "error");
       return;
     }
-
-    reviewFollowUp = true;
-    const text = [
-      `The advisor reviewed your finished work and rejected it (${reviewsThisRun}/${MAX_REVIEWS_PER_RUN}):`,
+    reviewCycles += 1;
+    const rerun = reviewChecks.length > 0
+      ? `\n\nThen re-run these acceptance checks and report their output:\n${reviewChecks.map((command, index) => `${index + 1}. \`${command}\``).join("\n")}`
+      : "";
+    reviewStage = reviewChecks.length > 0 ? "verdict" : "checks";
+    await sendBack(ctx, [
+      `The advisor reviewed your finished work and rejected it (${reviewCycles}/${MAX_REVIEWS_PER_RUN}):`,
       "",
-      response.reply ?? "",
+      reply,
       "",
-      "Fix these issues, verify the fixes, then summarize again.",
-    ].join("\n");
-    await pi.sendUserMessage(text, ctx.isIdle() && !ctx.hasPendingMessages() ? undefined : { deliverAs: "followUp" });
+      `Fix these issues and verify the fixes.${rerun}`,
+    ].join("\n"));
     ctx.ui.notify("Advisor review: FAIL. Sending the issues back to the agent.", "info");
+  };
+
+  /** Ask for acceptance checks first, then judge the output of running them. */
+  const advanceReview = async (ctx: ExtensionContext) => {
+    if (!bridgeDir || !paneAlive() || !resolveModel(ctx)) return;
+
+    if (reviewStage === "off" || reviewStage === "checks") {
+      reviewStage = "checks";
+      reviewFiles = [...changedPaths];
+      const response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles), "planning checks");
+      if (!response || response.error) {
+        finishReview();
+        ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
+        return;
+      }
+      const plan = parseReviewPlan(response.reply ?? "");
+      if (plan.verdict || plan.commands.length === 0) {
+        await handleVerdict(ctx, response.reply ?? "");
+        return;
+      }
+      const commands = plan.commands.filter((command) => !UNSAFE_COMMAND.test(command));
+      if (commands.length === 0) {
+        finishReview();
+        ctx.ui.notify("Advisor review proposed no safe checks; read its pane.", "error");
+        return;
+      }
+      reviewChecks = commands;
+      reviewStage = "verdict";
+      await sendBack(ctx, [
+        "The advisor set acceptance checks for this task. Run each one exactly from the project root, without changing code first, and report every command with its exit status and key output:",
+        "",
+        ...commands.map((command, index) => `${index + 1}. \`${command}\``),
+      ].join("\n"));
+      ctx.ui.notify(`Advisor review: running ${commands.length} acceptance check${commands.length === 1 ? "" : "s"}.`, "info");
+      return;
+    }
+
+    if (reviewStage === "verdict") {
+      const response = await exchange(ctx, (id) => verdictBody(ctx, id, reviewFiles, reviewChecks), "reviewing");
+      if (!response || response.error) {
+        finishReview();
+        ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
+        return;
+      }
+      await handleVerdict(ctx, response.reply ?? "");
+    }
   };
 
   const buildRequest = (
@@ -909,9 +967,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     changedThisRun = false;
     changedPaths = new Set();
     runVerifications = [];
-    // A run started by a rejected review shares its budget with the run it fixes.
+    // A run started by a review keeps the review state; a user run starts over.
     if (reviewFollowUp) reviewFollowUp = false;
-    else reviewsThisRun = 0;
+    else if (reviewStage === "off") reviewCycles = 0;
   });
 
   pi.on("tool_call", (event) => {
@@ -933,10 +991,21 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if ((event as { aborted?: boolean }).aborted) return;
-    if (mode !== "on" || !changedThisRun) return;
+    if ((event as { aborted?: boolean }).aborted) {
+      if (reviewStage !== "off") {
+        finishReview();
+        ctx.ui.notify("Advisor review cancelled.", "info");
+      }
+      return;
+    }
+    if (mode !== "on") {
+      finishReview();
+      return;
+    }
+    // A review in progress continues even when the check run edited nothing.
+    if (reviewStage === "off" && !changedThisRun) return;
     changedThisRun = false;
-    await runFinalReview(ctx);
+    await advanceReview(ctx);
   });
 
   // Rewinding the transcript makes the advisor's later rounds stale.

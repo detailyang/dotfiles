@@ -45,13 +45,13 @@ test("config persists settings but never the mode", () => {
     thinking: "bogus", splitRatio: 5, maxCalls: 0, timeoutSeconds: 10, queueWaitSeconds: 601, contextChars: "x",
   }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
-    thinking: "high", splitRatio: 0.4, maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
+    thinking: "high", splitRatio: 0.5, maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
   });
 
   // A legacy file without limits keeps the defaults.
   writeFileSync(CONFIG, JSON.stringify({ provider: "p", modelId: "big" }));
   assert.deepEqual(advisor.loadConfig(CONFIG), {
-    provider: "p", modelId: "big", thinking: "high", splitRatio: 0.4,
+    provider: "p", modelId: "big", thinking: "high", splitRatio: 0.5,
     maxCalls: 8, timeoutSeconds: 1_800, queueWaitSeconds: 120, contextChars: 24_000,
   });
 });
@@ -642,57 +642,78 @@ test("a second call fails fast when the queue wait is zero", async () => {
   }
 });
 
-test("a changed run gets a final review, and PASS ends the task", async () => {
+test("the advisor plans acceptance checks, and their output decides", async () => {
   writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
   const h = executorHarness();
   await h.emit("session_start");
   await h.command("advisor", "on");
   await h.emit("agent_start");
-  const fake = startFakeAdvisor(h, 0, (request) =>
-    request.body.includes("## Workspace changes") ? "VERDICT: PASS\n\nTask met; fix is complete." : "answer");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict]")) return "VERDICT: PASS\n\nThe check prints 5, so add works.";
+    if (request.body.includes("· checks]")) return 'Run this:\n\n```sh\n$ python -c "print(2+3)"\n```';
+    return "answer";
+  });
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
     await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
-    await h.emit("tool_result", { toolName: "bash", input: { command: "pytest -q" }, isError: false, content: [{ type: "text", text: "3 passed" }] });
     await h.emit("agent_settled", { aborted: false });
 
-    assert.equal(h.sent.length, 0, "PASS sends nothing back");
+    assert.equal(h.sent.length, 1, "the agent is asked to run the checks");
+    assert.match(h.sent[0]!, /python -c "print\(2\+3\)"/);
+    const plan = fake.bodies.find((body) => body.includes("· checks]"));
+    assert.match(plan!, /## Files this run changed\n\n- src\/calc\.py/);
+    assert.ok(!plan!.includes("## Workspace changes"), "no diff is sent");
+
+    await h.emit("agent_start");
+    await h.emit("tool_result", {
+      toolName: "bash", input: { command: 'python -c "print(2+3)"' }, isError: false,
+      content: [{ type: "text", text: "5" }],
+    });
+    await h.emit("agent_settled", { aborted: false });
+
+    const verdict = fake.bodies.find((body) => body.includes("· verdict]"));
+    assert.match(verdict!, /## Acceptance checks requested[\s\S]*python -c "print\(2\+3\)"/);
+    assert.match(verdict!, /Commands run in this run[\s\S]*```\n5\n```/);
+    assert.equal(h.sent.length, 1, "PASS sends nothing back");
     assert.ok(h.notices.some((notice) => /review: PASS/.test(notice)), h.notices.join(" | "));
-    const review = fake.bodies.find((body) => body.includes("· review]"));
-    assert.ok(review, "the advisor received a review request");
-    assert.match(review!, /## Files this run changed\n\n- src\/calc\.py/);
-    assert.match(review!, /Verification commands from this run[\s\S]*pytest -q[\s\S]*3 passed/);
-    assert.match(review!, /diff is evidence, not proof/);
-    assert.ok(h.execCalls.filter((args) => args[1] === "diff").length > 0, "the review collected a diff");
   } finally {
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });
   }
 });
 
-test("a failing review goes back to the agent, twice at most", async () => {
+test("a failing verdict goes back with the checks to re-run, twice at most", async () => {
   writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
   const h = executorHarness();
   await h.emit("session_start");
   await h.command("advisor", "on");
   await h.emit("agent_start");
-  const fake = startFakeAdvisor(h, 0, (request) =>
-    request.body.includes("## Workspace changes")
-      ? "VERDICT: FAIL\n\nsrc/calc.py:2 still subtracts.\nFix the operator."
-      : "answer");
+  const fake = startFakeAdvisor(h, 0, (request) => {
+    if (request.body.includes("· verdict]")) return "VERDICT: FAIL\n\nsrc/calc.py:2 is still wrong.";
+    if (request.body.includes("· checks]")) return "```sh\nprintf ok\n```";
+    return "answer";
+  });
   try {
     await h.tools.get("ask_advisor").execute("t1", { question: "how?" }, undefined, undefined, h.ctx);
-    await h.emit("tool_call", { toolName: "edit" });
+    await h.emit("tool_call", { toolName: "edit", input: { path: "src/calc.py" } });
     await h.emit("agent_settled", { aborted: false });
     assert.equal(h.sent.length, 1);
-    assert.match(h.sent[0]!, /VERDICT: FAIL/);
-    assert.match(h.sent[0]!, /src\/calc\.py:2/);
 
-    // The fix run edits again; its review fails too, and the loop stops.
-    await h.emit("agent_start");
-    await h.emit("tool_call", { toolName: "edit" });
-    await h.emit("agent_settled", { aborted: false });
-    assert.equal(h.sent.length, 1, "no third pass");
+    const failOnce = async () => {
+      await h.emit("agent_start");
+      await h.emit("tool_result", { toolName: "bash", input: { command: "printf ok" }, isError: false, content: [{ type: "text", text: "ok" }] });
+      await h.emit("agent_settled", { aborted: false });
+    };
+
+    await failOnce();
+    assert.equal(h.sent.length, 2);
+    assert.match(h.sent[1]!, /VERDICT: FAIL/);
+    assert.match(h.sent[1]!, /re-run these acceptance checks[\s\S]*printf ok/);
+
+    await failOnce();
+    assert.equal(h.sent.length, 3, "the second failure allows one more fix");
+    await failOnce();
+    assert.equal(h.sent.length, 3, "the third failure stops the loop");
     assert.ok(h.notices.some((notice) => /still FAIL after 2/.test(notice)), h.notices.join(" | "));
   } finally {
     fake.stop();

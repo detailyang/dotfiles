@@ -19,15 +19,18 @@ Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are cappe
 ## Final review
 
 When the advisor is on, its pane is open, and a run edited files, the advisor
-audits the finished work as soon as the agent stops. It receives the last request,
-the agent's final summary, the files that run changed, that run's bash commands and
-outputs, and a diff scoped to those files. It must start its reply with
-`VERDICT: PASS` or `VERDICT: FAIL`.
+accepts the work in two steps once the agent stops:
 
-- `PASS` ends the task.
-- `FAIL` sends the issues back to the agent as a follow-up. One more review is
-  allowed; after that the advisor only reports and the loop stops.
-- Reviews do not count toward `maxCalls`.
+1. **Checks.** The advisor receives the task, the agent's summary, the files the
+   run changed, and the commands it already ran. It replies with at most five
+   non-destructive commands in one `sh` block, or a verdict if the evidence
+   already proves the task.
+2. **Verdict.** The agent runs those commands and reports each exit status and
+   output. The advisor then replies `VERDICT: PASS` or `VERDICT: FAIL`.
+
+`FAIL` sends the issues back, and the agent re-runs the same checks; after two fix
+rounds the loop stops. Checks that write, delete, deploy, or reset are refused, so
+only read-only verification runs. Reviews do not count toward `maxCalls`.
 
 The pane opens without focus on the first call and stays open between calls. To
 take over, focus the pane, press `Esc`, and type: the next complete answer goes
@@ -45,7 +48,7 @@ and limits:
 | --- | --- | --- |
 | `provider`, `modelId` | Executor's model | — |
 | `thinking` | `high` | model-supported levels |
-| `splitRatio` | `0.4` | 0.2–0.8 |
+| `splitRatio` | `0.5` | 0.2–0.8 |
 | `maxCalls` | `8` | 1–20 |
 | `timeoutSeconds` | `1800` | 30–3600 |
 | `queueWaitSeconds` | `120` | 0–600 |
