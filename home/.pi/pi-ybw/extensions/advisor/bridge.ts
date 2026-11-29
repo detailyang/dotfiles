@@ -208,6 +208,8 @@ export type ReviewPlan = { commands: string[]; verdict?: "pass" | "fail" };
  * Read the acceptance checks from a review-plan reply: the first fenced `sh`
  * block, one command per line, with `$ ` prompts and comments stripped. Only
  * shell fences count, so an expected-output block is not mistaken for commands.
+ * A verdict only applies when the reply has no commands: a command or prose
+ * that happens to contain "VERDICT: PASS" must not skip the checks.
  */
 export function parseReviewPlan(reply: string): ReviewPlan {
   const commands: string[] = [];
@@ -219,13 +221,28 @@ export function parseReviewPlan(reply: string): ReviewPlan {
     }
     if (commands.length > 0) break;
   }
-  return { commands, verdict: parseVerdict(reply) };
+  return { commands, verdict: commands.length === 0 ? parseVerdict(reply) : undefined };
 }
 
-/** Read the advisor's verdict line from a review reply. */
+/**
+ * Read the advisor's verdict from the first un-fenced line that starts with
+ * `VERDICT:`. Command blocks and quoted expected output are ignored, and the
+ * match is anchored so prose such as "I will reply VERDICT: PASS" is not a
+ * verdict.
+ */
 export function parseVerdict(reply: string): "pass" | "fail" | undefined {
-  const match = /\bVERDICT:\s*(PASS|FAIL)\b/i.exec(reply);
-  return match ? (match[1]!.toLowerCase() as "pass" | "fail") : undefined;
+  let inFence = false;
+  for (const raw of reply.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !line) continue;
+    const match = /^(?:\*\*)?VERDICT:\s*(?:\*\*)?(PASS|FAIL)\b/i.exec(line);
+    if (match) return match[1]!.toLowerCase() as "pass" | "fail";
+  }
+  return undefined;
 }
 
 export function requestIndex(entries: readonly LooseEntry[], id: string): number {

@@ -39,10 +39,12 @@ open:
 1. **Checks.** The advisor receives the task, the agent's summary, the files the
    run changed, and the commands it already ran. It replies with at most five
    verification commands in one `sh` block, or a verdict if the evidence already
-   proves the task.
+   proves the task. A verdict only counts when there is no command block, so a
+   `VERDICT:` token inside a command or prose cannot skip the checks.
 2. **Approval and verdict.** The Executor shows you the exact command list and
-   asks for confirmation before running it. It then reports each exit status and
-   output, and the advisor replies `VERDICT: PASS` or `VERDICT: FAIL`.
+   asks for confirmation before running it. It then reports each approved check
+   with its exit status and output (or `NOT RUN`), and the advisor replies
+   `VERDICT: PASS` or `VERDICT: FAIL`.
 
 `FAIL` sends the issues back, and the agent re-runs the same approved checks;
 after two fix rounds the loop stops. Obvious destructive commands are refused,
@@ -58,8 +60,9 @@ session closes it.
 
 The pane follows the Executor's project trust decision but starts with context
 files, skills, prompt templates, and other extensions disabled. Its system prompt
-is pinned to `~/.pi/agent/SYSTEM.md`, so it does not load project instructions or
-hooks. Missing credentials are reported before a pane is opened.
+is always pinned: a copy of `~/.pi/agent/SYSTEM.md` when it exists, otherwise a
+minimal advisor prompt. A trusted project's `.pi/SYSTEM.md` is therefore never
+loaded. Missing credentials are reported before a pane is opened.
 The Advisor starts with `--no-tools`, and its extension blocks any tool call.
 It sees the Executor transcript and the evidence the Executor sends; requests go
 to the provider you selected, which may differ from the Executor's provider.

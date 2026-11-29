@@ -48,6 +48,7 @@ const MUTATING_COMMAND = /\b(?:sed\s+-[a-z]*i|perl\s+-[a-z]*i|git\s+(?:apply|am|
 /** Shell redirection that writes a real path; ignore 2>/dev/null and 2>&1. */
 const WRITE_REDIRECT = /(^|[^>])>{1,2}\s*(?!\/dev\/null)[^\s&|]/;
 const MAX_REVIEWS_PER_RUN = 2;
+const REVIEW_PROMPT_START_TIMEOUT_MS = 15_000;
 const REVIEW_CHECK_PREFIX = "The advisor set acceptance checks";
 const REVIEW_FIX_PREFIX = "The advisor reviewed your finished work and rejected it";
 /** Acceptance commands come from a model, so refuse anything that writes or deploys. */
@@ -55,6 +56,8 @@ const UNSAFE_COMMAND = /\b(rm\s+-|sudo|mkfs|dd\s+if=|shutdown|reboot|git\s+(push
 const STALE_BRIDGE_MS = 60_000;
 const REPORT_BACK = "\n\n[Carry out this plan yourself. When a decision point or the requested results arrive, call ask_advisor again with the results in `evidence`.]";
 const ADVISOR_PROMPT = readFileSync(new URL("./advisor-prompt.md", import.meta.url), "utf8");
+/** Used when the user has no global SYSTEM.md, so a trusted project cannot supply one. */
+const ADVISOR_BASE_PROMPT = "You are Pi running as the Advisor. Follow the role instructions appended to this system prompt.\n";
 
 export type AdvisorMode = "off" | "on";
 export type AdvisorLimits = {
@@ -249,6 +252,25 @@ function readLaunchPid(dir: string): number | undefined {
   }
 }
 
+/** Stop a launch shell/pi that never became ready; a pane may have no close id. */
+function killLaunchProcess(dir: string): void {
+  const pid = readLaunchPid(dir);
+  if (pid === undefined) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    // Already exited.
+  }
+}
+
+/** Only a launch pid that still matches the bridge's ready record may be killed. */
+function staleAdvisorMatches(dir: string, launchPid: number): boolean {
+  const ready = tryReadJson<ReadyInfo>(dir, FILES.ready);
+  if (!ready || ready.pid !== launchPid) return false;
+  const started = processStartedAt(launchPid);
+  return started !== undefined && Math.abs(started - ready.startedAt) < PROCESS_START_TOLERANCE_MS;
+}
+
 /** Remove bridge directories left behind by executors that exited without cleanup. */
 export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
   let names: string[];
@@ -261,8 +283,11 @@ export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
     if (!name.startsWith("pi-advisor-")) continue;
     const path = join(dir, name);
     try {
+      const info = statSync(path);
+      // Never inspect or remove another account's directory in a shared temp dir.
+      if (typeof process.getuid === "function" && info.uid !== process.getuid()) continue;
       // A starting executor writes launch.pid within a second; leave fresh dirs alone.
-      if (now - statSync(path).mtimeMs < STALE_BRIDGE_MS) continue;
+      if (now - info.mtimeMs < STALE_BRIDGE_MS) continue;
       // The executor pid is part of the name. Never remove a live executor's
       // bridge just because its advisor pane died or was closed.
       const owner = Number.parseInt(/^pi-advisor-(\d+)-/.exec(name)?.[1] ?? "", 10);
@@ -273,6 +298,9 @@ export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
         // Without an owner pid there is no safe way to tell an orphan from a
         // bridge another running executor still uses; leave it alone.
         if (!hasOwner) continue;
+        // launch.pid only proves a process exists. Verify that it is still the
+        // advisor this bridge recorded, so a reused pid is never SIGTERMed.
+        if (!staleAdvisorMatches(path, launchPid)) continue;
         try {
           process.kill(launchPid, "SIGTERM");
         } catch {
@@ -483,13 +511,19 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   let reviewChecks: string[] = [];
   let reviewFiles: string[] = [];
   let reviewCycles = 0;
-  let reviewFollowUp = false;
   let reviewRunning = false;
   let reviewEpoch = 0;
   let reviewController: AbortController | undefined;
+  let reviewPromptTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearReviewPromptTimer = () => {
+    if (reviewPromptTimer) clearTimeout(reviewPromptTimer);
+    reviewPromptTimer = undefined;
+  };
 
   /** Invalidate any in-flight review so it cannot act on stale state. */
   const abortReview = () => {
+    clearReviewPromptTimer();
     reviewEpoch += 1;
     reviewController?.abort();
     reviewController = undefined;
@@ -601,22 +635,38 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       removeFile(dir, name);
     }
     const launch = join(dir, FILES.launch);
-    const systemPromptFile = join(getAgentDir(), "SYSTEM.md");
+    // Always pin the system prompt: without --system-prompt, a trusted project's
+    // .pi/SYSTEM.md would be discovered and injected into the advisor.
+    const systemPromptFile = join(dir, "system-prompt.md");
+    const globalSystemPrompt = join(getAgentDir(), "SYSTEM.md");
+    let basePrompt = ADVISOR_BASE_PROMPT;
+    try {
+      if (existsSync(globalSystemPrompt)) basePrompt = readFileSync(globalSystemPrompt, "utf8");
+    } catch {
+      // Fall back to the minimal advisor base prompt.
+    }
+    writeFileSync(systemPromptFile, basePrompt, { mode: 0o600 });
     writeFileSync(launch, buildLaunchScript({
       bridgeDir: dir,
       cwd: ctx.cwd,
       model,
       promptFile: join(dir, "advisor-prompt.md"),
       projectTrusted: ctx.isProjectTrusted(),
-      systemPromptFile: existsSync(systemPromptFile) ? systemPromptFile : undefined,
+      systemPromptFile,
     }), { mode: 0o700 });
 
-    const opened = await openPane(pi, host, ctx.cwd, config.splitRatio, launch);
+    let opened: MuxPane;
+    try {
+      opened = await openPane(pi, host, ctx.cwd, config.splitRatio, launch);
+    } catch (error) {
+      // openPane may already have split a pane and started launch.sh before its
+      // JSON validation failed, so stop the launcher even without a pane id.
+      killLaunchProcess(dir);
+      throw error;
+    }
     const deadline = Date.now() + READY_TIMEOUT_MS;
-    let pid: number | undefined;
     while (Date.now() < deadline) {
       if (signal?.aborted) break;
-      pid ??= readLaunchPid(dir);
       const ready = tryReadJson<ReadyInfo>(dir, FILES.ready);
       if (ready && paneHealthy(dir, ready.pid)) {
         pane = { host, pane: opened, pid: ready.pid, cwd: ctx.cwd };
@@ -627,14 +677,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
       await delay(200);
     }
     // Kill the launcher even on Rex, where the pane cannot be closed by id.
-    const straggler = pid ?? readLaunchPid(dir);
-    if (straggler !== undefined) {
-      try {
-        process.kill(straggler, "SIGTERM");
-      } catch {
-        // Already exited.
-      }
-    }
+    killLaunchProcess(dir);
     await closePane(pi, host, opened, ctx.cwd);
     throw new Error(signal?.aborted ? "cancelled while the advisor pane started" : "the advisor pane did not become ready in 20s");
   };
@@ -688,7 +731,25 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const wanted = checks.length > 0
       ? ["## Acceptance checks requested", "", ...checks.map((command, index) => `${index + 1}. \`${command}\``)].join("\n")
       : "";
-    return [fileList, wanted, results].filter(Boolean).join("\n\n");
+    // Match the approved commands to what actually ran. The advisor must be able
+    // to tell a passed check from a check that was never executed, even after a
+    // busy run pushes its command out of the last-eight window.
+    const checkResults = checks.length > 0
+      ? [
+          "## Acceptance check results",
+          "",
+          ...checks.flatMap((command, index) => {
+            const matches = runVerifications.filter((entry) => entry.command.trim() === command.trim());
+            const last = matches.at(-1);
+            if (!last) return [`${index + 1}. \`${clip(command, 300)}\` — NOT RUN`];
+            return [
+              `${index + 1}. \`${clip(command, 300)}\` — ${last.isError ? "FAILED" : "exit 0"}`,
+              `\`\`\`\n${clip(last.output, 600)}\n\`\`\``,
+            ];
+          }),
+        ].join("\n")
+      : "";
+    return [fileList, wanted, checkResults, results].filter(Boolean).join("\n\n");
   };
 
   const checkBody = (ctx: ExtensionContext, id: string, files: string[]): string => {
@@ -767,12 +828,31 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     reviewChecks = [];
     reviewFiles = [];
     reviewCycles = 0;
-    reviewFollowUp = false;
   };
 
-  const sendBack = async (ctx: ExtensionContext, text: string) => {
-    reviewFollowUp = true;
-    await pi.sendUserMessage(text, ctx.isIdle() && !ctx.hasPendingMessages() ? undefined : { deliverAs: "followUp" });
+  const sendBack = (ctx: ExtensionContext, text: string): void => {
+    const queued = !ctx.isIdle() || ctx.hasPendingMessages();
+    if (queued) {
+      pi.sendUserMessage(text, { deliverAs: "followUp" });
+      return;
+    }
+    // Arm before sending: before_agent_start may run synchronously inside
+    // sendUserMessage and clear the timer for a prompt that did start.
+    clearReviewPromptTimer();
+    const epoch = reviewEpoch;
+    reviewPromptTimer = setTimeout(() => {
+      reviewPromptTimer = undefined;
+      if (epoch !== reviewEpoch || reviewStage === "off") return;
+      finishReview();
+      ctx.ui.notify("Advisor review prompt did not start; read its pane.", "error");
+    }, REVIEW_PROMPT_START_TIMEOUT_MS);
+    (reviewPromptTimer as { unref?: () => void }).unref?.();
+    try {
+      pi.sendUserMessage(text);
+    } catch (error) {
+      clearReviewPromptTimer();
+      throw error;
+    }
   };
 
   const handleVerdict = async (ctx: ExtensionContext, reply: string) => {
@@ -843,16 +923,39 @@ function registerExecutorRole(pi: ExtensionAPI): void {
         reviewTask = lastMessageText(ctx, "user") || "(the session has no user message)";
       }
       reviewStage = "checks";
-      reviewFiles = [...changedPaths];
-      const response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles), signal);
+      // Keep files from an earlier task pass when a direct FAIL sends us back
+      // for another round of acceptance checks.
+      reviewFiles = [...new Set([...reviewFiles, ...changedPaths])];
+      let response = await exchange(ctx, (id) => checkBody(ctx, id, reviewFiles), signal);
       if (!current()) return;
       if (!response || response.error) {
         finishReview();
         ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
         return;
       }
-      const plan = parseReviewPlan(response.reply ?? "");
-      if (plan.verdict || plan.commands.length === 0) {
+      let plan = parseReviewPlan(response.reply ?? "");
+      if (plan.commands.length === 0 && !plan.verdict) {
+        // Models occasionally wrap commands in prose or forget the fence. One
+        // corrective round is cheaper than abandoning an otherwise good review.
+        response = await exchange(ctx, (id) => [
+          checkBody(ctx, id, reviewFiles),
+          "## Format reminder",
+          "Your previous reply had neither a shell block nor a verdict. Reply again with exactly one fenced sh block (at most five commands, one per line), or put VERDICT: PASS or VERDICT: FAIL on its own first line.",
+        ].join("\n\n"), signal);
+        if (!current()) return;
+        if (!response || response.error) {
+          finishReview();
+          ctx.ui.notify(response?.error ? `Advisor review failed: ${response.error}` : "Advisor review timed out.", "error");
+          return;
+        }
+        plan = parseReviewPlan(response.reply ?? "");
+      }
+      if (plan.commands.length === 0) {
+        if (!plan.verdict) {
+          finishReview();
+          ctx.ui.notify("Advisor review reply had no parsable checks or verdict; read its pane.", "error");
+          return;
+        }
         await handleVerdict(ctx, response.reply ?? "");
         return;
       }
@@ -1080,7 +1183,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   };
 
   const pickRatio = async (ctx: ExtensionContext) => {
-    const options = ["30%", "40%", "50%", "60%"];
+    const options = ["20%", "30%", "40%", "50%", "60%", "70%"];
     const picked = await ctx.ui.select(`Advisor pane width (now ${Math.round(config.splitRatio * 100)}%)`, options);
     if (!picked) return;
     config = { ...config, splitRatio: Number.parseInt(picked, 10) / 100 };
@@ -1103,8 +1206,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     const [min, max] = LIMIT_RANGES[field.key];
     const value = await ctx.ui.input(`${field.label} (${min}-${max})`, String(config[field.key]));
     if (value === undefined) return;
-    const parsed = Number.parseInt(value.trim(), 10);
-    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    const text = value.trim();
+    const parsed = Number(text);
+    if (!/^\d+$/.test(text) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
       ctx.ui.notify(`${field.label} must be between ${min} and ${max}.`, "error");
       return;
     }
@@ -1180,29 +1284,20 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     syncTools();
   });
 
-  // /reload and other tool resets must not expose the tool while off.
-  pi.on("before_agent_start", () => {
+  // /reload and other tool resets must not expose the tool while off. A new
+  // top-level prompt also starts a run; agent_start is not a safe reset point
+  // because Pi emits it again for retries, overflow recovery, and loop
+  // follow-ups, which must keep the run's review and verification evidence.
+  pi.on("before_agent_start", (event) => {
     syncTools();
-  });
-
-  pi.on("agent_start", (_event, ctx) => {
     callsThisRun = 0;
     changedThisRun = false;
     changedPaths = new Set();
     runVerifications = [];
-    // A run started by a review keeps the review state; a user run starts over.
-    // Do not trust reviewFollowUp alone: the queued message may have been
-    // discarded, so the transcript must still end with the review prompt.
-    if (reviewFollowUp) {
-      const last = (lastMessageText(ctx, "user") ?? "").trimStart();
-      if (last.startsWith(REVIEW_CHECK_PREFIX) || last.startsWith(REVIEW_FIX_PREFIX)) {
-        reviewFollowUp = false;
-      } else {
-        finishReview();
-      }
-    } else {
-      finishReview();
-    }
+    const prompt = event.prompt.trimStart();
+    const reviewPrompt = prompt.startsWith(REVIEW_CHECK_PREFIX) || prompt.startsWith(REVIEW_FIX_PREFIX);
+    if (reviewStage !== "off" && reviewPrompt) clearReviewPromptTimer();
+    else if (reviewStage !== "off") finishReview();
   });
 
   pi.on("tool_result", (event) => {
@@ -1263,8 +1358,10 @@ function registerExecutorRole(pi: ExtensionAPI): void {
   });
 
   // Pi rebuilds extensions on /new, resume, fork, and reload, so the pane cannot
-  // outlive this instance: close it on every shutdown to avoid orphans.
+  // outlive this instance: close it on every shutdown to avoid orphans. Abort
+  // first so an in-flight review never calls the stale ctx after replacement.
   pi.on("session_shutdown", async () => {
+    abortReview();
     await shutdownPane();
     if (bridgeDir) rmSync(bridgeDir, { recursive: true, force: true });
     bridgeDir = undefined;
