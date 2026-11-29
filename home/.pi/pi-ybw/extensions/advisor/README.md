@@ -18,8 +18,10 @@ Advisor stays available until `/advisor off` or `Alt+A`. Calls per run are cappe
 
 ## Final review
 
-When the advisor is on, its pane is open, and a run edited files, the advisor
-accepts the work in two steps once the agent stops:
+When the advisor is on, its pane is open, and a run changed files (including a
+successful bash write), the advisor accepts the work in two steps once the agent
+stops. The review runs in the background, so it does not hold the settled event
+open:
 
 1. **Checks.** The advisor receives the task, the agent's summary, the files the
    run changed, and the commands it already ran. It replies with at most five
@@ -66,8 +68,9 @@ and limits:
 Requests and answers pass through a private `mkdtemp` directory under the
 system temporary directory, which is removed on exit; directories left by
 crashed executors are pruned at the next start without touching a live executor's
-bridge. The Advisor writes a heartbeat every two seconds, so a reused process id
-cannot make a dead pane look alive.
+bridge. The Advisor writes a heartbeat every two seconds; when it is stale, the
+executor checks the OS process start time, so a laptop suspend does not look like
+death and a reused process id does not make a dead pane look alive.
 
 Herdr is tested end to end. Rex support follows the documented CLI but is not
 verified: this repository cannot run the Rex terminal, so a Rex pane may outlive a
