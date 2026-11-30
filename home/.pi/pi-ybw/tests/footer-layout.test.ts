@@ -29,6 +29,18 @@ test("desktop width shows every field on one line, plus statuses below", () => {
   assert.equal(visibleWidth(lines[0]), 160);
 });
 
+test("an icon shares the first line instead of adding a status line", () => {
+  const lines = layoutFooter({ ...full, icon: "●" }, 160, plain);
+  assert.equal(lines.length, 2, "only the existing status line follows");
+  assert.match(lines[0]!, /^● dotfiles \(feat\/responsive-footer\)/);
+  assert.equal(visibleWidth(lines[0]!), 160);
+  for (const width of [24, 44, 80]) {
+    const body = layoutFooter({ ...full, icon: "●", statuses: [] }, width, plain);
+    assert.equal(body.length, 1, `the icon adds no line at width ${width}`);
+    assert.match(body[0]!, /^● /, `the icon stays first at width ${width}`);
+  }
+});
+
 test("the footer height depends on statuses, never on width", () => {
   for (let width = 10; width <= 200; width++) {
     assert.equal(render(width).length, 2, `statuses at width ${width}`);

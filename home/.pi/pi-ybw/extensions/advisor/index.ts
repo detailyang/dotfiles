@@ -36,13 +36,13 @@ import {
   type ThinkingLevel,
 } from "./bridge.ts";
 import { extractTextContent } from "../shared/transcript.ts";
+import { installAdvisorFooter, type AdvisorState } from "./footer.ts";
 import { closePane, openPane, resolveMuxHost, type MuxHost, type MuxPane } from "./mux.ts";
 import { checkCoverage, unsafeCheck, writesWorkspace } from "./shell.ts";
 
 export { unsafeCheck, writesWorkspace };
 
 export const TOOL_NAME = "ask_advisor";
-const STATUS_KEY = "advisor";
 const READY_TIMEOUT_MS = 20_000;
 const POLL_MS = 250;
 const HEARTBEAT_MS = 2_000;
@@ -311,15 +311,9 @@ export function pruneStaleBridges(dir = tmpdir(), now = Date.now()): void {
   }
 }
 
-type AdvisorState = "ready" | "working" | "error";
-
-/** One themed dot replaces the old text statuses in the advisor pane footer. */
-function showAdvisorState(ctx: ExtensionContext, state: AdvisorState): void {
-  const color = state === "working" ? "warning" : state === "error" ? "error" : "success";
-  ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg(color, "●"));
-}
-
 export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
+  const footer = installAdvisorFooter(pi);
+  const showState = (state: AdvisorState) => footer.set(state);
   let ctxRef: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let beat: ReturnType<typeof setInterval> | undefined;
@@ -371,7 +365,7 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
           pending = undefined;
           lastSeenId = cancel.id;
           ctx.abort();
-          showAdvisorState(ctx, "ready");
+          showState("ready");
           return;
         }
       }
@@ -394,20 +388,20 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
       const model = ctx.modelRegistry.find(request.model.provider, request.model.modelId);
       if (!model) {
         respondError(request, `model ${request.model.provider}/${request.model.modelId} is not available here`);
-        showAdvisorState(ctx, "error");
+        showState("error");
         return;
       }
       if (ctx.model?.provider !== model.provider || ctx.model?.id !== model.id) {
         if (!(await pi.setModel(model))) {
           respondError(request, `cannot switch to ${model.provider}/${model.id}`);
-          showAdvisorState(ctx, "error");
+          showState("error");
           return;
         }
       }
       if (pi.getThinkingLevel() !== request.model.thinking) pi.setThinkingLevel(request.model.thinking);
 
       writeJsonAtomic(bridgeDir, FILES.accepted, { id: request.id });
-      showAdvisorState(ctx, "working");
+      showState("working");
       // sendUserMessage swallows preflight errors, so confirm the turn started
       // instead of leaving the executor to time out.
       await pi.sendUserMessage(request.body, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
@@ -419,10 +413,10 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
         await delay(250);
       }
       respondError(request, "the advisor could not start this request");
-      showAdvisorState(ctx, "error");
+      showState("error");
     } catch (error) {
       if (pending) respondError(pending, errorMessage(error));
-      showAdvisorState(ctx, "error");
+      showState("error");
     } finally {
       polling = false;
     }
@@ -433,11 +427,11 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
     // Defense in depth: the launch flags already disable every tool.
     pi.setActiveTools([]);
     if (!bridgeDir) {
-      showAdvisorState(ctx, "error");
+      showState("error");
       ctx.ui.notify("Advisor role started without PI_ADVISOR_BRIDGE.", "error");
       return;
     }
-    showAdvisorState(ctx, "ready");
+    showState("ready");
     // The heartbeat lets the executor tell a live pane from a reused pid.
     touchHeartbeat();
     beat ??= setInterval(touchHeartbeat, HEARTBEAT_MS);
@@ -471,14 +465,14 @@ export function registerAdvisorRole(pi: ExtensionAPI, bridgeDir: string): void {
       // The turn may not have reached the transcript yet (a queued follow-up or
       // a slow preflight). Keep `pending`; the 10s start check in poll() owns
       // the failure path, and a new request must not overwrite this one.
-      showAdvisorState(ctx, "working");
+      showState("working");
       return;
     }
     const response: AdvisorResponse = {
       id: pending.id, ...outcome, durationMs: Date.now() - startedAt, completedAt: Date.now(),
     };
     writeJsonAtomic(bridgeDir, FILES.response, response);
-    showAdvisorState(ctx, "ready");
+    showState("ready");
     pending = undefined;
   });
 

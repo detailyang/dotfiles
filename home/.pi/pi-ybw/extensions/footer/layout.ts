@@ -1,6 +1,10 @@
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export interface FooterInfo {
+  /** Already styled text drawn before the directory, such as a state dot. */
+  icon?: string;
   /** Current directory name only, not the full path. */
   dir: string;
   branch?: string | null;
@@ -16,6 +20,26 @@ export type FooterRole =
   | "success" | "warning" | "error" | "muted" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
+
+const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
+  branch: "mdLink",
+  success: "success",
+  warning: "warning",
+  error: "error",
+  muted: "muted",
+  status: "muted",
+  separator: "dim",
+};
+
+/** Role colors shared by the executor footer and the advisor pane footer. */
+export function footerStyle(theme: Theme, thinking?: ThinkingLevel): FooterStyle {
+  return (role, text) => {
+    if (role === "thinking") return theme.getThinkingBorderColor(thinking ?? "off")(text);
+    if (role === "dir") return theme.bold(theme.fg("accent", text));
+    if (role === "model") return theme.bold(theme.fg("text", text));
+    return theme.fg(COLORS[role], text);
+  };
+}
 
 // Each width step adds the next field. Earlier fields matter more on a phone.
 const FEATURES = [
@@ -93,6 +117,12 @@ function compose(info: FooterInfo, level: number) {
   return { branch, right };
 }
 
+/** Put the icon first, with a gap only when something follows it. */
+function withIcon(icon: Token[], body: Token[]): Token[] {
+  if (!icon.length) return body;
+  return body.length ? [...icon, [null, " ".repeat(LEFT_GAP)], ...body] : [...icon];
+}
+
 function line(left: Token[], right: Token[], total: number, style: FooterStyle): string {
   const render = (tokens: Token[]) => tokens.map(([role, text]) => (role ? style(role, text) : text)).join("");
   if (!right.length) return truncateToWidth(render(left), total, ELLIPSIS);
@@ -102,26 +132,31 @@ function line(left: Token[], right: Token[], total: number, style: FooterStyle):
 
 /**
  * Render the footer line, plus one status line when any extension status exists.
+ * An icon shares the first line, so a single state dot does not add a line.
  * The status line is independent of width, so resizing never changes the footer height.
  * Fields appear in FEATURES order as width grows, so resizing never swaps one field for another.
  */
 export function layoutFooter(info: FooterInfo, total: number, style: FooterStyle): string[] {
   if (total <= 0) return [];
 
+  const icon: Token[] = info.icon ? [[null, info.icon]] : [];
+  const iconWidth = width(icon);
+  const iconGap = icon.length ? LEFT_GAP : 0;
+
   let chosen: { left: Token[]; right: Token[] } | undefined;
   for (let level = FEATURES.length - 1; level >= 1 && !chosen; level--) {
     const { branch, right } = compose(info, level);
     const fixed = width(branch) + (branch.length ? LEFT_GAP : 0) + width(right) + (right.length ? GROUP_GAP : 0);
-    const room = total - fixed;
+    const room = total - fixed - iconWidth - iconGap;
     if (room < Math.min(visibleWidth(info.dir), DIR_FULL)) continue;
-    const left: Token[] = info.dir ? [["dir", clip(info.dir, room)]] : [];
-    if (branch.length) left.push(...(left.length ? [[null, " ".repeat(LEFT_GAP)] as Token] : []), ...branch);
-    chosen = { left, right };
+    const body: Token[] = info.dir ? [["dir", clip(info.dir, room)]] : [];
+    if (branch.length) body.push(...(body.length ? [[null, " ".repeat(LEFT_GAP)] as Token] : []), ...branch);
+    chosen = { left: withIcon(icon, body), right };
   }
   // Too narrow for a location: keep the model if possible, then context alone.
   for (let level = 1; level >= 0 && !chosen; level--) {
     const { right } = compose(info, level);
-    if (width(right) <= total || level === 0) chosen = { left: [], right };
+    if (iconWidth + iconGap + width(right) <= total || level === 0) chosen = { left: withIcon(icon, []), right };
   }
 
   const { left, right } = chosen!;

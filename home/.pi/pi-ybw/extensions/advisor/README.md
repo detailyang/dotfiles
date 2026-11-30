@@ -71,9 +71,9 @@ patterns. Write detection follows flags, redirects, `sh -c`, and
 warning, and reported to the advisor. The list still comes from a model, so
 always read it before approving it. Reviews do not count toward `maxCalls`.
 
-The executor footer shows no Advisor status. The advisor pane footer shows one
-colored dot: green when ready, yellow while answering, and red after an error.
-The mode and model stay in `/advisor`. The pane opens without focus on the first
+The executor footer shows no Advisor status. The advisor pane footer starts its
+first line with one colored dot: green when ready, yellow while answering, and
+red after an error. The mode and model stay in `/advisor`. The pane opens without focus on the first
 call and stays open between calls. To take over, focus the pane, press `Esc`,
 and type: the next complete answer goes back to the Executor with your steering
 listed. Closing the pane is safe; the next call reopens it. Quitting or replacing
