@@ -8,7 +8,7 @@
  * - src/translate.ts — bilingual translation cards
  * - src/flashcards.ts, src/flashcard-settings.ts — flashcard persistence and FSRS scheduling
  * - src/learn.ts     — /flashcards review window (glimpseui)
- * - src/settings.ts  — /lang command, settings menu, status bar
+ * - src/settings.ts  — /lang command, settings menu
  * - src/index.ts     — composition root wiring the features together
  *
  * See ATTRIBUTION.md for provenance.

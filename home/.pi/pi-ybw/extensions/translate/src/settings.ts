@@ -1,7 +1,7 @@
 /**
  * Settings: the /lang command (direct args + argument completions), the
- * interactive settings menu (styled like pi's built-in /settings), the status
- * bar, and the context/model cache-mismatch warning.
+ * interactive settings menu (styled like pi's built-in /settings), and the
+ * context/model cache-mismatch warning.
  */
 
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
@@ -18,14 +18,6 @@ import {
 import { loadConfig, saveConfig } from './config.ts'
 import { isOmpRuntime, resolveModelReference, resolveStoredModelReference } from './core.ts'
 import type { Config } from './core.ts'
-
-export const STATUS_KEY = 'language-learn'
-
-/** Show a status only while automatic review is active; idle settings stay silent. */
-export function updateStatus(ctx: ExtensionContext, cfg: Config): void {
-  if (!ctx.hasUI) return
-  ctx.ui.setStatus(STATUS_KEY, cfg.auto ? '🌐 auto' : undefined)
-}
 
 /** Warn when a model override defeats the whole point of context mode. */
 export function warnOnCacheMismatch(ctx: ExtensionContext, cfg: Config): void {
@@ -96,7 +88,6 @@ async function openModelPicker(ctx: ExtensionContext, cfg: Config): Promise<void
   cfg.model = selected === 'default' ? undefined : selected
   saveConfig(cfg)
   if (cfg.model) warnOnCacheMismatch(ctx, cfg)
-  updateStatus(ctx, cfg)
 }
 
 const LANG_USAGE =
@@ -135,7 +126,7 @@ function sessionModelKey(ctx: ExtensionContext): string | undefined {
   return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined
 }
 
-/** Register the /lang command, its settings menu, and the session_start status/warning. */
+/** Register the /lang command, its settings menu, and the session_start warning. */
 export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void {
   /** Apply the review mode; shared by the menu and the direct command. */
   const applyCheckMode = (ctx: ExtensionContext, cfg: Config, mode: Config['check']) => {
@@ -143,7 +134,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
     if (mode === 'off') deps.disableReview(ctx)
     if (mode === 'context') warnOnCacheMismatch(ctx, cfg)
     saveConfig(cfg)
-    updateStatus(ctx, cfg)
   }
 
   /** Apply an `auto`/`context`/`tutor` toggle; shared by the menu and the direct command. */
@@ -170,7 +160,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
       if (on) warnOnCacheMismatch(ctx, cfg)
     }
     saveConfig(cfg)
-    updateStatus(ctx, cfg)
   }
 
   /** Interactive settings menu, styled like pi's built-in /settings. */
@@ -424,7 +413,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
           }
           cfg[sub] = value
           saveConfig(cfg)
-          updateStatus(ctx, cfg)
           break
         case 'model':
           if (!value) {
@@ -483,7 +471,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
             warnOnCacheMismatch(ctx, cfg)
           }
           saveConfig(cfg)
-          updateStatus(ctx, cfg)
           break
         default:
           ctx.ui.notify(LANG_USAGE, 'warning')
@@ -499,7 +486,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
   pi.on('session_start', (_event, ctx) => {
     const cfg = loadConfig()
     lastSeenModel = sessionModelKey(ctx)
-    updateStatus(ctx, cfg)
     warnOnCacheMismatch(ctx, cfg)
   })
 
