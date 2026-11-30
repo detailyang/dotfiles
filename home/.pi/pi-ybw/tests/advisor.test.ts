@@ -578,7 +578,11 @@ function advisorRoleHarness(dir: string, options: { findModel?: boolean; setMode
     abort: () => { aborts += 1; },
     sessionManager: { getBranch: () => branch },
     modelRegistry: { find: () => (options.findModel === false ? undefined : model) },
-    ui: { notify() {}, setStatus: (_key: string, text?: string) => statuses.push(text) },
+    ui: {
+      notify() {},
+      setStatus: (_key: string, text?: string) => statuses.push(text),
+      theme: { fg: (color: string, text: string) => `${color}:${text}` },
+    },
   };
   advisor.registerAdvisorRole(pi as never, dir);
   const emit = async (name: string, event: any = {}) => {
@@ -650,6 +654,7 @@ test("advisor role reports an unavailable model instead of hanging", async () =>
     const response = await waitFor(() => bridge.tryReadJson<any>(dir, "response.json"));
     assert.match(response.error, /not available/);
     assert.equal(response.id, "r-2");
+    assert.equal(h.statuses.at(-1), "error:●", "the pane shows the error dot");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
@@ -666,7 +671,7 @@ test("advisor role aborts its turn when the executor cancels", async () => {
     bridge.writeJsonAtomic(dir, "cancel.json", { id: "r-3" });
     await waitFor(() => (h.aborts() > 0 ? true : undefined));
     assert.equal(bridge.readJson(dir, "response.json"), undefined);
-    assert.equal(h.statuses.length, 0, "the advisor pane writes no footer status");
+    assert.deepEqual(h.statuses, ["success:●", "warning:●", "success:●"], "the pane shows only the state dot");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });

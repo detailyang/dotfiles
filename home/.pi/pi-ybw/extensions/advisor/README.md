@@ -61,12 +61,13 @@ patterns. Write detection follows flags, redirects, `sh -c`, and
 warning, and reported to the advisor. The list still comes from a model, so
 always read it before approving it. Reviews do not count toward `maxCalls`.
 
-Neither footer shows an Advisor status line; the mode and model stay in
-`/advisor`, and the pane footer shows the model. The pane opens without focus on
-the first call and stays open between calls. To take over, focus the pane, press `Esc`, and type: the next
-complete answer goes back to the Executor with your steering listed. Closing the
-pane is safe; the next call reopens it. Quitting or replacing the Executor
-session closes it.
+The executor footer shows no Advisor status. The advisor pane footer shows one
+colored dot: green when ready, yellow while answering, and red after an error.
+The mode and model stay in `/advisor`. The pane opens without focus on the first
+call and stays open between calls. To take over, focus the pane, press `Esc`,
+and type: the next complete answer goes back to the Executor with your steering
+listed. Closing the pane is safe; the next call reopens it. Quitting or replacing
+the Executor session closes it.
 
 The pane follows the Executor's project trust decision but starts with context
 files, skills, prompt templates, and other extensions disabled. Its whole system
