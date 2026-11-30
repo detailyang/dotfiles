@@ -8,9 +8,9 @@
  */
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
-import { layoutFooter, type FooterInfo, type FooterRole, type FooterStyle } from "./layout.ts";
+import { footerStyle, layoutFooter, type FooterInfo } from "./layout.ts";
 
 interface Snapshot {
   dir: string;
@@ -19,16 +19,6 @@ interface Snapshot {
   context?: FooterInfo["context"];
   cacheHit?: number;
 }
-
-const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
-  branch: "mdLink",
-  success: "success",
-  warning: "warning",
-  error: "error",
-  muted: "muted",
-  status: "muted",
-  separator: "dim",
-};
 
 /** Cache-hit rate of the latest assistant response, like Pi's footer. */
 function cacheHitRate(ctx: ExtensionContext): number | undefined {
@@ -76,19 +66,17 @@ export default function footer(pi: ExtensionAPI) {
       const self = { requestRender: () => tui.requestRender() };
       mounted = self;
       const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
-      const style: FooterStyle = (role, text) => {
-        if (role === "thinking") return theme.getThinkingBorderColor(snapshot.thinking ?? "off")(text);
-        if (role === "dir") return theme.bold(theme.fg("accent", text));
-        if (role === "model") return theme.bold(theme.fg("text", text));
-        return theme.fg(COLORS[role], text);
-      };
       return {
         render(width: number): string[] {
           const statuses = [...footerData.getExtensionStatuses()]
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => sanitize(text))
             .filter(Boolean);
-          return layoutFooter({ ...snapshot, branch: footerData.getGitBranch(), statuses }, width, style);
+          return layoutFooter(
+            { ...snapshot, branch: footerData.getGitBranch(), statuses },
+            width,
+            footerStyle(theme, snapshot.thinking),
+          );
         },
         invalidate() {},
         dispose() {

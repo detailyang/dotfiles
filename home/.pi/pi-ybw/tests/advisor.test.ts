@@ -391,6 +391,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
   const execCalls: string[][] = [];
   let active = ["read", "bash", "ask_advisor"];
   const statuses: Array<string | undefined> = [];
+  const footers: unknown[] = [];
   const notices: string[] = [];
   const sent: string[] = [];
   const nudges: Array<{ message: any; options: any }> = [];
@@ -435,6 +436,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
     },
     ui: {
       setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      setFooter: (factory: unknown) => footers.push(factory),
       notify: (text: string) => notices.push(text),
       select: async () => undefined,
       confirm: async () => options.confirmChecks ?? true,
@@ -447,7 +449,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
     return results;
   };
   return {
-    tools, ctx, sent, nudges, statuses, notices, execCalls, emit, say, branch: () => branch,
+    tools, ctx, sent, nudges, statuses, footers, notices, execCalls, emit, say, branch: () => branch,
     startRun: (prompt = "next prompt") => emit("before_agent_start", { prompt }),
     active: () => active,
     command: (name: string, args = "") => commands.get(name).handler(args, ctx),
@@ -460,6 +462,7 @@ test("/ask keeps the advisor on across runs until it is turned off", async () =>
   await h.emit("session_start");
   assert.deepEqual(h.active(), ["read", "bash"]);
   assert.equal(h.statuses.length, 0, "the executor does not use the footer");
+  assert.equal(h.footers.length, 0, "the executor does not replace the footer");
 
   await h.command("ask", "should I split this module?");
   assert.ok(h.active().includes("ask_advisor"));
@@ -558,10 +561,16 @@ function advisorRoleHarness(dir: string, options: { findModel?: boolean; setMode
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const sent: string[] = [];
   const statuses: Array<string | undefined> = [];
+  const footers: Array<(tui: any, theme: any, footerData: any) => any> = [];
   let branch: any[] = [];
   let aborts = 0;
   let active = ["read", "bash", "ask_advisor"];
   const model = { provider: "p", id: "big", reasoning: true };
+  const theme = {
+    fg: (color: string, text: string) => `${color}:${text}`,
+    bold: (text: string) => text,
+    getThinkingBorderColor: () => (text: string) => text,
+  };
   const pi = {
     on: (name: string, handler: any) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
     setActiveTools: (next: string[]) => { active = [...next]; },
@@ -575,15 +584,19 @@ function advisorRoleHarness(dir: string, options: { findModel?: boolean; setMode
     },
   };
   const ctx = {
+    mode: "tui",
+    cwd: "/work",
     model,
     isIdle: () => true,
     abort: () => { aborts += 1; },
+    getContextUsage: () => ({ tokens: 100, contextWindow: 1_000 }),
     sessionManager: { getBranch: () => branch },
     modelRegistry: { find: () => (options.findModel === false ? undefined : model) },
     ui: {
       notify() {},
       setStatus: (_key: string, text?: string) => statuses.push(text),
-      theme: { fg: (color: string, text: string) => `${color}:${text}` },
+      setFooter: (factory: any) => footers.push(factory),
+      theme,
     },
   };
   advisor.registerAdvisorRole(pi as never, dir);
@@ -592,8 +605,17 @@ function advisorRoleHarness(dir: string, options: { findModel?: boolean; setMode
     for (const handler of handlers.get(name) ?? []) results.push(await handler({ type: name, ...event }, ctx));
     return results;
   };
+  const renderFooter = (width = 80): string[] => {
+    const factory = footers.at(-1);
+    if (!factory) return [];
+    return factory({ requestRender() {} }, theme, {
+      getGitBranch: () => "main",
+      getExtensionStatuses: () => new Map<string, string>(),
+      onBranchChange: () => () => {},
+    }).render(width);
+  };
   return {
-    emitted: emit, sent, statuses, active: () => active, aborts: () => aborts,
+    emitted: emit, sent, statuses, renderFooter, active: () => active, aborts: () => aborts,
     answer: (text: string) => branch.push(assistant(text)),
   };
 }
@@ -656,7 +678,9 @@ test("advisor role reports an unavailable model instead of hanging", async () =>
     const response = await waitFor(() => bridge.tryReadJson<any>(dir, "response.json"));
     assert.match(response.error, /not available/);
     assert.equal(response.id, "r-2");
-    assert.equal(h.statuses.at(-1), "error:●", "the pane shows the error dot");
+    assert.match(h.renderFooter()[0]!, /^error:● /, "the pane shows the error dot on its first line");
+    assert.equal(h.renderFooter().length, 1, "the dot does not add a status line");
+    assert.deepEqual(h.statuses, [], "the pane does not use the status line");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
@@ -668,12 +692,15 @@ test("advisor role aborts its turn when the executor cancels", async () => {
   const h = advisorRoleHarness(dir);
   try {
     await h.emitted("session_start");
+    assert.match(h.renderFooter()[0]!, /^success:● /, "the pane starts ready");
     bridge.writeJsonAtomic(dir, "request.json", roleRequest("r-3"));
     await waitFor(() => (h.sent.length > 0 ? true : undefined));
+    assert.match(h.renderFooter()[0]!, /^warning:● /, "the pane shows the working dot");
     bridge.writeJsonAtomic(dir, "cancel.json", { id: "r-3" });
     await waitFor(() => (h.aborts() > 0 ? true : undefined));
     assert.equal(bridge.readJson(dir, "response.json"), undefined);
-    assert.deepEqual(h.statuses, ["success:●", "warning:●", "success:●"], "the pane shows only the state dot");
+    assert.equal(h.renderFooter().length, 1, "the pane shows only the first footer line");
+    assert.match(h.renderFooter()[0]!, /^success:● /, "the dot returns to ready");
   } finally {
     await h.emitted("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
