@@ -393,6 +393,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
   const statuses: Array<string | undefined> = [];
   const notices: string[] = [];
   const sent: string[] = [];
+  const nudges: Array<{ message: any; options: any }> = [];
   const branch: any[] = [user("fix the bug", "e1")];
   const say = (text: string, stopReason = "stop") => {
     branch.push({
@@ -417,11 +418,12 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
     getActiveTools: () => [...active],
     setActiveTools: (next: string[]) => { active = [...next]; },
     sendUserMessage: async (text: string) => { sent.push(text); branch.push(user(text, `u${branch.length}`)); },
+    sendMessage: (message: any, options: any) => { nudges.push({ message, options }); },
     exec: async (command: string, args: string[]) => { execCalls.push([command, ...args]); return execResult(args); },
   };
   const model = { provider: "p", id: "big", reasoning: true };
-  const ctx = {
-    cwd: "/work", hasUI: true, model,
+  const ctx: any = {
+    cwd: "/work", hasUI: true, model, signal: undefined,
     isIdle: () => true,
     isProjectTrusted: () => true,
     hasPendingMessages: () => false,
@@ -445,7 +447,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
     return results;
   };
   return {
-    tools, ctx, sent, statuses, notices, execCalls, emit, say, branch: () => branch,
+    tools, ctx, sent, nudges, statuses, notices, execCalls, emit, say, branch: () => branch,
     startRun: (prompt = "next prompt") => emit("before_agent_start", { prompt }),
     active: () => active,
     command: (name: string, args = "") => commands.get(name).handler(args, ctx),
@@ -759,6 +761,103 @@ test("ask_advisor sends the executor's evidence and asks for a report back", asy
     fake.stop();
     await h.emit("session_shutdown", { reason: "quit" });
   }
+});
+
+test("NEXT lines are read outside fences, and the last one wins", () => {
+  assert.equal(bridge.parseNext("1. **Decision** — A\n\nNEXT: CONTINUE"), "continue");
+  assert.equal(bridge.parseNext("**NEXT:** DONE"), "done");
+  assert.equal(bridge.parseNext("4. NEXT: `ASK_USER`"), "ask_user");
+  assert.equal(bridge.parseNext("```\nNEXT: DONE\n```\nNEXT: CONTINUE"), "continue");
+  assert.equal(bridge.parseNext("NEXT: CONTINUE\n...\nNEXT: DONE"), "done");
+  assert.equal(bridge.parseNext("I will say NEXT: DONE later"), undefined);
+  assert.equal(bridge.parseNext("no marker"), undefined);
+});
+
+test("/ask sends the agent back to the advisor until it says done or ask the user", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  const replies = ["Plan A.\nNEXT: CONTINUE", "Need scope.\nNEXT: ASK_USER", "Plan B.", "All proven.\nNEXT: DONE"];
+  const fake = startFakeAdvisor(h, 0, () => replies.shift());
+  const stopped = (text = "Should I proceed?") => ({
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }],
+  });
+  const ask = (id: string) => h.tools.get("ask_advisor").execute(id, { question: "next?" }, undefined, undefined, h.ctx);
+  try {
+    await h.command("ask", "implement the goal");
+    assert.match(h.sent[0]!, /implement the goal[\s\S]*NEXT: DONE/);
+    await h.startRun(h.sent[0]!);
+
+    // Stopping before any consultation is sent back to the advisor.
+    await h.emit("agent_end", stopped());
+    assert.equal(h.nudges.length, 1);
+    assert.deepEqual(h.nudges[0]!.options, { deliverAs: "followUp", triggerTurn: true });
+    assert.match(h.nudges[0]!.message.content, /not consulted the advisor/);
+
+    const first = await ask("d1");
+    assert.match(first.content[0].text, /Ask the advisor, not the user/);
+    assert.equal(first.details.next, "continue");
+    // The agent stopped to ask the user instead of reporting back.
+    await h.emit("agent_end", stopped());
+    assert.equal(h.nudges.length, 2);
+    assert.match(h.nudges[1]!.message.content, /results of its last plan/);
+
+    const second = await ask("d2");
+    assert.match(second.content[0].text, /needs the user's decision/);
+    await h.emit("agent_end", stopped("Which scope do you want?"));
+    assert.equal(h.nudges.length, 2, "ASK_USER waits for the human");
+
+    // The human answers; the drive resumes and a missing NEXT means continue.
+    await h.startRun("only the CLI");
+    const third = await ask("d3");
+    assert.equal(third.details.next, "continue");
+    await h.emit("agent_end", stopped());
+    assert.equal(h.nudges.length, 3);
+
+    const fourth = await ask("d4");
+    assert.match(fourth.content[0].text, /considers the task done/);
+    await h.emit("agent_end", stopped("Done."));
+    await h.startRun("unrelated question");
+    await h.emit("agent_end", stopped());
+    assert.equal(h.nudges.length, 3, "DONE ends the drive");
+  } finally {
+    fake.stop();
+    await h.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("the drive stops on Esc, after ignored nudges, and never without /ask", async () => {
+  writeFileSync(CONFIG, JSON.stringify(CONFIG_BASE));
+  const h = executorHarness();
+  await h.emit("session_start");
+  const end = (stopReason = "stop") => h.emit("agent_end", { messages: [{ role: "assistant", stopReason, content: [] }] });
+
+  await h.command("advisor", "on");
+  await h.startRun("fix the bug");
+  await end();
+  assert.equal(h.nudges.length, 0, "/advisor on alone does not drive the task");
+
+  await h.command("ask", "implement the goal");
+  await h.startRun(h.sent.at(-1)!);
+  await end();
+  await end();
+  await end();
+  assert.equal(h.nudges.length, 2, "two ignored nudges end the drive");
+  assert.match(h.notices.at(-1)!, /did not report back/);
+  await end();
+  assert.equal(h.nudges.length, 2);
+
+  await h.command("ask", "again");
+  await h.startRun(h.sent.at(-1)!);
+  await end("aborted");
+  await end();
+  assert.equal(h.nudges.length, 2, "Esc hands the task back to the user");
+
+  await h.command("ask", "and again");
+  await h.startRun(h.sent.at(-1)!);
+  await h.command("advisor", "off");
+  await end();
+  assert.equal(h.nudges.length, 2, "turning the advisor off ends the drive");
 });
 
 test("advisor role hides earlier rounds after a new topic", async () => {
