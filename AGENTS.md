@@ -20,9 +20,10 @@ and only the relevant topic or card. Keep reading material separate from skills.
   `home/.gemini/config/agents/orchestrator/agent.md`, not in global rules: rules
   load into subagents too, an agent prompt does not. `home/bin/agy-orchestrator`
   is the only place that maps launches onto that agent plus
-  `--dangerously-skip-permissions`; the Bash and Fish `agy` functions are thin
-  adapters and must keep delegating to it. Preserve `.agents -> home/.agents` as
-  a symlink, not a copied directory.
+  `--dangerously-skip-permissions`, and it applies `proxy-env autoproxy` before
+  exec because `agy` cannot reach its backend without the proxy. The Bash and
+  Fish `agy` functions are thin adapters and must keep delegating to it.
+  Preserve `.agents -> home/.agents` as a symlink, not a copied directory.
 - Home Manager owns shared CLI packages, Mise owns runtimes, and Homebrew supplies
   optional macOS casks. Linux login Fish must remain a stable system executable,
   not a Nix-generation path.

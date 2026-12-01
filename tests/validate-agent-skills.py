@@ -12,10 +12,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 
-WORKFLOW_NAMES = {
-    "grill", "herdr", "improve", "ship", "show-me", "terminal-browser",
-    "to-goal", "to-issue", "to-spec", "zoom-out",
-}
+WORKFLOW_NAMES = {"herdr"}
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 RESOURCE = re.compile(r"(?<![/\w.-])(?:references|scripts|assets)/[\w./-]+\.[\w-]+")
 LINK = re.compile(r"\[[^\]\n]*\]\(([^\s)]+)\)")

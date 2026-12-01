@@ -34,6 +34,19 @@ make_fake_agy() {
     chmod +x "$dir/bin/agy"
 }
 
+make_fake_proxy_env() {
+    local dir="$1"
+
+    mkdir -p "$dir/bin"
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'echo HTTP_PROXY:http://proxy.test:7890' \
+        'echo export HTTPS_PROXY=http://proxy.test:7890' \
+        'echo export https_proxy=http://proxy.test:7890' \
+        > "$dir/bin/proxy-env"
+    chmod +x "$dir/bin/proxy-env"
+}
+
 test_prompt_run_gets_agent_and_skip_permissions() {
     local dir="$WORK/prompt" out
 
@@ -84,7 +97,31 @@ test_missing_agy_fails_loudly() {
     [[ $status -eq 127 ]]
 }
 
+test_proxy_env_reaches_agy_without_echo_noise() {
+    local dir="$WORK/proxy" out
+
+    make_fake_agy "$dir"
+    make_fake_proxy_env "$dir"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "${HTTPS_PROXY:-none}"\n' > "$dir/bin/agy"
+    chmod +x "$dir/bin/agy"
+    out="$(PATH="$dir/bin:/usr/bin:/bin" home/bin/agy-orchestrator -p x)"
+    [[ "$out" == "http://proxy.test:7890" ]]
+}
+
 check "agy launcher adds the orchestrator agent and skips prompts" test_prompt_run_gets_agent_and_skip_permissions
+test_missing_proxy_warns_and_still_runs() {
+    local dir="$WORK/no-proxy" out err
+
+    make_fake_agy "$dir"
+    printf '%s\n' '#!/usr/bin/env bash' 'exit 2' > "$dir/bin/proxy-env"
+    chmod +x "$dir/bin/proxy-env"
+    err="$(PATH="$dir/bin:/usr/bin:/bin" home/bin/agy-orchestrator -p x 2>&1 >/dev/null)"
+    out="$(PATH="$dir/bin:/usr/bin:/bin" home/bin/agy-orchestrator -p x 2>/dev/null)"
+    [[ "$err" == *"local proxy unavailable"* && "$out" == *"--agent"* ]]
+}
+
+check "agy launcher applies proxy-env exports only" test_proxy_env_reaches_agy_without_echo_noise
+check "agy launcher warns when the local proxy is down" test_missing_proxy_warns_and_still_runs
 check "agy launcher adds both flags with no arguments" test_interactive_run_gets_agent_and_skip_permissions
 check "agy launcher forwards subcommands untouched" test_subcommand_passthrough_reaches_the_binary_unmodified
 check "agy launcher forwards resume and explicit agents" test_resume_and_explicit_agent_pass_through

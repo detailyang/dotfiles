@@ -148,7 +148,7 @@ class SkillValidationTests(unittest.TestCase):
         self.assertTrue(any("escapes" in e for e in validator.validate(self.root)))
 
     def test_duplicate_between_roots(self):
-        self.put("home/skills/ship/SKILL.md", skill("ship"))
+        self.put("home/skills/herdr/SKILL.md", skill("herdr"))
         self.assertTrue(any("duplicate skill name" in e for e in validator.validate(self.root)))
 
     def test_missing_manifest(self):
@@ -156,7 +156,7 @@ class SkillValidationTests(unittest.TestCase):
         self.assertTrue(any("missing manifest" in e for e in validator.validate(self.root)))
 
     def test_missing_workflow(self):
-        missing = self.root / "home/.agents/skills/ship/SKILL.md"
+        missing = self.root / "home/.agents/skills/herdr/SKILL.md"
         missing.unlink()
         missing.parent.rmdir()
         self.assertTrue(any("workflow inventory mismatch" in e for e in validator.validate(self.root)))

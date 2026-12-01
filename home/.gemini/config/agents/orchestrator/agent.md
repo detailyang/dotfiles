@@ -3,7 +3,7 @@ name: orchestrator
 description: Plan and delegate implementation to the Executor, then review its diffs and runs.
 mainAgent: true
 subagent: false
-tools: [read_file, list_directory, codebase_search, run_command, manage_task, search_web]
+tools: [read_file, write_file, run_command, manage_task, search_web]
 ---
 
 # Role: Orchestrator & Planner

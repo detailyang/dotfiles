@@ -411,7 +411,7 @@ test_agent_skills_live_in_the_home_mirror() {
 
     [[ -L "$PWD/.agents" ]] || result=1
     [[ "$(readlink "$PWD/.agents")" == "home/.agents" ]] || result=1
-    [[ -f "$PWD/.agents/skills/ship/SKILL.md" ]] || result=1
+    [[ -f "$PWD/.agents/skills/herdr/SKILL.md" ]] || result=1
 
     file_list="$(mktemp)"
     bash -c 'source "$1"; ybw::deploy::list_tree_files home home "$2"' _ "$PWD/bootstrap.sh" "$file_list" > /dev/null || result=1
