@@ -18,9 +18,12 @@ and only the relevant topic or card. Keep reading material separate from skills.
   stay a tracked symlink to `../../.agents/AGENTS.md`, because Antigravity CLI
   (`agy`) only reads that path. The Orchestrator & Planner role lives in
   `home/.gemini/config/agents/orchestrator/agent.md`, not in global rules: rules
-  load into subagents too, an agent prompt does not. That agent dispatches to a
-  `pi -p` Executor through `run_command`; the `herdr` skill is user-facing pane
-  control and must not become the delegation path. `home/bin/agy-orchestrator`
+  load into subagents too, an agent prompt does not. That agent dispatches to
+  stateful `pi -p` Executor sessions under `/tmp/pi-work/` through
+  `run_command`, verifies their diffs itself, and stops after two repair rounds.
+  The `pi` Executor has no approval prompts, so the spec must carry the writable
+  scope and hard-stop rules. The `herdr` skill is user-facing pane control and
+  must not become the delegation path. `home/bin/agy-orchestrator`
   is the only place that maps launches onto that agent plus
   `--dangerously-skip-permissions`, and it applies `proxy-env autoproxy` before
   exec because `agy` cannot reach its backend without the proxy. The Bash and
