@@ -136,7 +136,7 @@ def validate(root: Path) -> list[str]:
         global_entry,
         root / "home/.codex/AGENTS.md",
         root / "home/.gemini/config/AGENTS.md",
-        root / "home/.gemini/config/GEMINI.md",
+        root / "home/.gemini/config/agents/orchestrator/agent.md",
     ]
     for document in entry_points:
         if not document.is_file():
@@ -149,9 +149,20 @@ def validate(root: Path) -> list[str]:
     gemini_entry = root / "home/.gemini/config/AGENTS.md"
     if not gemini_entry.is_symlink() or gemini_entry.resolve() != global_entry.resolve():
         errors.append("home/.gemini/config/AGENTS.md: must be a symlink to ../../.agents/AGENTS.md")
-    orchestrator = root / "home/.gemini/config/GEMINI.md"
+    orchestrator = root / "home/.gemini/config/agents/orchestrator/agent.md"
     if not orchestrator.is_file() or orchestrator.is_symlink():
-        errors.append("home/.gemini/config/GEMINI.md: must be a regular file, not a symlink")
+        errors.append("home/.gemini/config/agents/orchestrator/agent.md: "
+                      "must be a regular file, not a symlink")
+    else:
+        label = str(orchestrator.relative_to(root))
+        errors.extend(f"{label}: {message}" for message in manifest_errors(orchestrator))
+        text = orchestrator.read_text(encoding="utf-8")
+        if not re.search(r"^# \S", text, re.MULTILINE):
+            errors.append(f"{label}: missing H1 system prompt heading")
+        if not re.search(r"^tools:\s*\[[^\]]*\S[^\]]*\]", text, re.MULTILINE):
+            errors.append(f"{label}: tools must name at least one tool")
+        if not re.search(r"^mainAgent:\s*true$", text, re.MULTILINE):
+            errors.append(f"{label}: must set mainAgent: true")
     return errors
 
 

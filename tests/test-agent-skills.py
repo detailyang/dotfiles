@@ -29,7 +29,10 @@ class SkillValidationTests(unittest.TestCase):
         self.put("AGENTS.md", "# Repository rules\n")
         (self.root / "home/.gemini/config").mkdir(parents=True, exist_ok=True)
         (self.root / "home/.gemini/config/AGENTS.md").symlink_to("../../.agents/AGENTS.md")
-        self.put("home/.gemini/config/GEMINI.md", "# Role: Orchestrator & Planner\n")
+        self.put("home/.gemini/config/agents/orchestrator/agent.md",
+                 "---\nname: orchestrator\ndescription: Plan and delegate.\n"
+                 "mainAgent: true\nsubagent: false\ntools: [read_file, run_command]\n"
+                 "---\n\n# Role: Orchestrator\n\nPlan only.\n")
 
     def put(self, relative, content):
         path = self.root / relative
@@ -94,12 +97,27 @@ class SkillValidationTests(unittest.TestCase):
         gemini_entry.symlink_to("../../.agents/missing.md")
         self.assertTrue(any("home/.gemini/config/AGENTS.md" in e for e in validator.validate(self.root)))
 
-    def test_gemini_rule_file_must_not_duplicate_the_global_policy(self):
-        orchestrator = self.root / "home/.gemini/config/GEMINI.md"
+    def test_orchestrator_agent_requires_a_main_agent_prompt(self):
+        orchestrator = self.root / "home/.gemini/config/agents/orchestrator/agent.md"
         self.assertEqual(validator.validate(self.root), [])
+        for case, text in {
+            "missing-tools": orchestrator.read_text(encoding="utf-8").replace(
+                "tools: [read_file, run_command]", "tools: []"),
+            "not-main": orchestrator.read_text(encoding="utf-8").replace(
+                "mainAgent: true", "mainAgent: false"),
+            "no-heading": orchestrator.read_text(encoding="utf-8").replace(
+                "# Role: Orchestrator", "Role: Orchestrator"),
+        }.items():
+            with self.subTest(case=case):
+                orchestrator.write_text(text, encoding="utf-8")
+                self.assertTrue(any("agents/orchestrator/agent.md" in e
+                                    for e in validator.validate(self.root)))
+
+    def test_orchestrator_agent_must_not_be_a_symlink(self):
+        orchestrator = self.root / "home/.gemini/config/agents/orchestrator/agent.md"
         orchestrator.unlink()
-        orchestrator.symlink_to("AGENTS.md")
-        self.assertTrue(any("home/.gemini/config/GEMINI.md" in e for e in validator.validate(self.root)))
+        orchestrator.symlink_to("../../AGENTS.md")
+        self.assertTrue(any("must be a regular file" in e for e in validator.validate(self.root)))
 
     def test_symlinked_entry_resolves_links_from_the_shared_file(self):
         self.put("home/.agents/references/reasoning.md", "# Reasoning\n")

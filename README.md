@@ -61,7 +61,7 @@ make check  # both
 
 - [home/](home/): shell, application, Home Manager, and Mise configuration.
 - [home/.agents/](home/.agents/): global instructions and workflow skills; `.agents` links here.
-- [home/.codex/](home/.codex/) and [home/.gemini/config/](home/.gemini/config/): Codex and Antigravity CLI (`agy`) entry points into those global instructions; the Gemini one adds an orchestrator override.
+- [home/.codex/](home/.codex/) and [home/.gemini/config/](home/.gemini/config/): Codex and Antigravity CLI (`agy`) entry points; the Gemini one also holds the `orchestrator` agent that `agy` launches by default.
 - [home/skills/](home/skills/): domain skills.
 - [knowledge/](knowledge/README.md): curated learning links and notes; start with [GPU optimization](knowledge/gpu/README.md).
 - [home/.pi/pi-ybw/](home/.pi/pi-ybw/): Pi extensions, skills, prompts, and themes.

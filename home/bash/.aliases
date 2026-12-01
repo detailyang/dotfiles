@@ -9,3 +9,8 @@ else
     export LSCOLORS='BxBxhxDxfxhxhxhxhxcxcx'
 fi
 
+
+# Run Antigravity CLI as the orchestrator agent without permission prompts.
+agy() {
+    command "$HOME/bin/agy-orchestrator" "$@"
+}

@@ -5,6 +5,7 @@ check "removed Codex wrapper has no stale artifacts" "! test -e home/bin/codex &
 check "Bash login shells delegate to the managed bashrc" "grep -Fq 'source \"\$HOME/.bashrc\"' home/.bash_profile"
 check "managed Bash startup is isolated and rejects legacy initialization" "python3 -B tests/test-shell-startup.py ShellStartupTests"
 check "installer deployment and result behavior" "test -x tests/test-install.sh && ./tests/test-install.sh"
+check "agy launcher injects the orchestrator agent and skips prompts" "test -x tests/test-agy-launcher.sh && ./tests/test-agy-launcher.sh"
 check_if_available fish "fish scripts parse before shell startup" "for f in home/.config/fish/config.fish home/fish/*.fish; do fish -n \"\$f\" || exit 1; done"
 check_if_available fish "Fish pbcopy bridges remote clipboard writes with OSC 52" "test -x tests/test-fish-clipboard.sh && ./tests/test-fish-clipboard.sh"
 check "snippet tooling uses the corrected name" "test -x home/bin/snippet && ! test -e home/bin/snippte && test -f home/bash/snippet.sh && ! test -e home/bash/snippte.sh && test -f home/fish/snippet.fish && ! test -e home/fish/snippte.fish && ! grep -rin 'snippte' home/.bashrc home/.tmux.conf home/bash home/fish home/bin home/.config/herdr"

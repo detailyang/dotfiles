@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Launch Antigravity CLI as the orchestrator agent without permission prompts.
+#
+# Subcommands, help, and resumed conversations pass through untouched: agy
+# ignores --agent when it resumes a conversation, and `agy plugin ...` and
+# friends do not take agent flags. Keep this the only copy of that rule; the
+# Bash and Fish `agy` functions are thin adapters over this script.
+
+set -euo pipefail
+
+real_agy="$(command -v agy || true)"
+if [[ -z "$real_agy" ]]; then
+    echo "agy-orchestrator: agy not found on PATH" >&2
+    exit 127
+fi
+
+case "${1:-}" in
+    -h|--help|help|agent|agents|plugin|plugins|mcp|install|models|changelog|conversations|acp|mic-serve)
+        exec "$real_agy" "$@"
+        ;;
+esac
+
+for arg in "$@"; do
+    case "$arg" in
+        -c|--continue|--conversation|--conversation=*|--agent|--agent=*)
+            exec "$real_agy" "$@"
+            ;;
+    esac
+done
+
+exec "$real_agy" --agent orchestrator --dangerously-skip-permissions "$@"
