@@ -18,10 +18,10 @@ const MAX_PREVIEW_ROWS = 32;
 interface PatchTarget {
 	settingsProto?: { getMermaidRenderingMode?: () => string };
 	originalGetMermaidRenderingMode?: () => string;
-	markdownProto: { render: (width: number) => string[] };
-	originalMarkdownRender: (width: number) => string[];
-	imageProto: { render: (width: number) => string[] };
-	originalImageRender: (width: number) => string[];
+	markdownProto: { render: (width: number) => readonly string[] };
+	originalMarkdownRender: (width: number) => readonly string[];
+	imageProto: { render: (width: number) => readonly string[] };
+	originalImageRender: (width: number) => readonly string[];
 }
 
 const targets = new Map<object, PatchTarget>();
@@ -30,8 +30,8 @@ let activeSessions = 0;
 
 function registerTarget(
 	settingsClass: { prototype?: { getMermaidRenderingMode?: () => string } } | undefined,
-	markdownClass: { prototype?: { render?: (width: number) => string[] } } | undefined,
-	imageClass: { prototype?: { render?: (width: number) => string[] } } | undefined,
+	markdownClass: { prototype?: { render?: (width: number) => readonly string[] } } | undefined,
+	imageClass: { prototype?: { render?: (width: number) => readonly string[] } } | undefined,
 ): void {
 	const markdownProto = markdownClass?.prototype;
 	const imageProto = imageClass?.prototype;
@@ -40,9 +40,9 @@ function registerTarget(
 	targets.set(markdownProto, {
 		settingsProto,
 		originalGetMermaidRenderingMode: settingsProto?.getMermaidRenderingMode,
-		markdownProto: markdownProto as { render: (width: number) => string[] },
+		markdownProto: markdownProto as { render: (width: number) => readonly string[] },
 		originalMarkdownRender: markdownProto.render,
-		imageProto: imageProto as { render: (width: number) => string[] },
+		imageProto: imageProto as { render: (width: number) => readonly string[] },
 		originalImageRender: imageProto.render,
 	});
 }
@@ -117,10 +117,10 @@ function installRuntimeHooks(): void {
 			target.settingsProto.getMermaidRenderingMode = () => "off";
 		}
 		const { originalMarkdownRender, originalImageRender } = target;
-		target.markdownProto.render = function (width: number): string[] {
-			return normalizeKittyImageRows(originalMarkdownRender.call(this, width));
+		target.markdownProto.render = function (width: number): readonly string[] {
+			return normalizeKittyImageRows([...originalMarkdownRender.call(this, width)]);
 		};
-		target.imageProto.render = function (width: number): string[] {
+		target.imageProto.render = function (width: number): readonly string[] {
 			const self = this as unknown as {
 				base64Data?: string;
 				options?: { maxWidthCells?: number; maxHeightCells?: number };

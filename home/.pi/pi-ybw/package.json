@@ -38,13 +38,14 @@
     "ts-fsrs": "^5.4.1"
   },
   "overrides": {
-    "undici": "8.12.2"
+    "undici": "8.12.2",
+    "cross-spawn": "7.1.2"
   },
   "peerDependencies": {
-    "@earendil-works/pi-agent-core": "^0.84.0",
-    "@earendil-works/pi-ai": "^0.84.0",
-    "@earendil-works/pi-coding-agent": "^0.84.0",
-    "@earendil-works/pi-tui": "^0.84.0",
+    "@earendil-works/pi-agent-core": "^1.7.0",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
     "typebox": "*"
   },
   "devDependencies": {

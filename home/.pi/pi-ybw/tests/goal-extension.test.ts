@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import goalExtension from "../extensions/goal/index.ts";
 import { createGoalState, type GoalState } from "../extensions/goal/goal-state.ts";
@@ -40,6 +40,10 @@ function createHarness(initial: GoalState | null = null) {
     hasPendingMessages: () => pending,
     abort: () => { aborted = true; },
     sessionManager: { getBranch: () => branch, getEntries: () => branch },
+    tools: [] as any[],
+    executeTool: async () => {
+      throw new Error("nested tool execution is not supported in this harness");
+    },
     ui: {
       setStatus: (key: string, value: string | undefined) => {
         if (value === undefined) status.delete(key);
@@ -65,7 +69,7 @@ function createHarness(initial: GoalState | null = null) {
   }
   async function execute(name: string, params: any = {}) {
     const tool = tools.get(name)!;
-    return tool.execute(name, params, ctx.signal, undefined, ctx as unknown as ExtensionContext);
+    return tool.execute(name, params, ctx.signal, undefined, ctx as unknown as ExtensionToolContext);
   }
   return {
     pi, ctx, tools, sent, notifications, toolUpdates, status, emit, execute,
@@ -440,7 +444,7 @@ async function runOffline(responses: AssistantMessage[], budget: number | null =
   const registry = [read, ...Array.from(h.tools.values()).map((tool) => ({
     ...tool,
     execute: (id: string, args: any, signal: AbortSignal | undefined, onUpdate: any) =>
-      tool.execute(id, args, signal, onUpdate, h.ctx as unknown as ExtensionContext),
+      tool.execute(id, args, signal, onUpdate, h.ctx as unknown as ExtensionToolContext),
   }))];
   const agent: Agent = new Agent({
     initialState: {

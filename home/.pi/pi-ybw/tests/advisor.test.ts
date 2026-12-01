@@ -450,7 +450,7 @@ function executorHarness(options: { authOk?: boolean; confirmChecks?: boolean } 
   };
   return {
     tools, ctx, sent, nudges, statuses, footers, notices, execCalls, emit, say, branch: () => branch,
-    startRun: (prompt = "next prompt") => emit("before_agent_start", { prompt }),
+    startRun: (prompt = "next prompt") => emit("before_agent_start", { messageType: "user", prompt }),
     active: () => active,
     command: (name: string, args = "") => commands.get(name).handler(args, ctx),
   };

@@ -106,7 +106,7 @@ function withDiffRenderer(
       renderCall(args: any, theme: any, context: any): Component {
         let nativeCall: Component | undefined;
         return {
-          render(width: number): string[] {
+          render(width: number): readonly string[] {
             if (!resolveLiveDisplayConfig(displayConfig).showEditCall) return [];
             nativeCall = nativeTool.renderCall?.call(nativeTool, args, theme, {
               ...context,

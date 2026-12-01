@@ -2,7 +2,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 
 // An image must occupy its own Markdown paragraph: Pi skips line wrapping
 // for image paragraphs, including any embedded newline characters.
-export function imageMarkdown(lines: string[]): string {
+export function imageMarkdown(lines: readonly string[]): string {
 	return lines.map((line) => line ? `\n\n${line}\n\n` : "\x1b[0m").join("\n").trim();
 }
 

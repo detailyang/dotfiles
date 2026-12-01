@@ -1390,7 +1390,9 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     changedThisRun = false;
     changedPaths = new Set();
     runVerifications = [];
-    const prompt = event.prompt.trimStart();
+    const prompt = event.messageType === "user"
+      ? event.prompt.trimStart()
+      : extractTextContent(event.message.content).trimStart();
     const reviewPrompt = isReviewPrompt(prompt);
     if (reviewPrompt) {
       if (reviewStage !== "off") clearReviewPromptTimer();
@@ -1403,7 +1405,7 @@ function registerExecutorRole(pi: ExtensionAPI): void {
     // decision; the drive itself lasts until DONE, Esc, or /advisor off.
     lastNext = undefined;
     idleNudges = 0;
-    runTask = event.prompt;
+    runTask = prompt;
     runStartIndex = ctx.sessionManager.getBranch().length;
     if (reviewStage !== "off") finishReview();
   });
