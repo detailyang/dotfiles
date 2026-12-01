@@ -41,6 +41,8 @@ interface HarnessOptions {
   sessionFile?: string | null;
   selection?: string | null;
   choices?: string[];
+  direction?: string | null;
+  directions?: string[];
   exec(call: ExecCall): ExecResult | Promise<ExecResult>;
 }
 
@@ -144,6 +146,7 @@ function rexFloatRequest(command: string[]): string {
 function createHarness(options: HarnessOptions) {
   const calls: ExecCall[] = [];
   const notifications: Array<{ message: string; type: string }> = [];
+  const prompts: string[] = [];
   const commands = new Map<string, { handler(args: string, ctx: any): Promise<void> }>();
   const pi = {
     async exec(executable: string, args: string[], execOptions?: ExecCall["options"]) {
@@ -168,11 +171,19 @@ function createHarness(options: HarnessOptions) {
     },
     ui: {
       async select(title: string, choices: string[]) {
-        assert.equal(title, "Open BTW in:");
-        assert.deepEqual(choices, options.choices ?? ["New pane in current tab", "New pane in new tab"]);
-        return options.selection === null
-          ? undefined
-          : options.selection ?? "New pane in new tab";
+        prompts.push(title);
+        if (title === "Open BTW in:") {
+          assert.deepEqual(choices, options.choices ?? ["New pane in current tab", "New pane in new tab"]);
+          return options.selection === null
+            ? undefined
+            : options.selection ?? "New pane in new tab";
+        }
+        if (title === "BTW pane direction:") {
+          assert.deepEqual(choices, options.directions ?? ["Right", "Down"]);
+          return options.direction === null ? undefined : options.direction ?? "Right";
+        }
+
+        assert.fail(`unexpected selector: ${title}`);
       },
       notify(message: string, type: string) {
         notifications.push({ message, type });
@@ -186,6 +197,7 @@ function createHarness(options: HarnessOptions) {
   return {
     calls,
     notifications,
+    prompts,
     run: (args: string) => commands.get("btw")!.handler(args, ctx),
   };
 }
@@ -200,10 +212,12 @@ function rexEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 const REX_LOCATION_CHOICES = ["New pane in floating window", "New pane in current tab", "New pane in new tab"];
+const REX_DIRECTION_CHOICES = ["Right", "Down", "Left", "Up"];
 
 function createRexHarness(options: HarnessOptions) {
   return createHarness({
     choices: REX_LOCATION_CHOICES,
+    directions: REX_DIRECTION_CHOICES,
     ...options,
     env: options.env ?? rexEnv(),
   });
@@ -234,6 +248,7 @@ test("creates a focused pane in the current tab when selected", async () => {
 
   await harness.run("Compare these approaches");
 
+  assert.deepEqual(harness.prompts, ["Open BTW in:", "BTW pane direction:"]);
   assert.deepEqual(harness.calls, [
     {
       command: "/opt/herdr/bin/herdr",
@@ -283,6 +298,45 @@ test("creates a focused pane in the current tab when selected", async () => {
   ]);
 });
 
+test("creates a pane below the current one when Down is selected", async () => {
+  const harness = createHarness({
+    env: { HERDR_WORKSPACE_ID: "wH" },
+    selection: "New pane in current tab",
+    direction: "Down",
+    exec: () => ok(paneSplitOutput()),
+  });
+
+  await harness.run("");
+
+  assert.deepEqual(harness.calls[0]?.args, [
+    "pane",
+    "split",
+    "--current",
+    "--direction",
+    "down",
+    "--cwd",
+    "/workspace/project",
+    "--focus",
+  ]);
+  assert.equal(harness.calls.length, 2);
+});
+
+test("stops without creating anything when the direction selector is cancelled", async () => {
+  const harness = createHarness({
+    env: { HERDR_WORKSPACE_ID: "wH" },
+    selection: "New pane in current tab",
+    direction: null,
+    exec: () => ok(),
+  });
+
+  await harness.run("question");
+
+  assert.deepEqual(harness.calls, []);
+  assert.deepEqual(harness.notifications, [
+    { message: "BTW cancelled.", type: "info" },
+  ]);
+});
+
 test("does nothing when the location selector is cancelled", async () => {
   const harness = createHarness({
     env: { HERDR_WORKSPACE_ID: "wH" },
@@ -309,6 +363,7 @@ test("creates a focused tab in the current Herdr workspace and starts a BTW Pi s
 
   await harness.run("  Explain the failing test  ");
 
+  assert.deepEqual(harness.prompts, ["Open BTW in:"]);
   assert.deepEqual(harness.calls, [
     {
       command: "/opt/herdr/bin/herdr",
@@ -647,6 +702,50 @@ test("creates a focused Rex pane and starts Pi with the question", async () => {
   ]);
 });
 
+test("creates a Rex pane above the current block when Up is selected", async () => {
+  const harness = createRexHarness({
+    selection: "New pane in current tab",
+    direction: "Up",
+    exec: () => ok(rexPaneOutput()),
+  });
+
+  await harness.run("question");
+
+  assert.deepEqual(harness.calls[0]?.args.slice(0, 6), [
+    "split",
+    "-s",
+    "session:S",
+    "-b",
+    "block:B",
+    "--split=above",
+  ]);
+  assert.deepEqual(harness.notifications, [
+    { message: "Opened Rex BTW pane block:N.", type: "info" },
+  ]);
+});
+
+test("creates a Rex pane below the current block when Down is selected", async () => {
+  const harness = createRexHarness({
+    selection: "New pane in current tab",
+    direction: "Down",
+    exec: () => ok(rexPaneOutput()),
+  });
+
+  await harness.run("question");
+
+  assert.deepEqual(harness.calls[0]?.args.slice(0, 6), [
+    "split",
+    "-s",
+    "session:S",
+    "-b",
+    "block:B",
+    "--split=below",
+  ]);
+  assert.deepEqual(harness.notifications, [
+    { message: "Opened Rex BTW pane block:N.", type: "info" },
+  ]);
+});
+
 test("creates a focused Rex tab and starts Pi with the question", async () => {
   const harness = createRexHarness({
     exec: () => ok(rexTabOutput()),
@@ -697,6 +796,7 @@ test("creates a Rex floating window and starts Pi with the question", async () =
 
   await harness.run("  Compare these approaches  ");
 
+  assert.deepEqual(harness.prompts, ["Open BTW in:"]);
   assert.deepEqual(harness.calls, [
     {
       command: "rex",

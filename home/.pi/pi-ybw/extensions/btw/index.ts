@@ -8,28 +8,46 @@ import { openRexBtw } from "./rex.ts";
 import {
   report,
   resolveBtwHost,
+  type BtwDirection,
   type BtwLocation,
+  type HerdrDirection,
   type RexLocation,
 } from "./shared.ts";
 
-type LocationChoice<L extends string> = { label: string; location: L };
+type Choice<V extends string> = { label: string; value: V };
 
-const HERDR_LOCATIONS: ReadonlyArray<LocationChoice<BtwLocation>> = [
-  { label: "New pane in current tab", location: "pane" },
-  { label: "New pane in new tab", location: "tab" },
+const LOCATION_TITLE = "Open BTW in:";
+const DIRECTION_TITLE = "BTW pane direction:";
+
+const HERDR_LOCATIONS: ReadonlyArray<Choice<BtwLocation>> = [
+  { label: "New pane in current tab", value: "pane" },
+  { label: "New pane in new tab", value: "tab" },
 ];
 
-const REX_LOCATIONS: ReadonlyArray<LocationChoice<RexLocation>> = [
-  { label: "New pane in floating window", location: "float" },
+const REX_LOCATIONS: ReadonlyArray<Choice<RexLocation>> = [
+  { label: "New pane in floating window", value: "float" },
   ...HERDR_LOCATIONS,
 ];
 
-async function chooseLocation<L extends string>(
+// The first entry is the default. Herdr splits panes only to the right or down.
+const HERDR_DIRECTIONS: ReadonlyArray<Choice<HerdrDirection>> = [
+  { label: "Right", value: "right" },
+  { label: "Down", value: "down" },
+];
+
+const REX_DIRECTIONS: ReadonlyArray<Choice<BtwDirection>> = [
+  ...HERDR_DIRECTIONS,
+  { label: "Left", value: "left" },
+  { label: "Up", value: "up" },
+];
+
+async function choose<V extends string>(
   ctx: ExtensionCommandContext,
-  choices: ReadonlyArray<LocationChoice<L>>,
-): Promise<L | undefined> {
+  title: string,
+  choices: ReadonlyArray<Choice<V>>,
+): Promise<V | undefined> {
   const choice = await ctx.ui.select(
-    "Open BTW in:",
+    title,
     choices.map(({ label }) => label),
   );
   if (choice === undefined) {
@@ -37,13 +55,24 @@ async function chooseLocation<L extends string>(
     return undefined;
   }
 
-  const location = choices.find(({ label }) => label === choice)?.location;
-  if (!location) {
-    report(ctx, `Cannot open BTW: unknown location ${choice}.`, "error");
+  const value = choices.find(({ label }) => label === choice)?.value;
+  if (!value) {
+    report(ctx, `Cannot open BTW: unknown choice ${choice}.`, "error");
     return undefined;
   }
 
-  return location;
+  return value;
+}
+
+async function choosePlacement<D extends BtwDirection>(
+  ctx: ExtensionCommandContext,
+  location: BtwLocation,
+  directions: ReadonlyArray<Choice<D>>,
+): Promise<{ kind: "pane"; direction: D } | { kind: "tab" } | undefined> {
+  if (location === "tab") return { kind: "tab" };
+
+  const direction = await choose(ctx, DIRECTION_TITLE, directions);
+  return direction === undefined ? undefined : { kind: "pane", direction };
 }
 
 export function registerBtwExtension(
@@ -67,15 +96,28 @@ export function registerBtwExtension(
 
     const question = args.trim();
     if (host.provider === "herdr") {
-      const location = await chooseLocation(ctx, HERDR_LOCATIONS);
+      const location = await choose(ctx, LOCATION_TITLE, HERDR_LOCATIONS);
       if (!location) return;
-      await openHerdrBtw(pi, ctx, host, location, parentSessionFile, question);
+
+      const placement = await choosePlacement(ctx, location, HERDR_DIRECTIONS);
+      if (!placement) return;
+
+      await openHerdrBtw(pi, ctx, host, placement, parentSessionFile, question);
       return;
     }
 
-    const location = await chooseLocation(ctx, REX_LOCATIONS);
+    const location = await choose(ctx, LOCATION_TITLE, REX_LOCATIONS);
     if (!location) return;
-    await openRexBtw(pi, ctx, host, location, parentSessionFile, question);
+
+    if (location === "float") {
+      await openRexBtw(pi, ctx, host, { kind: "float" }, parentSessionFile, question);
+      return;
+    }
+
+    const placement = await choosePlacement(ctx, location, REX_DIRECTIONS);
+    if (!placement) return;
+
+    await openRexBtw(pi, ctx, host, placement, parentSessionFile, question);
   };
 
   pi.registerCommand("btw", {

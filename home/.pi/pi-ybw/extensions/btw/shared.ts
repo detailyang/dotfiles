@@ -14,6 +14,9 @@ export const START_BUSY_MAX_RETRIES = 50;
 
 export type BtwLocation = "pane" | "tab";
 export type RexLocation = BtwLocation | "float";
+export type BtwDirection = "right" | "left" | "down" | "up";
+// Herdr splits panes only to the right or down.
+export type HerdrDirection = Extract<BtwDirection, "right" | "down">;
 
 export type HerdrHost = {
   provider: "herdr";

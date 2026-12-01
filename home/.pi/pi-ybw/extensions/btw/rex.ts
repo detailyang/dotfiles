@@ -9,9 +9,8 @@ import {
   CREATE_TIMEOUT_MS,
   errorMessage,
   report,
-  type BtwLocation,
+  type BtwDirection,
   type RexHost,
-  type RexLocation,
 } from "./shared.ts";
 
 type RexPaneCreated = {
@@ -32,6 +31,18 @@ type RexFloatCreated = {
 };
 
 type RexTarget = RexPaneCreated | RexTabCreated;
+
+type RexPlacement =
+  | { kind: "pane"; direction: BtwDirection }
+  | { kind: "tab" }
+  | { kind: "float" };
+
+const REX_SPLIT_DIRECTIONS: Record<BtwDirection, string> = {
+  right: "right",
+  left: "left",
+  down: "below",
+  up: "above",
+};
 
 // Center the BTW window at 80% of the current Rex window.
 const FLOAT_BOUNDS = [0.1, 0.1, 0.8, 0.8];
@@ -69,11 +80,11 @@ function parseBlockId(record: Record<string, unknown>): string {
   return blockId;
 }
 
-function parseRexTarget(stdout: string, location: BtwLocation): RexTarget {
+function parseRexTarget(stdout: string, kind: "pane" | "tab"): RexTarget {
   const record = parseRexResponse(stdout);
   const blockId = parseBlockId(record);
 
-  if (location === "pane") {
+  if (kind === "pane") {
     return { kind: "pane", blockId };
   }
 
@@ -210,7 +221,7 @@ export async function openRexBtw(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
   host: RexHost,
-  location: RexLocation,
+  placement: RexPlacement,
   parentSessionFile: string,
   question: string,
 ): Promise<void> {
@@ -219,19 +230,19 @@ export async function openRexBtw(
     piArgs.push("--", question);
   }
 
-  if (location === "float") {
+  if (placement.kind === "float") {
     await openRexFloat(pi, ctx, host, piArgs);
     return;
   }
 
-  const args = location === "pane"
+  const args = placement.kind === "pane"
     ? [
         "split",
         "-s",
         host.sessionId,
         "-b",
         host.blockId,
-        "--split=right",
+        `--split=${REX_SPLIT_DIRECTIONS[placement.direction]}`,
         "-c",
         ctx.cwd,
         "--focus",
@@ -262,20 +273,20 @@ export async function openRexBtw(
       timeout: CREATE_TIMEOUT_MS,
     });
   } catch (error) {
-    report(ctx, `Cannot create Rex BTW ${location}: ${errorMessage(error)}`, "error");
+    report(ctx, `Cannot create Rex BTW ${placement.kind}: ${errorMessage(error)}`, "error");
     return;
   }
 
   if (result.code !== 0) {
-    report(ctx, `Cannot create Rex BTW ${location}: ${commandFailure(result)}`, "error");
+    report(ctx, `Cannot create Rex BTW ${placement.kind}: ${commandFailure(result)}`, "error");
     return;
   }
 
   let created: RexTarget;
   try {
-    created = parseRexTarget(result.stdout, location);
+    created = parseRexTarget(result.stdout, placement.kind);
   } catch (error) {
-    report(ctx, `Cannot read the Rex BTW ${location} response: ${errorMessage(error)}`, "error");
+    report(ctx, `Cannot read the Rex BTW ${placement.kind} response: ${errorMessage(error)}`, "error");
     return;
   }
 
