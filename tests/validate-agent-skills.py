@@ -66,8 +66,13 @@ def strip_fences(text: str) -> str:
 
 
 def link_errors(path: Path, boundary: Path) -> list[str]:
-    """Validate simple local Markdown links, including links inside references."""
+    """Validate simple local Markdown links, including links inside references.
+
+    Symlinked entry points resolve first so their links are read against the
+    real document's directory, not the linking directory.
+    """
     errors = []
+    path = path.resolve()
     for raw in LINK.findall(strip_fences(path.read_text(encoding="utf-8"))):
         url = urlsplit(raw)
         if url.scheme or url.netloc or not url.path:
@@ -126,10 +131,27 @@ def validate(root: Path) -> list[str]:
     global_entry = root / "home/.agents/AGENTS.md"
     if not global_entry.is_file():
         errors.append("missing global AGENTS.md")
-    for document in [root / "AGENTS.md", global_entry, root / "home/.codex/AGENTS.md"]:
-        if document.is_file():
-            errors.extend(f"{document.relative_to(root)}: {message}"
-                          for message in link_errors(document, root))
+    entry_points = [
+        root / "AGENTS.md",
+        global_entry,
+        root / "home/.codex/AGENTS.md",
+        root / "home/.gemini/config/AGENTS.md",
+        root / "home/.gemini/config/GEMINI.md",
+    ]
+    for document in entry_points:
+        if not document.is_file():
+            continue
+        if document.is_symlink() and not document.resolve().is_relative_to(root.resolve()):
+            errors.append(f"{document.relative_to(root)}: symlink escapes the repository")
+            continue
+        errors.extend(f"{document.relative_to(root)}: {message}"
+                      for message in link_errors(document, root))
+    gemini_entry = root / "home/.gemini/config/AGENTS.md"
+    if not gemini_entry.is_symlink() or gemini_entry.resolve() != global_entry.resolve():
+        errors.append("home/.gemini/config/AGENTS.md: must be a symlink to ../../.agents/AGENTS.md")
+    orchestrator = root / "home/.gemini/config/GEMINI.md"
+    if not orchestrator.is_file() or orchestrator.is_symlink():
+        errors.append("home/.gemini/config/GEMINI.md: must be a regular file, not a symlink")
     return errors
 
 

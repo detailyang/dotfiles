@@ -14,8 +14,12 @@ and only the relevant topic or card. Keep reading material separate from skills.
   Windows has a separate, narrower installer.
 - Root `AGENTS.md` is repository-local; `home/.agents/AGENTS.md` is deployed global
   policy. `home/.codex/AGENTS.md` routes Codex to that shared policy; resolve its
-  references relative to the shared file. Preserve `.agents -> home/.agents`
-  as a symlink, not a copied directory.
+  references relative to the shared file. `home/.gemini/config/AGENTS.md` must
+  stay a tracked symlink to `../../.agents/AGENTS.md`, because Antigravity CLI
+  (`agy`) only reads that path. `home/.gemini/config/GEMINI.md` overrides its
+  execution rules with the Orchestrator & Planner role and must stay a separate
+  regular file, so `agy` never deduplicates it against the shared policy.
+  Preserve `.agents -> home/.agents` as a symlink, not a copied directory.
 - Home Manager owns shared CLI packages, Mise owns runtimes, and Homebrew supplies
   optional macOS casks. Linux login Fish must remain a stable system executable,
   not a Nix-generation path.

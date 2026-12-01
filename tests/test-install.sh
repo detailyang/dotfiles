@@ -95,6 +95,11 @@ test_deploy_is_scoped_and_backed_up() {
     [[ -s "$home_dir/.codex/../.agents/references/reasoning.md" ]] || status=1
     [[ -L "$home_dir/.config/opencode/AGENTS.md" ]] || status=1
     [[ "$(readlink "$home_dir/.config/opencode/AGENTS.md")" == "../../.agents/AGENTS.md" ]] || status=1
+    [[ -L "$home_dir/.gemini/config/AGENTS.md" ]] || status=1
+    [[ "$(readlink "$home_dir/.gemini/config/AGENTS.md")" == "../../.agents/AGENTS.md" ]] || status=1
+    cmp "$PWD/home/.agents/AGENTS.md" "$home_dir/.gemini/config/AGENTS.md" || status=1
+    [[ -f "$home_dir/.gemini/config/GEMINI.md" && ! -L "$home_dir/.gemini/config/GEMINI.md" ]] || status=1
+    cmp "$PWD/home/.gemini/config/GEMINI.md" "$home_dir/.gemini/config/GEMINI.md" || status=1
     if [[ -n "$backup_dir" ]]; then
         [[ -f "$backup_dir/.config/fish/config.fish" ]] || status=1
         [[ "$(< "$backup_dir/.config/fish/config.fish")" == "old fish config" ]] || status=1

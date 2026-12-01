@@ -27,6 +27,9 @@ class SkillValidationTests(unittest.TestCase):
         self.put("home/.pi/pi-ybw/skills/pi-sample/SKILL.md", skill("pi-sample"))
         self.put("home/.agents/AGENTS.md", "# Global rules\n")
         self.put("AGENTS.md", "# Repository rules\n")
+        (self.root / "home/.gemini/config").mkdir(parents=True, exist_ok=True)
+        (self.root / "home/.gemini/config/AGENTS.md").symlink_to("../../.agents/AGENTS.md")
+        self.put("home/.gemini/config/GEMINI.md", "# Role: Orchestrator & Planner\n")
 
     def put(self, relative, content):
         path = self.root / relative
@@ -78,6 +81,31 @@ class SkillValidationTests(unittest.TestCase):
         self.entry.write_text(skill() + "[Guide](references/guide.md)\n", encoding="utf-8")
         self.put("home/skills/sample/references/guide.md", "[Missing](missing.md)\n")
         self.assertTrue(any("missing local link target" in e for e in validator.validate(self.root)))
+
+    def test_gemini_entry_must_stay_a_symlink(self):
+        gemini_entry = self.root / "home/.gemini/config/AGENTS.md"
+        gemini_entry.unlink()
+        gemini_entry.write_text("# Copied rules\n", encoding="utf-8")
+        self.assertTrue(any("home/.gemini/config/AGENTS.md" in e for e in validator.validate(self.root)))
+
+    def test_broken_gemini_entry_is_rejected(self):
+        gemini_entry = self.root / "home/.gemini/config/AGENTS.md"
+        gemini_entry.unlink()
+        gemini_entry.symlink_to("../../.agents/missing.md")
+        self.assertTrue(any("home/.gemini/config/AGENTS.md" in e for e in validator.validate(self.root)))
+
+    def test_gemini_rule_file_must_not_duplicate_the_global_policy(self):
+        orchestrator = self.root / "home/.gemini/config/GEMINI.md"
+        self.assertEqual(validator.validate(self.root), [])
+        orchestrator.unlink()
+        orchestrator.symlink_to("AGENTS.md")
+        self.assertTrue(any("home/.gemini/config/GEMINI.md" in e for e in validator.validate(self.root)))
+
+    def test_symlinked_entry_resolves_links_from_the_shared_file(self):
+        self.put("home/.agents/references/reasoning.md", "# Reasoning\n")
+        self.put("home/.agents/AGENTS.md",
+                 "# Global rules\n\n[Reasoning](references/reasoning.md)\n")
+        self.assertEqual(validator.validate(self.root), [])
 
     def test_external_and_anchor_links_are_not_fetched(self):
         self.entry.write_text(
