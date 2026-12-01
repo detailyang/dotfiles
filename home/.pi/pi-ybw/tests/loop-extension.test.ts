@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import loop from "../extensions/loop/index.ts";
@@ -9,6 +12,64 @@ import { createExtensionHarness } from "./helpers/extension.ts";
 const state = (data: unknown = { active: true, mode: "tests", prompt: buildLoopPrompt("tests") }) => ({ type: "custom", customType: "loop-state", data });
 const ending = (stopReason: string) => ({ messages: [{ role: "assistant", stopReason }] });
 const blocker = "Code delivered and tests passed; API resolution unavailable; MR thread is unresolved and needs a signed-in user to click Resolved.";
+
+test("manual and automatic compaction use the configured model and preserve loop instructions", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-compaction-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const settings = join(dir, "settings.json");
+  writeFileSync(settings, JSON.stringify({ compactionModel: "offline/group/summary" }));
+  const h = createExtensionHarness(loop);
+  h.ctx.model = { provider: "offline", id: "chat" };
+  const model = { provider: "offline", id: "group/summary", contextWindow: 100_000, maxTokens: 1000 };
+  h.ctx.modelRegistry.find = (provider: string, id: string) =>
+    provider === model.provider && id === model.id ? model : undefined;
+  const prompts: string[] = [];
+  h.ctx.modelRegistry.streamSimple = (selected: unknown, context: unknown) => {
+    assert.equal(selected, model);
+    prompts.push(JSON.stringify(context));
+    return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Offline summary" }] }) };
+  };
+  const event = {
+    signal: new AbortController().signal,
+    branchEntries: [{ type: "compaction", fromHook: true, details: {
+      compactionModel: "offline/group/previous", readFiles: ["previous.md"], modifiedFiles: ["previous.ts"],
+    } }],
+    preparation: {
+      firstKeptEntryId: "keep", tokensBefore: 1234, messagesToSummarize: [],
+      turnPrefixMessages: [], isSplitTurn: false, fileOps: { read: new Set(), edited: new Set(), written: new Set() },
+    },
+  };
+  for (const reason of ["manual", "threshold", "overflow"]) {
+    if (reason === "threshold") {
+      h.entries.push(state({ active: true, mode: "custom", condition: "build passes" }));
+      await h.emit("session_start");
+    }
+    const [result] = await h.emit("session_before_compact", { ...event, reason,
+      customInstructions: reason === "manual" ? "Keep decisions" : undefined });
+    assert.match(result?.compaction?.summary ?? "", /^Offline summary/);
+    assert.deepEqual(result.compaction.details, {
+      compactionModel: "offline/group/summary", readFiles: ["previous.md"], modifiedFiles: ["previous.ts"],
+    });
+    assert.equal(result.compaction.firstKeptEntryId, "keep");
+    assert.match(prompts.at(-1)!, reason === "manual" ? /Keep decisions/ : /build passes/);
+    assert.equal(h.ctx.model.id, "chat");
+  }
+  assert.equal(prompts.length, 3);
+  writeFileSync(settings, JSON.stringify({ compactionModel: "offline/missing" }));
+  assert.deepEqual(await h.emit("session_before_compact", event), [{ cancel: true }]);
+  assert.match(h.notices.at(-1)!, /offline\/missing/);
+  writeFileSync(settings, "{}");
+  h.setBranch([]);
+  await h.emit("session_tree");
+  assert.deepEqual(await h.emit("session_before_compact", event), [undefined]);
+  assert.equal(prompts.length, 3);
+});
 
 test("loop stop signals execute sequentially", () => {
   const h = createExtensionHarness(loop);
