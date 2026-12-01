@@ -247,6 +247,11 @@ rex.bind("cmd+shift+w", "close_tab") -- Close the tab and all its panes.
 rex.bind("ctrl+tab", "client.tab.next")
 rex.bind("ctrl+shift+tab", "client.tab.previous")
 
+-- Cmd+R belongs to the focused terminal: terminal-browser reloads its page
+-- with it, and Rex's built-in session.refresh would swallow the key first.
+-- Refresh Sessions is still available from the View menu.
+rex.unbind("cmd+r")
+
 -- Cmd+Option with vi keys or arrows focuses the adjacent pane.
 for key, direction in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
   rex.bind("cmd+alt+" .. key, "focus_pane", { direction = direction })
