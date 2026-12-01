@@ -1,6 +1,5 @@
 {
   "theme": "ybw-light",
-  "compactionModel": "magpie/group/deepseek",
   "markdown": {
     "mermaid": "on"
   },
@@ -35,5 +34,9 @@
     "magpie/group/opus-jameslee": "medium",
     "magpie/group/opus-jinwoohan": "medium"
   },
-  "showCacheMissNotices": true
+  "showCacheMissNotices": true,
+  "compaction": {
+    "model": "magpie/group/deepseek",
+    "thinkingLevel": "medium"
+  }
 }

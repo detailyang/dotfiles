@@ -10,8 +10,9 @@ import { Type } from "typebox";
 import { type Api, type Model, type ProviderHeaders, type UserMessage } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { compact, SettingsManager } from "@earendil-works/pi-coding-agent";
+
 import { Container, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
+import { setCompactionInstructionsSupplier } from "../shared/compaction.ts";
 import { DynamicBorder } from "@earendil-works/pi-coding-agent";
 import {
 	buildLoopCompactionInstructions,
@@ -395,51 +396,11 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		ctx.ui.notify(`Loop ended: ${reason}`, "warning");
 	});
 
-	pi.on("session_before_compact", async (event, ctx) => {
-		const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
-		const { compactionModel } = settings.getGlobalSettings() as { compactionModel?: unknown };
-		const loopInstructions = loopState.active && loopState.mode
-			? buildLoopCompactionInstructions(loopState.mode, loopState.condition)
-			: undefined;
-		if (compactionModel === undefined && !loopInstructions) return;
-
-		try {
-			let model = ctx.model;
-			if (compactionModel !== undefined) {
-				const slash = typeof compactionModel === "string" ? compactionModel.indexOf("/") : -1;
-				if (typeof compactionModel !== "string" || slash < 1 || slash === compactionModel.length - 1) {
-					throw new Error("Set compactionModel to provider/modelId in your global settings.json");
-				}
-				model = ctx.modelRegistry.find(compactionModel.slice(0, slash), compactionModel.slice(slash + 1));
-				if (!model) throw new Error(`Unknown compaction model ${compactionModel}`);
-			}
-			if (!model) return;
-			const instructions = [event.customInstructions, loopInstructions].filter(Boolean).join("\n\n");
-			// Pi carries file lists from its own summaries. Carry ours across repeated hook summaries.
-			const previous = [...event.branchEntries].reverse().find(entry => entry.type === "compaction");
-			const details = previous?.details as { compactionModel?: string; readFiles: string[]; modifiedFiles: string[] } | undefined;
-			const preparation = { ...event.preparation };
-			if (previous?.fromHook && details?.compactionModel) {
-				const { fileOps } = preparation;
-				preparation.fileOps = { ...fileOps,
-					read: new Set([...fileOps.read, ...details.readFiles]),
-					edited: new Set([...fileOps.edited, ...details.modifiedFiles]),
-				};
-			}
-			const compaction = await compact(
-				preparation, model, undefined, undefined, instructions, event.signal, pi.getThinkingLevel(),
-				ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry), undefined, settings.getRetrySettings(),
-			);
-			compaction.details = Object.assign({}, compaction.details, { compactionModel: `${model.provider}/${model.id}` });
-			return { compaction };
-		} catch (error) {
-			if (!event.signal.aborted) {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`Compaction failed: ${message}`, "error");
-			}
-			if (compactionModel !== undefined) return { cancel: true };
-		}
-	});
+	// One extension owns the compaction result; the loop only contributes its
+	// condition so summaries keep aiming at the loop's breakout condition.
+	setCompactionInstructionsSupplier("loop", () => loopState.active && loopState.mode
+		? buildLoopCompactionInstructions(loopState.mode, loopState.condition)
+		: undefined);
 
 	function restoreLoopState(ctx: ExtensionContext): void {
 		invalidateRun();

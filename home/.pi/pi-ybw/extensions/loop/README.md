@@ -3,14 +3,12 @@
 `/loop tests`, `/loop custom <condition>`, or `/loop self` starts automatic
 follow-up runs. In TUI mode, `/loop` opens the preset selector.
 
-## Compaction model
+## Compaction
 
-Set `compactionModel` in `~/.pi/agent/settings.json` to a `provider/modelId`
-from `pi --list-models`, for example `"compactionModel": "magpie/group/gemini"`.
-The extension reads the setting on each manual or automatic compaction,
-including outside a loop. Active loops add their condition to the summary
-instructions. If the configured model is unavailable, compaction stops.
-Remove the setting to use the session model again.
+The loop adds its active condition to compaction summary instructions through
+the [compact model](../compact-model/README.md) extension, which owns the
+compaction run. Configure the model and thinking level there; this extension
+never compacts on its own.
 
 ## Stop Outcomes
 
