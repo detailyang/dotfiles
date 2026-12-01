@@ -14,7 +14,7 @@ import {
   START_BUSY_MAX_RETRIES,
   START_BUSY_RETRY_MS,
   START_TIMEOUT_MS,
-  type BtwLocation,
+  type HerdrDirection,
   type HerdrHost,
 } from "./shared.ts";
 
@@ -30,6 +30,10 @@ type HerdrPaneCreated = {
 };
 
 type HerdrTarget = HerdrTabCreated | HerdrPaneCreated;
+
+type HerdrPlacement =
+  | { kind: "pane"; direction: HerdrDirection }
+  | { kind: "tab" };
 
 type HerdrError = {
   code: string;
@@ -171,7 +175,7 @@ export async function openHerdrBtw(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
   host: HerdrHost,
-  location: BtwLocation,
+  placement: HerdrPlacement,
   parentSessionFile: string,
   question: string,
 ): Promise<void> {
@@ -180,13 +184,13 @@ export async function openHerdrBtw(
 
   let created: HerdrTarget;
   try {
-    const createArgs = location === "pane"
+    const createArgs = placement.kind === "pane"
       ? [
           "pane",
           "split",
           "--current",
           "--direction",
-          "right",
+          placement.direction,
           "--cwd",
           ctx.cwd,
           "--focus",
@@ -207,14 +211,14 @@ export async function openHerdrBtw(
       timeout: CREATE_TIMEOUT_MS,
     });
     if (createResult.code !== 0) {
-      report(ctx, `Cannot create Herdr BTW ${location}: ${commandFailure(createResult)}`, "error");
+      report(ctx, `Cannot create Herdr BTW ${placement.kind}: ${commandFailure(createResult)}`, "error");
       return;
     }
-    created = location === "pane"
+    created = placement.kind === "pane"
       ? parsePaneSplit(createResult.stdout, workspaceId)
       : parseTabCreated(createResult.stdout, workspaceId);
   } catch (error) {
-    report(ctx, `Cannot create Herdr BTW ${location}: ${errorMessage(error)}`, "error");
+    report(ctx, `Cannot create Herdr BTW ${placement.kind}: ${errorMessage(error)}`, "error");
     return;
   }
 
