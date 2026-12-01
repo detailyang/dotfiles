@@ -25,8 +25,9 @@ and only the relevant topic or card. Keep reading material separate from skills.
   scope and hard-stop rules. The `herdr` skill is user-facing pane control and
   must not become the delegation path. `home/bin/agy-orchestrator`
   is the only place that maps launches onto that agent plus
-  `--dangerously-skip-permissions`, and it applies `proxy-env autoproxy` before
-  exec because `agy` cannot reach its backend without the proxy. The Bash and
+  `--dangerously-skip-permissions`, and it exports the hardcoded proxy endpoint
+  plus `AGY_CLI_AUTO_COMPACT_OVERRIDE=70%` before exec because `agy` cannot
+  reach its backend without the proxy. The Bash and
   Fish `agy` functions are thin adapters and must keep delegating to it.
   Preserve `.agents -> home/.agents` as a symlink, not a copied directory.
 - Home Manager owns shared CLI packages, Mise owns runtimes, and Homebrew supplies

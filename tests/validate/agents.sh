@@ -7,7 +7,7 @@ check "Antigravity orchestrator agent stays a tracked main-agent file" \
 check "orchestrator dispatches stateful pi sessions instead of Herdr" \
     "grep -Fq 'pi -p --session-dir /tmp/pi-work/' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq 'pi -p -c --session-dir /tmp/pi-work/' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq -- '--tools read,grep,find,ls' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq -- '--model magpie/group/deepseek' home/.gemini/config/agents/orchestrator/agent.md && ! grep -Fiq 'delegate via \`herdr\`' home/.gemini/config/agents/orchestrator/agent.md"
 check "agy starts through one launcher shared by both shells" \
-    "test -x home/bin/agy-orchestrator && grep -Fq -- '--agent orchestrator --dangerously-skip-permissions' home/bin/agy-orchestrator && grep -Fq 'proxy-env' home/bin/agy-orchestrator && grep -Fq 'agy-orchestrator' home/fish/agy.fish && grep -Fq 'agy-orchestrator' home/bash/.aliases"
+    "test -x home/bin/agy-orchestrator && grep -Fq -- '--agent orchestrator --dangerously-skip-permissions' home/bin/agy-orchestrator && grep -Fq 'export ALL_PROXY=\"http://127.0.0.1:7890\"' home/bin/agy-orchestrator && grep -Fq 'AGY_CLI_AUTO_COMPACT_OVERRIDE=\"70%\"' home/bin/agy-orchestrator && grep -Fq 'agy-orchestrator' home/fish/agy.fish && grep -Fq 'agy-orchestrator' home/bash/.aliases"
 check "all skill roots have valid discovery metadata and resource links" \
     "python3 -B tests/validate-agent-skills.py"
 check "skill validator rejects malformed entries and broken resources" \

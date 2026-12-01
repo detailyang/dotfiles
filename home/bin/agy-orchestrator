@@ -8,18 +8,11 @@
 
 set -euo pipefail
 
-# agy needs the local proxy for its backend; proxy-env owns the endpoint and
-# the reachability check. Only export assignments are evaluated: the module
-# also prints informational lines that must not pollute print-mode output.
-proxy_env="$(command -v proxy-env || true)"
-[[ -n "$proxy_env" ]] || proxy_env="$(dirname -- "$0")/proxy-env"
-if [[ -x "$proxy_env" ]]; then
-    if proxy_exports="$("$proxy_env" bash autoproxy 2>/dev/null)"; then
-        eval "$(printf '%s\n' "$proxy_exports" | grep '^export ')"
-    else
-        echo "agy-orchestrator: local proxy unavailable; running agy without one" >&2
-    fi
-fi
+# agy needs the local proxy for its backend, so export the endpoint directly.
+export ALL_PROXY="http://127.0.0.1:7890"
+export HTTPS_PROXY="http://127.0.0.1:7890"
+export HTTP_PROXY="http://127.0.0.1:7890"
+export AGY_CLI_AUTO_COMPACT_OVERRIDE="70%"
 
 real_agy="$(command -v agy || true)"
 if [[ -z "$real_agy" ]]; then
