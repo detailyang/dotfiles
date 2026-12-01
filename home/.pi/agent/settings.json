@@ -37,6 +37,6 @@
   "showCacheMissNotices": true,
   "compaction": {
     "model": "magpie/group/deepseek",
-    "thinkingLevel": "medium"
+    "thinkingLevel": "xhigh"
   }
 }
