@@ -143,6 +143,8 @@ function rexFloatRequest(command: string[]): string {
   });
 }
 
+const DIRECTION_CHOICES = ["Right", "Down", "Left", "Up"];
+
 function createHarness(options: HarnessOptions) {
   const calls: ExecCall[] = [];
   const notifications: Array<{ message: string; type: string }> = [];
@@ -179,7 +181,7 @@ function createHarness(options: HarnessOptions) {
             : options.selection ?? "New pane in new tab";
         }
         if (title === "BTW pane direction:") {
-          assert.deepEqual(choices, options.directions ?? ["Right", "Down"]);
+          assert.deepEqual(choices, options.directions ?? DIRECTION_CHOICES);
           return options.direction === null ? undefined : options.direction ?? "Right";
         }
 
@@ -212,12 +214,10 @@ function rexEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 const REX_LOCATION_CHOICES = ["New pane in floating window", "New pane in current tab", "New pane in new tab"];
-const REX_DIRECTION_CHOICES = ["Right", "Down", "Left", "Up"];
 
 function createRexHarness(options: HarnessOptions) {
   return createHarness({
     choices: REX_LOCATION_CHOICES,
-    directions: REX_DIRECTION_CHOICES,
     ...options,
     env: options.env ?? rexEnv(),
   });
@@ -319,6 +319,64 @@ test("creates a pane below the current one when Down is selected", async () => {
     "--focus",
   ]);
   assert.equal(harness.calls.length, 2);
+});
+
+test("creates a pane left of the current one when Left is selected", async () => {
+  const harness = createHarness({
+    env: { HERDR_WORKSPACE_ID: "wH" },
+    selection: "New pane in current tab",
+    direction: "Left",
+    exec: () => ok(paneSplitOutput()),
+  });
+
+  await harness.run("");
+
+  assert.deepEqual(harness.calls.map(({ args }) => args.slice(0, 6)), [
+    ["pane", "split", "--current", "--direction", "right", "--cwd"],
+    ["pane", "swap", "--pane", "wH:pN", "--direction", "left"],
+    ["agent", "start", "btw-wh-pn", "--kind", "pi", "--pane"],
+  ]);
+});
+
+test("creates a pane above the current one when Up is selected", async () => {
+  const harness = createHarness({
+    env: { HERDR_WORKSPACE_ID: "wH" },
+    selection: "New pane in current tab",
+    direction: "Up",
+    exec: () => ok(paneSplitOutput()),
+  });
+
+  await harness.run("");
+
+  assert.deepEqual(harness.calls.map(({ args }) => args.slice(0, 6)), [
+    ["pane", "split", "--current", "--direction", "down", "--cwd"],
+    ["pane", "swap", "--pane", "wH:pN", "--direction", "up"],
+    ["agent", "start", "btw-wh-pn", "--kind", "pi", "--pane"],
+  ]);
+});
+
+test("closes the new pane when swapping it into place fails", async () => {
+  const harness = createHarness({
+    env: { HERDR_WORKSPACE_ID: "wH" },
+    selection: "New pane in current tab",
+    direction: "Up",
+    exec: ({ args }) => {
+      if (args[1] === "split") return ok(paneSplitOutput());
+      if (args[1] === "swap") return { stdout: "", stderr: "swap failed", code: 1 };
+      return ok();
+    },
+  });
+
+  await harness.run("question");
+
+  assert.deepEqual(harness.calls.map(({ args }) => args.slice(0, 3)), [
+    ["pane", "split", "--current"],
+    ["pane", "swap", "--pane"],
+    ["pane", "close", "wH:pN"],
+  ]);
+  assert.deepEqual(harness.notifications, [
+    { message: "Cannot place Herdr BTW pane above: swap failed", type: "error" },
+  ]);
 });
 
 test("stops without creating anything when the direction selector is cancelled", async () => {
