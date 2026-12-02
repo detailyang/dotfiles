@@ -10,7 +10,6 @@ import {
   resolveBtwHost,
   type BtwDirection,
   type BtwLocation,
-  type HerdrDirection,
   type RexLocation,
 } from "./shared.ts";
 
@@ -29,14 +28,11 @@ const REX_LOCATIONS: ReadonlyArray<Choice<RexLocation>> = [
   ...HERDR_LOCATIONS,
 ];
 
-// The first entry is the default. Herdr splits panes only to the right or down.
-const HERDR_DIRECTIONS: ReadonlyArray<Choice<HerdrDirection>> = [
+// The first entry is the default. Herdr splits natively to the right or down and
+// emulates left and up by swapping the new pane into place.
+const PANE_DIRECTIONS: ReadonlyArray<Choice<BtwDirection>> = [
   { label: "Right", value: "right" },
   { label: "Down", value: "down" },
-];
-
-const REX_DIRECTIONS: ReadonlyArray<Choice<BtwDirection>> = [
-  ...HERDR_DIRECTIONS,
   { label: "Left", value: "left" },
   { label: "Up", value: "up" },
 ];
@@ -99,7 +95,7 @@ export function registerBtwExtension(
       const location = await choose(ctx, LOCATION_TITLE, HERDR_LOCATIONS);
       if (!location) return;
 
-      const placement = await choosePlacement(ctx, location, HERDR_DIRECTIONS);
+      const placement = await choosePlacement(ctx, location, PANE_DIRECTIONS);
       if (!placement) return;
 
       await openHerdrBtw(pi, ctx, host, placement, parentSessionFile, question);
@@ -114,7 +110,7 @@ export function registerBtwExtension(
       return;
     }
 
-    const placement = await choosePlacement(ctx, location, REX_DIRECTIONS);
+    const placement = await choosePlacement(ctx, location, PANE_DIRECTIONS);
     if (!placement) return;
 
     await openRexBtw(pi, ctx, host, placement, parentSessionFile, question);

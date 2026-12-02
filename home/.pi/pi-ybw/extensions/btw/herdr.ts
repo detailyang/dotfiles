@@ -14,7 +14,7 @@ import {
   START_BUSY_MAX_RETRIES,
   START_BUSY_RETRY_MS,
   START_TIMEOUT_MS,
-  type HerdrDirection,
+  type BtwDirection,
   type HerdrHost,
 } from "./shared.ts";
 
@@ -32,7 +32,7 @@ type HerdrPaneCreated = {
 type HerdrTarget = HerdrTabCreated | HerdrPaneCreated;
 
 type HerdrPlacement =
-  | { kind: "pane"; direction: HerdrDirection }
+  | { kind: "pane"; direction: BtwDirection }
   | { kind: "tab" };
 
 type HerdrError = {
@@ -150,6 +150,18 @@ function agentName(paneId: string): string {
   return `btw-${paneId.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}`.slice(0, 32);
 }
 
+// Herdr only splits right or down. Left and up splits reuse the opposite native
+// direction and then swap the new pane into place, which keeps the layout intact.
+function nativeSplitDirection(direction: BtwDirection): "right" | "down" {
+  if (direction === "left") return "right";
+  if (direction === "up") return "down";
+  return direction;
+}
+
+function swapDirection(direction: BtwDirection): "left" | "up" | undefined {
+  return direction === "left" || direction === "up" ? direction : undefined;
+}
+
 async function closeTarget(
   pi: ExtensionAPI,
   herdr: string,
@@ -190,7 +202,7 @@ export async function openHerdrBtw(
           "split",
           "--current",
           "--direction",
-          placement.direction,
+          nativeSplitDirection(placement.direction),
           "--cwd",
           ctx.cwd,
           "--focus",
@@ -220,6 +232,39 @@ export async function openHerdrBtw(
   } catch (error) {
     report(ctx, `Cannot create Herdr BTW ${placement.kind}: ${errorMessage(error)}`, "error");
     return;
+  }
+
+  if (placement.kind === "pane" && created.kind === "pane") {
+    const swap = swapDirection(placement.direction);
+    if (swap) {
+      let swapFailure: string | undefined;
+      try {
+        const swapResult = await pi.exec(herdr, [
+          "pane",
+          "swap",
+          "--pane",
+          created.paneId,
+          "--direction",
+          swap,
+        ], {
+          cwd: ctx.cwd,
+          timeout: CREATE_TIMEOUT_MS,
+        });
+        if (swapResult.code !== 0) swapFailure = commandFailure(swapResult);
+      } catch (error) {
+        swapFailure = errorMessage(error);
+      }
+
+      if (swapFailure) {
+        const cleanupFailure = await closeTarget(pi, herdr, created, ctx.cwd);
+        const cleanupMessage = cleanupFailure
+          ? `; new pane ${created.paneId} could not be closed: ${cleanupFailure}`
+          : "";
+        const placementLabel = swap === "left" ? "on the left" : "above";
+        report(ctx, `Cannot place Herdr BTW pane ${placementLabel}: ${swapFailure}${cleanupMessage}`, "error");
+        return;
+      }
+    }
   }
 
   let startFailure: string | undefined;
