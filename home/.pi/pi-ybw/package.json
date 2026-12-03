@@ -39,7 +39,8 @@
   },
   "overrides": {
     "undici": "8.12.2",
-    "cross-spawn": "7.1.2"
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.10"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "^1.7.0",
