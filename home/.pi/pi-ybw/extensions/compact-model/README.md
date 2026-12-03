@@ -16,6 +16,10 @@ session model. Both settings are optional and live in the global settings file
 - `compaction.model` takes a `provider/modelId` pair from `pi --list-models`.
 - `compaction.thinkingLevel` takes `minimal`, `low`, `medium`, `high`, `xhigh`,
   or `max`. Without it, the session thinking level applies.
+- Each run reports the resolved model and level before summarizing, for example
+  `Compaction: magpie/group/deepseek [xhigh] (manual)`. The same pair is stored
+  in the compaction entry's `details.compactionModel` and
+  `details.compactionThinkingLevel`, so `pi` session files keep the record.
 - Remove both keys to compact with the session model again. Pi's own
   `compaction.enabled`, `reserveTokens`, `keepRecentTokens`, and `modelOverrides`
   keys keep working beside them.

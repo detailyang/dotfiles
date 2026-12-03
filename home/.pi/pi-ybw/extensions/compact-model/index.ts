@@ -81,6 +81,10 @@ export default function compactModelExtension(pi: ExtensionAPI): void {
 			const thinkingLevel = compactionThinkingLevel === undefined
 				? pi.getThinkingLevel()
 				: parseCompactionThinkingLevel(compactionThinkingLevel);
+			ctx.ui.notify(
+				`Compaction: ${model.provider}/${model.id} [${thinkingLevel}] (${event.reason})`,
+				"info",
+			);
 
 			const instructions = [event.customInstructions, additionalInstructions].filter(Boolean).join("\n\n");
 			// Pi carries file lists from its own summaries. Carry ours across repeated hook summaries.

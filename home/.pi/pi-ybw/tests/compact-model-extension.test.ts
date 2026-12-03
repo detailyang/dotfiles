@@ -18,6 +18,7 @@ const preparation = () => ({
 
 const previousSummary = () => ({
 	signal: new AbortController().signal,
+	reason: "manual",
 	branchEntries: [{ type: "compaction", fromHook: true, details: {
 		compactionModel: "offline/group/previous", readFiles: ["previous.md"], modifiedFiles: ["previous.ts"],
 	} }],
@@ -66,6 +67,7 @@ test("compaction uses the configured model and thinking level for every reason",
 		});
 		assert.equal(result.compaction.firstKeptEntryId, "keep");
 		assert.match(prompts.at(-1)!, reason === "manual" ? /Keep decisions/ : /summary/i);
+		assert.equal(h.notices.at(-1), `Compaction: offline/group/summary [high] (${reason})`);
 		assert.equal(h.ctx.model.id, "chat");
 	}
 	assert.equal(prompts.length, 3);
@@ -95,6 +97,7 @@ test("the session thinking level applies when no level is configured", async (t)
 	writeFileSync(settings, JSON.stringify({ compaction: { model: "offline/group/summary" } }));
 	const [result] = await h.emit("session_before_compact", previousSummary());
 	assert.equal(result.compaction.details.compactionThinkingLevel, "off");
+	assert.equal(h.notices.at(-1), "Compaction: offline/group/summary [off] (manual)");
 });
 
 test("without settings or instruction suppliers the hook stays out of the way", async (t) => {
