@@ -99,13 +99,11 @@ test("the widget draws the pi-subagents tree for background executors", () => {
   for (const width of [20, 40]) for (const line of widgetLines([reading, thinking], paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
 
-test("the widget leaves blocking executors to their tool card, as pi-subagents does", () => {
+test("the widget is the one live view: it lists blocking and background executors", () => {
   const registry = new ExecutorRegistry();
   const widget = new ExecutorWidget(registry);
   const blocking = registry.create(spec("blocking"));
   const bg = registry.create(spec("bg", true));
-  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id], "a blocking executor would show twice");
-  widget.mode = "all";
   assert.deepEqual(widget.visible().map((record) => record.id), [blocking.id, bg.id], "a queued executor is listed");
   assert.match(widgetLines(widget.visible(), paint, 200).at(-1)!, /◦ 2 queued/);
   registry.update(blocking, { phase: "running", startedAt: Date.now() });
@@ -113,6 +111,9 @@ test("the widget leaves blocking executors to their tool card, as pi-subagents d
   const rows = widgetLines(widget.visible(), paint, 200);
   assert.equal(rows.length, 5, "header plus a stats line and an activity line per executor");
   assert.match(rows.join("\n"), /├─ \S blocking · [\s\S]*└─ \S bg · /);
+  widget.mode = "background";
+  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id]);
+  widget.mode = "all";
   registry.update(bg, { phase: "done" });
   assert.equal(widget.visible().length, 2, "a finished row stays until the next turn");
   widget.onTurn();
@@ -224,22 +225,22 @@ test("the viewer shows the transcript, steers with Enter, stops with x twice, an
   assert.equal(closed, true);
 });
 
-test("the tool card shows live stats and activity, then the outcome", () => {
+test("the tool card is empty while executors run and one line once a blocking one finishes", () => {
   const registry = new ExecutorRegistry();
   const record = registry.create(spec("alpha"));
+  assert.deepEqual(cardLines(cardDetails(record), false, paint), [], "queued");
   registry.update(record, { phase: "running", startedAt: Date.now(), turns: 2, toolCalls: 4 });
-  record.activeTools.set("c", "bash");
-  const live = cardLines(cardDetails(record), false, paint);
-  assert.match(live[0]!, /^\S 4 tool uses · /);
-  assert.equal(live[1], "  ⎿  running command…");
+  assert.deepEqual(cardLines(cardDetails(record), false, paint), [], "running: the widget shows it");
   registry.update(record, { phase: "done", outcome: "verified" });
   const done = cardLines(cardDetails(record, { checks: [{ id: "test", passed: true }], report: "line 1\nline 2" }), false, paint);
-  assert.match(done[0]!, /^✓ /);
+  assert.match(done[0]!, /^✓ Executor  alpha · 4 tool uses · /);
   assert.equal(done[1], "  ⎿  Verified · checks test ✓");
   assert.match(cardLines(cardDetails(record, { report: "line 1\nline 2" }), true, paint).join("\n"), /line 1\n  line 2/);
 
   const bg = registry.create(spec("beta", true));
-  assert.deepEqual(cardLines(cardDetails(bg), false, paint), ["  ⎿  Running in background — ↓ to watch it"]);
+  assert.deepEqual(cardLines(cardDetails(bg), false, paint), [], "a background result arrives as its own message");
+  registry.update(bg, { phase: "done" });
+  assert.deepEqual(cardLines(cardDetails(bg), false, paint), []);
 });
 
 test("the outbox holds results until the coordinator's turn ends, then sends one message", async () => {

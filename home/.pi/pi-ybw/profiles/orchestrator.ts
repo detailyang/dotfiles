@@ -126,17 +126,20 @@ export function cardDetails(record: ExecutorRecord, extra: Partial<CardDetails> 
   };
 }
 
-/** The tool card's result block, after pi-subagents' Agent renderer. */
+/**
+ * The tool card. While an executor runs, the `● Executors` tree above the
+ * editor is its only live view, so the card draws nothing; a background
+ * executor's card stays empty, as its result arrives as its own message. A
+ * finished blocking executor leaves one line in the transcript, plus the
+ * outcome or, expanded, its report.
+ */
 export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): string[] {
+  if (d.background || d.phase === "queued" || d.phase === "running" || d.phase === "checking") return [];
   const dot = ` ${paint.fg("dim", "·")} `;
   const statsText = [d.stats, formatMs(d.durationMs)].filter(Boolean).map((part) => paint.fg("dim", part)).join(dot);
-  if (d.phase === "queued" || d.phase === "running" || d.phase === "checking") {
-    if (d.background) return [paint.fg("dim", "  ⎿  Running in background — ↓ to watch it")];
-    return [`${paint.fg("accent", d.frame ?? "⠋")} ${statsText}`, paint.fg("dim", `  ⎿  ${d.activity}`)];
-  }
   const failed = d.phase === "failed";
   const icon = d.phase === "done" ? paint.fg("success", "✓") : failed ? paint.fg("error", "✗") : paint.fg("dim", "■");
-  const lines = [`${icon} ${statsText}`];
+  const lines = [`${icon} ${paint.fg("toolTitle", paint.bold("Executor"))}  ${paint.fg("muted", d.label)}${dot}${statsText}`];
   const outcome = d.outcome ?? d.phase;
   const color = failed ? "error" : "dim";
   if (!expanded) {
@@ -451,16 +454,19 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
     }),
 
-    renderCall(args, theme) {
-      const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : String(args.task ?? "").split("\n")[0]!.slice(0, 60);
-      const tag = args.background ? theme.fg("dim", " (background)") : "";
-      return new Text(`▸ ${theme.fg("toolTitle", theme.bold("Executor"))}  ${theme.fg("muted", label)}${tag}`, 0, 0);
+    // The tool draws its own frame, so an empty card takes no rows at all:
+    // running executors show only in the `● Executors` tree.
+    renderShell: "self",
+
+    renderCall() {
+      return new Container();
     },
 
     renderResult(result, { expanded }, theme) {
       const d = result.details as CardDetails | undefined;
       const body = result.content[0]?.type === "text" ? result.content[0].text : "";
-      if (!d || typeof d.id !== "number") return new Text(body, 0, 0);
+      // Errors before a run (no model, bad arguments) have no record to draw.
+      if (!d || typeof d.id !== "number") return new Text(theme.fg("error", body), 0, 0);
       const lines = cardLines(d, expanded, theme as unknown as Paint);
       const box = new Container();
       for (const line of lines) box.addChild(new Text(line, 0, 0));
