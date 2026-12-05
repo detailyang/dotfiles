@@ -9,7 +9,7 @@
  * └─ ◦ 2 queued
  * ```
  *
- * It lists every executor, blocking ones included (see WidgetMode). A finished
+ * It lists background executors (see WidgetMode). A finished
  * executor stays for the rest of the turn it finished in; a failed one for two
  * more turns.
  */
@@ -20,10 +20,9 @@ import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/ex
 import { activity, FRAME_MS, statusIcon, stats, type Paint } from "./format.ts";
 
 /**
- * What the widget lists. `all` is the default: a blocking executor also draws
- * its own tool card, but that card scrolls away, and a widget that disagrees
- * with FleetView about how many executors exist reads as a lost executor.
- * `background` hides the blocking ones, which pi-subagents does by default.
+ * What the widget lists, as pi-subagents' `widgetMode`. `background` is the
+ * default: a blocking executor already draws live in its tool card, and
+ * listing it here too shows it twice. FleetView lists every executor.
  */
 export type WidgetMode = "all" | "background" | "off";
 
@@ -95,7 +94,7 @@ export class ExecutorWidget {
   private readonly registry: ExecutorRegistry;
   mode: WidgetMode;
 
-  constructor(registry: ExecutorRegistry, mode: WidgetMode = "all") {
+  constructor(registry: ExecutorRegistry, mode: WidgetMode = "background") {
     this.registry = registry;
     this.mode = mode;
     registry.subscribe(() => this.update());

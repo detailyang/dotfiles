@@ -99,11 +99,13 @@ test("the widget draws the pi-subagents tree for background executors", () => {
   for (const width of [20, 40]) for (const line of widgetLines([reading, thinking], paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
 
-test("the widget lists every executor by default, like FleetView", () => {
+test("the widget leaves blocking executors to their tool card, as pi-subagents does", () => {
   const registry = new ExecutorRegistry();
   const widget = new ExecutorWidget(registry);
   const blocking = registry.create(spec("blocking"));
   const bg = registry.create(spec("bg", true));
+  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id], "a blocking executor would show twice");
+  widget.mode = "all";
   assert.deepEqual(widget.visible().map((record) => record.id), [blocking.id, bg.id], "a queued executor is listed");
   assert.match(widgetLines(widget.visible(), paint, 200).at(-1)!, /◦ 2 queued/);
   registry.update(blocking, { phase: "running", startedAt: Date.now() });
@@ -111,9 +113,6 @@ test("the widget lists every executor by default, like FleetView", () => {
   const rows = widgetLines(widget.visible(), paint, 200);
   assert.equal(rows.length, 5, "header plus a stats line and an activity line per executor");
   assert.match(rows.join("\n"), /├─ \S blocking · [\s\S]*└─ \S bg · /);
-  widget.mode = "background";
-  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id], "background hides the inline tool card's executor");
-  widget.mode = "all";
   registry.update(bg, { phase: "done" });
   assert.equal(widget.visible().length, 2, "a finished row stays until the next turn");
   widget.onTurn();
