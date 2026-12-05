@@ -30,11 +30,9 @@
     ]
   },
   "dependencies": {
-    "@resvg/resvg-js": "^2.6.2",
     "@shikijs/cli": "^4.0.2",
     "glimpseui": "^0.8.1",
     "marked": "^18.0.0",
-    "pele": "^1.12.0",
     "ts-fsrs": "^5.4.1"
   },
   "overrides": {
