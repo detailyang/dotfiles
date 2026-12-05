@@ -1,41 +1,91 @@
 /**
- * The `● Executors` tree above the editor. `↓` at an empty prompt moves focus
- * into it; `↑`/`↓` select, Enter opens the viewer, `x` twice stops the
- * selected executor, Esc or `↑` past the first row returns to the prompt.
- * Typing at a non-empty prompt is never intercepted.
+ * FleetView below the editor, after pi-subagents' fleet-list:
  *
- * Rows: every active executor, plus finished ones for a short while, plus the
- * one whose viewer is open.
+ * ```
+ *   esc to interrupt · ↓ to manage executors
+ *
+ *   ● main
+ * ❯ ○ Find TODOs  #1                                  12s · ↓ 4.2k tokens
+ *   ○ Count LOC  #2                                    3s · ↓ 1.1k tokens
+ * ```
+ *
+ * It lists every executor, blocking or background, while it runs and a few
+ * seconds after. `↓` at an empty prompt moves the `❯` into the list; `↑`/`↓`
+ * select, Enter opens the conversation overlay, Esc or `↑` above `main`
+ * returns to the prompt. Any other key returns to the prompt and reaches the
+ * editor. All keys go through `onTerminalInput`, gated on an empty prompt.
  */
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, matchesKey, type TUI } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { fleetLines, type FleetView, type Paint } from "./format.ts";
-import { ExecutorViewer } from "./viewer.ts";
+import { elapsedMs, rightAlign, type Paint } from "./format.ts";
 
-const WIDGET = "pi-orchestrator-fleet";
-const LINGER_MS = 8_000;
-const TICK_MS = 80;
+const KEY = "pi-orchestrator-fleet";
+const LINGER_MS = 4_000;
+const MAX_ROWS = 5;
+const TICK_MS = 200;
 
-type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText" | "custom" | "notify">;
+type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText">;
 
-export class FleetList {
+export interface FleetState {
+  /** Arrow keys navigate the list. */
+  active: boolean;
+  /** 0 is `main`, 1..N the rows. */
+  selected: number;
+  /** The executor whose overlay is open. */
+  viewing?: number;
+}
+
+function fleetTokens(count: number): string {
+  const compact = count >= 1_000_000 ? `${(count / 1_000_000).toFixed(1)}M` : count >= 1_000 ? `${(count / 1_000).toFixed(1)}k` : `${count}`;
+  return `↓ ${compact} tokens`;
+}
+
+export function fleetLines(rows: ExecutorRecord[], state: FleetState, paint: Paint, width: number, now = Date.now()): string[] {
+  if (rows.length === 0) return [];
+  const hint = state.active ? "↑↓ select · enter view · esc back" : "esc to interrupt · ↓ to manage executors";
+  const gutter = (index: number) => (state.active && state.selected === index ? `${paint.fg("accent", "❯")} ` : "  ");
+  const dot = (front: boolean) => (front ? paint.fg("accent", "●") : paint.fg("dim", "○"));
+  const lines = [truncateToWidth(`  ${paint.fg("dim", hint)}`, width), ""];
+  lines.push(truncateToWidth(`${gutter(0)}${dot(state.viewing === undefined)} main`, width));
+
+  // Rows age out between key presses; the selection may point past the end.
+  const selectedRow = Math.min(rows.length - 1, Math.max(0, state.selected - 1));
+  const visible = Math.min(MAX_ROWS, rows.length);
+  const start = selectedRow < visible ? 0 : selectedRow - visible + 1;
+  if (start > 0) lines.push(rightAlign("", paint.fg("dim", `↑ ${start} more`), width));
+  for (let index = start; index < start + visible; index += 1) {
+    const record = rows[index]!;
+    const selected = state.active && state.selected === index + 1;
+    const label = selected ? paint.fg("text", record.label) : record.label;
+    const tag = record.background ? paint.fg("dim", " (bg)") : "";
+    const left = `${gutter(index + 1)}${dot(state.viewing === record.id)} ${label}${tag}  ${paint.fg("muted", `#${record.id}`)}`;
+    const seconds = `${Math.round(elapsedMs(record, now) / 1000)}s`;
+    const right = `${seconds} · ${fleetTokens(record.tokens)}`;
+    lines.push(rightAlign(left, selected ? paint.fg("text", right) : paint.fg("dim", right), width));
+  }
+  const below = rows.length - (start + visible);
+  if (below > 0) lines.push(rightAlign("", paint.fg("dim", `↓ ${below} more`), width));
+  // Pi stacks below-editor widgets directly on its footer.
+  lines.push("");
+  return lines;
+}
+
+export class FleetView {
   private ui: FleetUI | undefined;
-  private unsubscribeInput: (() => void) | undefined;
-  private readonly unsubscribeRegistry: () => void;
   private tui: TUI | undefined;
+  private unsubscribeInput: (() => void) | undefined;
   private registered = false;
   private timer: ReturnType<typeof setInterval> | undefined;
-  private readonly view: FleetView = { selected: 0, focused: false };
-  private selectedId: number | undefined;
-  private viewing: number | undefined;
-  private stopArmed: number | undefined;
-
+  readonly state: FleetState = { active: false, selected: 0 };
   private readonly registry: ExecutorRegistry;
+  private readonly open: (id: number) => Promise<void>;
 
-  constructor(registry: ExecutorRegistry) {
+  /** `open` shows the overlay and resolves when it closes. */
+  constructor(registry: ExecutorRegistry, open: (id: number) => Promise<void>) {
     this.registry = registry;
-    this.unsubscribeRegistry = registry.subscribe(() => this.update());
+    this.open = open;
+    registry.subscribe(() => this.update());
   }
 
   attach(ui: FleetUI): void {
@@ -47,109 +97,84 @@ export class FleetList {
     this.update();
   }
 
-  dispose(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
-    this.unsubscribeInput?.();
-    this.unsubscribeRegistry();
-    if (this.registered) this.ui?.setWidget(WIDGET, undefined);
-    this.ui = undefined;
-  }
-
-  /** Widget order: started executors oldest first, then the queue. */
   rows(now = Date.now()): ExecutorRecord[] {
-    const visible = this.registry.list().filter((record) =>
-      isActive(record) || record.id === this.viewing || (record.endedAt !== undefined && now - record.endedAt < LINGER_MS));
-    return [...visible.filter((record) => record.phase !== "queued"), ...visible.filter((record) => record.phase === "queued")];
+    return this.registry.list().filter((record) => record.session !== undefined && (
+      isActive(record) || record.id === this.state.viewing || (record.endedAt !== undefined && now - record.endedAt < LINGER_MS)));
   }
 
-  /** Open the viewer for an executor; resolves when it closes. */
-  async open(id: number): Promise<void> {
-    const record = this.registry.get(id);
-    if (!record || !this.ui || this.viewing !== undefined) return;
-    this.viewing = id;
-    this.view.focused = false;
-    this.update();
-    try {
-      await this.ui.custom<void>((tui, theme, _keys, done) => new ExecutorViewer(tui, this.registry, record, theme as Paint, () => done()), {
-        overlay: true,
-        overlayOptions: { anchor: "center", width: "90%", maxHeight: "80%" },
-      });
-    } finally {
-      this.viewing = undefined;
-      this.update();
-    }
-  }
-
-  private syncSelection(rows: ExecutorRecord[]): void {
-    const index = this.selectedId === undefined ? -1 : rows.findIndex((record) => record.id === this.selectedId);
-    this.view.selected = index >= 0 ? index : Math.max(0, Math.min(this.view.selected, rows.length - 1));
-    this.selectedId = rows[this.view.selected]?.id;
-  }
-
-  private move(delta: number, rows: ExecutorRecord[]): void {
-    this.view.selected = Math.max(0, Math.min(rows.length - 1, this.view.selected + delta));
-    this.selectedId = rows[this.view.selected]?.id;
+  /** The focused component is Pi's editor, not a dialog or overlay. */
+  private editorHasFocus(): boolean {
+    const focused = (this.tui as { focusedComponent?: { getText?: unknown; setText?: unknown } } | undefined)?.focusedComponent;
+    if (focused == null) return true;
+    return typeof focused.getText === "function" && typeof focused.setText === "function";
   }
 
   handleKey(data: string): { consume?: boolean } | undefined {
-    if (!this.ui || this.viewing !== undefined || isKeyRelease(data)) return undefined;
-    const rows = this.rows();
-    if (rows.length === 0) {
-      this.view.focused = false;
+    if (!this.ui || this.state.viewing !== undefined || isKeyRelease(data)) return undefined;
+    if (!this.editorHasFocus()) {
+      if (this.state.active) this.deactivate();
       return undefined;
     }
-    if (!this.view.focused) {
-      if (this.ui.getEditorText() !== "" || !matchesKey(data, "down")) return undefined;
-      this.view.focused = true;
-      this.view.selected = 0;
-      this.selectedId = rows[0]!.id;
+    const rows = this.rows();
+    if (!this.state.active) {
+      if (rows.length === 0 || this.ui.getEditorText() !== "" || !(matchesKey(data, "down") || matchesKey(data, "left"))) return undefined;
+      this.state.active = true;
+      this.state.selected = 1;
       this.update();
       return { consume: true };
     }
-    this.syncSelection(rows);
-    const armed = this.stopArmed;
-    this.stopArmed = undefined;
-    const selected = rows[this.view.selected];
-    if (matchesKey(data, "escape")) this.view.focused = false;
-    else if (matchesKey(data, "up")) {
-      if (this.view.selected === 0) this.view.focused = false;
-      else this.move(-1, rows);
-    } else if (matchesKey(data, "down")) this.move(1, rows);
-    else if (matchesKey(data, "enter")) {
-      if (selected) void this.open(selected.id);
-    } else if (matchesKey(data, "x") && selected && isActive(selected)) {
-      if (armed === selected.id) {
-        this.registry.stop(selected.id);
-        this.ui.notify(`Stopping executor #${selected.id}`, "info");
-      } else {
-        this.stopArmed = selected.id;
-        this.ui.notify(`Press x again to stop #${selected.id} ${selected.label}`, "warning");
-      }
+    this.state.selected = Math.min(this.state.selected, rows.length);
+    if (matchesKey(data, "down")) {
+      this.state.selected = Math.min(rows.length, this.state.selected + 1);
+    } else if (matchesKey(data, "up")) {
+      if (this.state.selected === 0) this.deactivate();
+      else this.state.selected -= 1;
+    } else if (matchesKey(data, "escape")) {
+      this.deactivate();
+    } else if (matchesKey(data, "enter")) {
+      const record = rows[this.state.selected - 1];
+      if (!record) this.deactivate();
+      else void this.view(record.id);
     } else {
-      // Any other key returns to the prompt and reaches the editor.
-      this.view.focused = false;
-      this.update();
+      this.deactivate();
       return undefined;
     }
     this.update();
     return { consume: true };
   }
 
+  async view(id: number): Promise<void> {
+    this.state.viewing = id;
+    this.update();
+    try {
+      await this.open(id);
+    } finally {
+      this.state.viewing = undefined;
+      const index = this.rows().findIndex((record) => record.id === id);
+      if (index >= 0) this.state.selected = index + 1;
+      this.update();
+    }
+  }
+
+  private deactivate(): void {
+    this.state.active = false;
+    this.state.selected = 0;
+  }
+
   update(): void {
     if (!this.ui) return;
     const rows = this.rows();
     if (rows.length === 0) {
-      if (this.registered) this.ui.setWidget(WIDGET, undefined);
+      if (this.registered) this.ui.setWidget(KEY, undefined);
       this.registered = false;
-      this.view.focused = false;
+      this.tui = undefined;
+      this.deactivate();
       if (this.timer) clearInterval(this.timer);
       this.timer = undefined;
       return;
     }
     if (!this.timer) {
       this.timer = setInterval(() => this.update(), TICK_MS);
-      // A spinner must never keep Pi (or a test) alive.
       this.timer.unref?.();
     }
     if (this.registered) {
@@ -157,16 +182,21 @@ export class FleetList {
       return;
     }
     this.registered = true;
-    this.ui.setWidget(WIDGET, (tui, theme) => {
+    this.ui.setWidget(KEY, (tui, theme) => {
       this.tui = tui;
       return {
-        render: (width: number) => {
-          const current = this.rows();
-          this.syncSelection(current);
-          return fleetLines(current, this.view, width, theme as Paint);
-        },
-        invalidate: () => {},
+        render: (width: number) => fleetLines(this.rows(), this.state, theme as Paint, width),
+        invalidate: () => { this.registered = false; this.tui = undefined; },
       };
-    }, { placement: "aboveEditor" });
+    }, { placement: "belowEditor" });
+  }
+
+  dispose(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.unsubscribeInput?.();
+    if (this.registered) this.ui?.setWidget(KEY, undefined);
+    this.registered = false;
+    this.ui = undefined;
   }
 }

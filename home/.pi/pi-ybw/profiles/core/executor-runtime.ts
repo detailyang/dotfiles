@@ -1,6 +1,6 @@
 /**
- * The isolated executor: an in-process `Agent` with the coding tools, on the
- * cheaper model, streaming through the host's `modelRegistry.streamSimple`.
+ * The isolated executor: an in-memory Pi session with the coding tools, on the
+ * cheaper model, through the host's model runtime.
  *
  * Isolation here means context and capability: the executor starts from an
  * empty transcript, loads no extensions or skills, and only the coordinator
@@ -11,10 +11,9 @@
  * (`sed -i`, generators, `rm`) that no probe sees.
  */
 import { resolve } from "node:path";
-import { Agent, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ResolvedRole } from "./model.ts";
-import type { StreamSimple } from "./advisor-runtime.ts";
 import { deadline } from "./deadline.ts";
 import { UsageLedger } from "./usage.ts";
 
@@ -42,22 +41,6 @@ export interface ExecutorProgress {
   touchedFiles: number;
 }
 
-export interface ExecutorRequest {
-  streamSimple: StreamSimple;
-  role: ResolvedRole;
-  cwd: string;
-  systemPrompt: string;
-  task: string;
-  maxTurns: number;
-  timeoutMs: number;
-  signal?: AbortSignal;
-  /** Tools for the executor; tests inject fakes. */
-  tools: AgentTool<any>[];
-  onProgress?: (progress: ExecutorProgress) => void;
-  /** Receives the live agent once, before it starts: the UI reads its messages and steers it. */
-  onAgent?: (agent: Agent) => void;
-}
-
 const WRITE_TOOLS = new Set(["edit", "write"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 
@@ -82,90 +65,119 @@ function lastText(messages: readonly unknown[]): string {
   return "";
 }
 
-/** Wrap tools so that writes and shell use are recorded as they happen. */
-export function trackTools(tools: AgentTool<any>[], cwd: string, touched: Set<string>, onShell: () => void): AgentTool<any>[] {
-  return tools.map((tool) => {
-    if (!WRITE_TOOLS.has(tool.name) && !SHELL_TOOLS.has(tool.name)) return tool;
-    const execute = tool.execute;
-    return {
-      ...tool,
-      execute: async (id, params, signal, onUpdate): Promise<AgentToolResult<any>> => {
-        if (SHELL_TOOLS.has(tool.name)) onShell();
-        const result = await execute(id, params, signal, onUpdate);
-        const path = (params as { path?: unknown }).path;
-        if (WRITE_TOOLS.has(tool.name) && !result.isError && typeof path === "string" && path) {
-          touched.add(resolve(cwd, path.replace(/^@/, "")));
-        }
-        return result;
-      },
-    };
-  });
+
+/** How the session runtime gets its pieces; tests inject fakes. */
+export interface SessionFactory {
+  create(request: SessionRequest): Promise<ExecutorSession>;
 }
 
-export async function runExecutor(request: ExecutorRequest): Promise<ExecutorRun> {
+/** The part of Pi's AgentSession an executor run uses. */
+export interface ExecutorSession {
+  readonly messages: readonly AgentMessage[];
+  subscribe(listener: (event: AgentSessionEvent) => void): () => void;
+  prompt(text: string): Promise<void>;
+  steer(text: string): Promise<unknown>;
+  abort(): Promise<void>;
+  dispose(): void;
+}
+
+export interface SessionRequest {
+  cwd: string;
+  role: ResolvedRole;
+  systemPrompt: string;
+  tools: string[];
+}
+
+export interface SessionExecutorRequest {
+  sessions: SessionFactory;
+  role: ResolvedRole;
+  cwd: string;
+  systemPrompt: string;
+  task: string;
+  maxTurns: number;
+  /** Turns after the wrap-up message before the run is stopped. */
+  graceTurns?: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  tools?: string[];
+  onProgress?: (progress: ExecutorProgress) => void;
+  /** Receives the live session once, before the task is sent: the UI reads and steers it. */
+  onSession?: (session: ExecutorSession) => void;
+  onEvent?: (event: AgentSessionEvent) => void;
+}
+
+export const WRAP_UP = "You have reached your turn limit. Stop starting new work: finish the current step and give your final report now.";
+
+/**
+ * Run the executor in a full Pi session, so the viewer can render its
+ * transcript with Pi's own tool components. The session loads no extensions,
+ * skills, prompt templates, or context files: the task carries the context.
+ *
+ * At the turn cap the executor is asked to wrap up; after `graceTurns` more it
+ * is stopped. Writes are tracked from tool events, without Git.
+ */
+export async function runSessionExecutor(request: SessionExecutorRequest): Promise<ExecutorRun> {
   const started = Date.now();
   const ledger = new UsageLedger();
   const touched = new Set<string>();
+  const calls = new Map<string, { name: string; path?: string }>();
+  const graceTurns = request.graceTurns ?? 3;
   let shellUsed = false;
   let turns = 0;
   let toolCalls = 0;
-  // Counted on assistant responses: the loop emits no turn_start for the first turn.
   let last: string | undefined;
   let stopReason: string | undefined;
+  let wrapped = false;
   let budgetHit = false;
 
   const limit = deadline(request.timeoutMs, request.signal);
-  const signal = limit.signal;
-  const tools = trackTools(request.tools, request.cwd, touched, () => { shellUsed = true; });
-
-  const agent = new Agent({
-    initialState: {
-      systemPrompt: request.systemPrompt,
-      model: request.role.model,
-      thinkingLevel: request.role.thinking,
-      tools,
-    },
-    // Keep the Agent's own signal too: agent.abort() must stop an in-flight request.
-    streamFn: (model, context, options?: SimpleStreamOptions) =>
-      request.streamSimple(model, context as unknown as Context, {
-        ...options, signal: options?.signal ? AbortSignal.any([options.signal, signal]) : signal,
-      }),
-    toolExecution: "sequential",
-    // The turn that reaches the cap may finish its tools; the next request must not start.
-    finishTurn: (turn) => {
-      if (turns < request.maxTurns || turn.toolResults.length === 0) return undefined;
-      budgetHit = true;
-      stopReason = `Reached the ${request.maxTurns}-turn limit.`;
-      return { action: "end" };
-    },
+  const session = await request.sessions.create({
+    cwd: request.cwd, role: request.role, systemPrompt: request.systemPrompt, tools: request.tools ?? ["read", "bash", "edit", "write"],
   });
-
-  request.onAgent?.(agent);
   const progress = () => request.onProgress?.({ turns, toolCalls, last, touchedFiles: touched.size });
-  agent.subscribe((event) => {
+  const unsubscribe = session.subscribe((event) => {
     if (event.type === "message_end" && event.message.role === "assistant") {
       turns += 1;
       ledger.add(event.message as never);
       progress();
     } else if (event.type === "tool_execution_start") {
       toolCalls += 1;
+      const args = (event.args ?? {}) as { path?: unknown };
+      calls.set(event.toolCallId, { name: event.toolName, path: typeof args.path === "string" ? args.path : undefined });
+      if (SHELL_TOOLS.has(event.toolName)) shellUsed = true;
       last = describeCall(event.toolName, event.args);
       progress();
+    } else if (event.type === "tool_execution_end") {
+      const call = calls.get(event.toolCallId);
+      if (call && WRITE_TOOLS.has(call.name) && !event.isError && call.path) touched.add(resolve(request.cwd, call.path.replace(/^@/, "")));
+      calls.delete(event.toolCallId);
+    } else if (event.type === "turn_end") {
+      if (!wrapped && turns >= request.maxTurns) {
+        wrapped = true;
+        void session.steer(WRAP_UP);
+      } else if (wrapped && turns >= request.maxTurns + graceTurns) {
+        budgetHit = true;
+        stopReason = `Reached the ${request.maxTurns}-turn limit and did not wrap up within ${graceTurns} more turns.`;
+        void session.abort();
+      }
     }
+    request.onEvent?.(event);
   });
+  request.onSession?.(session);
 
-  const onAbort = () => agent.abort();
-  signal.addEventListener("abort", onAbort, { once: true });
+  const onAbort = () => { void session.abort(); };
+  limit.signal.addEventListener("abort", onAbort, { once: true });
   try {
-    await agent.prompt(request.task);
+    if (!limit.signal.aborted) await session.prompt(request.task);
   } catch (error) {
     stopReason ??= error instanceof Error ? error.message : String(error);
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    limit.signal.removeEventListener("abort", onAbort);
     limit.dispose();
+    unsubscribe();
   }
 
-  const messages = agent.state.messages;
+  const messages = session.messages;
   const final = [...messages].reverse().find((message) => (message as { role?: string }).role === "assistant") as
     { stopReason?: string; errorMessage?: string } | undefined;
 
@@ -181,6 +193,7 @@ export async function runExecutor(request: ExecutorRequest): Promise<ExecutorRun
     status = "failed";
     stopReason ??= final?.errorMessage ?? "The executor model request failed.";
   }
+  if (wrapped && status === "completed") stopReason = `Wrapped up at the ${request.maxTurns}-turn limit.`;
 
   const text = lastText(messages);
   return {

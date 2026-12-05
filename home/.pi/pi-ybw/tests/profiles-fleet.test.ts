@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { ExecutorRegistry } from "../profiles/core/executor-registry.ts";
-import { fleetLines, transcriptLines } from "../profiles/ui/format.ts";
-import { FleetList } from "../profiles/ui/fleet.ts";
+import { ExecutorRegistry, type NewExecutor } from "../profiles/core/executor-registry.ts";
+import { HOLD_MS, Outbox } from "../profiles/core/outbox.ts";
+import { cardDetails, cardLines } from "../profiles/orchestrator.ts";
+import { FleetView, fleetLines } from "../profiles/ui/fleet.ts";
 import { ExecutorViewer } from "../profiles/ui/viewer.ts";
+import { ExecutorWidget, widgetLines } from "../profiles/ui/widget.ts";
 
 const paint = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 const DOWN = "\x1b[B";
@@ -12,46 +14,47 @@ const UP = "\x1b[A";
 const ENTER = "\r";
 const ESC = "\x1b";
 
-function fakeAgent() {
-  const steered: unknown[] = [];
-  return {
-    steered,
-    agent: { steer: (message: unknown) => steered.push(message), state: { messages: [] as unknown[] } } as any,
-  };
+const spec = (label: string, background = false): NewExecutor => ({ label, task: `task ${label}`, model: "m", thinking: "off", background, maxTurns: 30 });
+
+function fakeSession(messages: unknown[] = []) {
+  const steered: string[] = [];
+  return { steered, session: { messages, subscribe: () => () => {}, prompt: async () => {}, steer: async (text: string) => { steered.push(text); }, abort: async () => {}, dispose() {} } as any };
 }
 
 function harness(editorText = "") {
   const registry = new ExecutorRegistry();
-  const fleet = new FleetList(registry);
+  const opened: number[] = [];
+  const fleet = new FleetView(registry, async (id) => { opened.push(id); });
   let handler: ((data: string) => { consume?: boolean } | undefined) | undefined;
   let widget: any;
-  const notices: string[] = [];
-  const opened: number[] = [];
   const ui: any = {
     setWidget: (_key: string, content: unknown) => { widget = content; },
     onTerminalInput: (fn: typeof handler) => { handler = fn; return () => { handler = undefined; }; },
     getEditorText: () => editorText,
-    notify: (text: string) => notices.push(text),
-    custom: async () => undefined,
   };
   fleet.attach(ui);
-  fleet.open = async (id: number) => { opened.push(id); };
-  const key = (data: string) => handler!(data);
+  const add = (label: string, background = false) => {
+    const record = registry.create(spec(label, background));
+    record.session = fakeSession().session;
+    registry.update(record, { phase: "running", startedAt: Date.now() });
+    return record;
+  };
+  const key = (data: string) => handler?.(data);
   const render = (width = 100) => (typeof widget === "function" ? widget({ requestRender() {} }, paint).render(width) : []);
-  return { registry, fleet, key, render, notices, opened, widget: () => widget };
+  return { registry, fleet, add, key, render, opened, widget: () => widget };
 }
 
 test("the registry steers only a running executor and stops each one alone", () => {
   const registry = new ExecutorRegistry();
-  const a = registry.create({ label: "a", task: "ta", model: "m", background: false });
-  const b = registry.create({ label: "b", task: "tb", model: "m", background: true });
-  const { agent, steered } = fakeAgent();
-  a.agent = agent;
+  const a = registry.create(spec("a"));
+  const b = registry.create(spec("b", true));
+  const { session, steered } = fakeSession();
+  a.session = session;
   assert.equal(registry.steer(a.id, "use x"), false, "a queued executor cannot be steered");
   registry.update(a, { phase: "running" });
   assert.equal(registry.steer(a.id, "  "), false);
   assert.equal(registry.steer(a.id, "use x"), true);
-  assert.deepEqual((steered[0] as { content: string }).content, "use x");
+  assert.deepEqual(steered, ["use x"]);
   assert.equal(registry.stop(a.id), true);
   assert.equal(a.controller.signal.aborted, true);
   assert.equal(b.controller.signal.aborted, false);
@@ -61,42 +64,86 @@ test("the registry steers only a running executor and stops each one alone", () 
   assert.deepEqual(registry.active().map((record) => record.id), [b.id]);
 });
 
-test("the fleet takes ↓ only at an empty prompt and only while executors exist", () => {
+test("the registry follows live tools, streamed text, and token use", () => {
+  const registry = new ExecutorRegistry();
+  const a = registry.create(spec("a"));
+  registry.track(a, { type: "tool_execution_start", toolCallId: "1", toolName: "read", args: {} } as any);
+  assert.deepEqual([...a.activeTools.values()], ["read"]);
+  registry.track(a, { type: "tool_execution_end", toolCallId: "1", toolName: "read", result: "", isError: false } as any);
+  assert.equal(a.activeTools.size, 0);
+  registry.track(a, { type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "Hello" } } as any);
+  assert.equal(a.responseText, "Hello");
+  registry.track(a, { type: "message_end", message: { role: "assistant", usage: { totalTokens: 1200 } } } as any);
+  assert.equal(a.tokens, 1200);
+});
+
+test("the widget draws the pi-subagents tree for background executors", () => {
+  const registry = new ExecutorRegistry();
+  const reading = registry.create(spec("Find TODOs", true));
+  const thinking = registry.create(spec("Count LOC", true));
+  const done = registry.create(spec("Summarize", true));
+  const waiting = [1, 2, 3].map(() => registry.create(spec("later", true)));
+  registry.update(reading, { phase: "running", startedAt: 0, turns: 2, toolCalls: 3 });
+  reading.activeTools.set("c1", "read");
+  reading.activeTools.set("c2", "read");
+  registry.update(thinking, { phase: "running", startedAt: 0 });
+  registry.update(done, { phase: "done", startedAt: 0, outcome: "verified" });
+  done.endedAt = 4_000;
+  const lines = widgetLines([reading, thinking, done, ...waiting], paint, 200, 1_700);
+  assert.equal(lines[0], "● Executors");
+  assert.match(lines.join("\n"), /├─ ✓ Summarize  #3 · .*4\.0s verified/);
+  assert.match(lines.join("\n"), /├─ \S Find TODOs  #1 · ↻2≤30 · 3 tool uses · 1\.7s\n│    ⎿  reading 2 files…/);
+  assert.match(lines.join("\n"), /Count LOC  #2 · .*\n│    ⎿  thinking…/);
+  assert.equal(lines.at(-1), "└─ ◦ 3 queued");
+  for (const width of [20, 40]) for (const line of widgetLines([reading, thinking], paint, width)) assert.ok(visibleWidth(line) <= width, line);
+});
+
+test("by default the widget leaves blocking executors to their tool card", () => {
+  const registry = new ExecutorRegistry();
+  const widget = new ExecutorWidget(registry);
+  const blocking = registry.create(spec("blocking"));
+  const bg = registry.create(spec("bg", true));
+  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id]);
+  widget.mode = "all";
+  assert.deepEqual(widget.visible().map((record) => record.id), [blocking.id, bg.id]);
+  registry.update(bg, { phase: "done" });
+  widget.mode = "background";
+  assert.equal(widget.visible().length, 1, "a finished row stays until the next turn");
+  widget.onTurn();
+  assert.equal(widget.visible().length, 0);
+  widget.dispose();
+});
+
+test("FleetView takes ↓ only at an empty prompt and only while executors exist", () => {
   const empty = harness();
   assert.equal(empty.key(DOWN), undefined);
-  empty.registry.create({ label: "a", task: "t", model: "m", background: false });
+  empty.add("a");
   assert.deepEqual(empty.key(DOWN), { consume: true });
 
   const typing = harness("half a sentence");
-  typing.registry.create({ label: "a", task: "t", model: "m", background: false });
+  typing.add("a");
   assert.equal(typing.key(DOWN), undefined);
   typing.fleet.dispose();
   empty.fleet.dispose();
 });
 
-test("fleet keys select, open, stop with confirmation, and return to the prompt", () => {
+test("FleetView keys select rows below main, open one, and return to the prompt", async () => {
   const h = harness();
-  const a = h.registry.create({ label: "alpha", task: "t", model: "m", background: false });
-  const b = h.registry.create({ label: "beta", task: "t", model: "m", background: true });
-  h.registry.update(a, { phase: "running" });
-  h.registry.update(b, { phase: "running" });
+  const a = h.add("alpha");
+  const b = h.add("beta", true);
+  assert.match(h.render().join("\n"), /esc to interrupt · ↓ to manage executors\n\n  ● main\n  ○ alpha  #1 .*\n  ○ beta \(bg\)  #2/);
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^├─❯/);
+  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^❯ ○ alpha/);
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("beta"))!, /^└─❯/);
+  assert.match(h.render().find((line: string) => line.includes("beta"))!, /^❯ ○ beta/);
   h.key(ENTER);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.opened, [b.id]);
-
-  h.key(DOWN);
-  h.key("x");
-  assert.equal(b.controller.signal.aborted, false, "one x only arms the stop");
-  h.key("x");
-  assert.equal(b.controller.signal.aborted, true);
   assert.equal(a.controller.signal.aborted, false);
 
-  // Up past the first row returns to the prompt.
   h.key(UP);
-  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^├─❯/);
+  h.key(UP);
+  assert.match(h.render().find((line: string) => line.includes("main"))!, /^❯ ● main/);
   assert.deepEqual(h.key(UP), { consume: true });
   assert.equal(h.key("a"), undefined, "the prompt gets keys again");
   h.key(DOWN);
@@ -105,85 +152,52 @@ test("fleet keys select, open, stop with confirmation, and return to the prompt"
   h.fleet.dispose();
 });
 
-test("finished executors linger, then the widget clears", () => {
+test("finished executors linger in FleetView, then it clears", () => {
   const h = harness();
-  const a = h.registry.create({ label: "a", task: "t", model: "m", background: false });
-  assert.equal(h.fleet.rows().length, 1);
+  const a = h.add("a");
   h.registry.update(a, { phase: "done", outcome: "verified" });
   assert.equal(h.fleet.rows().length, 1);
-  assert.match(h.render().join("\n"), /○ Executors[\s\S]*└─ ✓ a  #1 verified · /);
   assert.equal(h.fleet.rows(a.endedAt! + 60_000).length, 0);
   h.fleet.dispose();
   assert.equal(h.widget(), undefined);
 });
 
-test("the widget draws the pi-subagents tree: running rows with activity, finished rows, queued count", () => {
+test("fleet lines scroll past five rows and never exceed the width", () => {
   const registry = new ExecutorRegistry();
-  const reading = registry.create({ label: "Find TODOs", task: "t", model: "m", background: false });
-  const thinking = registry.create({ label: "Count LOC", task: "t", model: "m", background: true });
-  const done = registry.create({ label: "Summarize", task: "t", model: "m", background: false });
-  const waiting = [1, 2, 3].map(() => registry.create({ label: "later", task: "t", model: "m", background: false }));
-  registry.update(reading, { phase: "running", startedAt: 0, turns: 2, toolCalls: 3 });
-  reading.activeTools.set("c1", "read");
-  reading.activeTools.set("c2", "read");
-  registry.update(thinking, { phase: "running", startedAt: 0 });
-  registry.update(done, { phase: "done", startedAt: 0, outcome: "verified" });
-  done.endedAt = 4_000;
-  const rows = [reading, thinking, done, ...waiting];
-  assert.deepEqual(fleetLines(rows, { selected: 0, focused: false }, 200, paint, 1_700).map((line) => line.trimEnd()), [
-    "● Executors" + " ".repeat(181) + "↓ manage",
-    "├─ ⠙ Find TODOs  #1 · ↻2 · 3 tool uses · 1.7s",
-    "│     ⎿  reading 2 files…",
-    "├─ ⠙ Count LOC (bg)  #2 · 1.7s",
-    "│     ⎿  thinking…",
-    "├─ ✓ Summarize  #3 verified · 4.0s",
-    "└─ ◦ 3 queued",
-  ].map((line) => line.trimEnd()));
-  thinking.responseText = "I will start by reading the README.\nThen more.";
-  assert.match(fleetLines(rows, { selected: 0, focused: false }, 200, paint, 1_700).join("\n"), /⎿  I will start by reading the README\./);
+  const rows = Array.from({ length: 8 }, (_, index) => {
+    const record = registry.create(spec(`label ${index} `.repeat(6), true));
+    registry.update(record, { phase: "running", startedAt: 0 });
+    return record;
+  });
+  const lines = fleetLines(rows, { active: true, selected: 8 }, paint, 80, 1_000);
+  assert.match(lines.join("\n"), /↑ 3 more/);
+  assert.equal(fleetLines(rows.slice(0, 2), { active: true, selected: 8 }, paint, 300).filter((line) => line.includes("(bg)")).length, 2,
+    "a selection past rows that aged out still renders");
+  for (const width of [20, 40, 80]) for (const line of fleetLines(rows, { active: true, selected: 1 }, paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
 
-test("fleet lines never exceed the width", () => {
+test("the viewer shows the transcript, steers with Enter, stops with x twice, and closes with Esc", () => {
   const registry = new ExecutorRegistry();
-  const record = registry.create({ label: "a very long label ".repeat(5), task: "t", model: "m", background: true });
-  registry.update(record, { phase: "running", last: "bash " + "x".repeat(200) });
-  for (const width of [20, 40, 80]) {
-    for (const line of fleetLines([record], { selected: 0, focused: true }, width, paint)) assert.ok(visibleWidth(line) <= width, line);
-  }
-});
-
-test("the transcript shows the task, replies, and tool calls with result heads", () => {
-  const lines = transcriptLines([
+  const record = registry.create(spec("alpha"));
+  const { session, steered } = fakeSession([
     { role: "user", content: "add a test", timestamp: 0 },
-    { role: "assistant", content: [{ type: "text", text: "Looking." }, { type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } }],
-      stopReason: "toolUse", timestamp: 0 } as any,
-    { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: Array.from({ length: 9 }, (_, i) => `l${i}`).join("\n") }], isError: false, timestamp: 0 } as any,
-    { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "make test" } }], stopReason: "toolUse", timestamp: 0 } as any,
-  ], 60, paint);
-  const joined = lines.join("\n");
-  assert.match(joined, /^Task\n  add a test/);
-  assert.match(joined, /Looking\./);
-  assert.match(joined, /✓ read a\.ts\n  │ l0/);
-  assert.match(joined, /… 3 more lines/);
-  assert.match(joined, /… bash make test/, "a call without a result shows as pending");
-});
-
-test("the viewer steers with Enter, stops with x twice, and closes with Esc", () => {
-  const registry = new ExecutorRegistry();
-  const record = registry.create({ label: "alpha", task: "do it", model: "m", background: false });
-  const { agent, steered } = fakeAgent();
-  record.agent = agent;
+    { role: "assistant", content: [{ type: "text", text: "Looking." }, { type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } }], stopReason: "toolUse", timestamp: 0 },
+    { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "l0\nl1" }], isError: false, timestamp: 0 },
+  ]);
+  record.session = session;
   registry.update(record, { phase: "running" });
   let closed = false;
-  const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } }, registry, record, paint, () => { closed = true; });
-  assert.match(viewer.render(80).join("\n"), /enter steer · x stop/);
+  const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 40 } } as any, registry, record, paint, undefined, "/", () => { closed = true; });
+  const shown = viewer.render(80).join("\n");
+  assert.match(shown, /\[User\][\s\S]*add a test[\s\S]*\[Assistant\][\s\S]*Looking\.[\s\S]*✓ read[\s\S]*l0/);
+  assert.match(shown, /enter steer · x stop/);
 
   viewer.handleInput(ENTER);
   for (const ch of "use y") viewer.handleInput(ch);
   assert.match(viewer.render(80).join("\n"), /steer › use y/);
   viewer.handleInput(ENTER);
-  assert.equal((steered[0] as { content: string }).content, "use y");
-  assert.match(viewer.render(80).join("\n"), /sent; the executor reads it/);
+  assert.deepEqual(steered, ["use y"]);
+  assert.match(viewer.render(80).join("\n"), /sent — the executor reads it/);
 
   viewer.handleInput("x");
   assert.equal(record.controller.signal.aborted, false);
@@ -194,4 +208,45 @@ test("the viewer steers with Enter, stops with x twice, and closes with Esc", ()
   for (const line of viewer.render(50)) assert.ok(visibleWidth(line) <= 50, line);
   viewer.handleInput(ESC);
   assert.equal(closed, true);
+});
+
+test("the tool card shows live stats and activity, then the outcome", () => {
+  const registry = new ExecutorRegistry();
+  const record = registry.create(spec("alpha"));
+  registry.update(record, { phase: "running", startedAt: Date.now(), turns: 2, toolCalls: 4 });
+  record.activeTools.set("c", "bash");
+  const live = cardLines(cardDetails(record), false, paint);
+  assert.match(live[0]!, /^\S ↻2≤30 · 4 tool uses · /);
+  assert.equal(live[1], "  ⎿  running command…");
+  registry.update(record, { phase: "done", outcome: "verified" });
+  const done = cardLines(cardDetails(record, { checks: [{ id: "test", passed: true }], report: "line 1\nline 2" }), false, paint);
+  assert.match(done[0]!, /^✓ /);
+  assert.equal(done[1], "  ⎿  Verified · checks test ✓");
+  assert.match(cardLines(cardDetails(record, { report: "line 1\nline 2" }), true, paint).join("\n"), /line 1\n  line 2/);
+
+  const bg = registry.create(spec("beta", true));
+  assert.deepEqual(cardLines(cardDetails(bg), false, paint), ["  ⎿  Running in background (#2) — ↓ to watch it"]);
+});
+
+test("the outbox holds results until the coordinator's turn ends, then sends one message", async () => {
+  const sent: Array<{ content: string; details: number[] }> = [];
+  let busy = true;
+  const outbox = new Outbox<number>((message) => sent.push(message), () => busy);
+  outbox.add("A done", 1);
+  outbox.add("B done", 2);
+  await new Promise((resolve) => setTimeout(resolve, HOLD_MS + 50));
+  assert.equal(sent.length, 0, "nothing interrupts a busy coordinator");
+  outbox.onTurnEnd("aborted");
+  assert.equal(sent.length, 0, "an aborted turn keeps them");
+  outbox.onTurnEnd("toolUse");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.content, /^2 background executors finished\.\n\nA done\n\nB done$/);
+  assert.deepEqual(sent[0]!.details, [1, 2]);
+
+  busy = false;
+  outbox.add("C done", 3);
+  await new Promise((resolve) => setTimeout(resolve, HOLD_MS + 50));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.content, "C done");
+  outbox.dispose();
 });

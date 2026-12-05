@@ -1,11 +1,13 @@
 /**
- * Every executor this session started, for the fleet list and the viewer.
+ * Every executor this session started, for the widget, FleetView, the viewer,
+ * and the tool card.
  *
  * A record outlives its run so the user can still open a finished executor's
  * conversation. Each record owns an AbortController, so stopping one executor
  * from the UI leaves its siblings and the coordinator running.
  */
-import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { ExecutorSession } from "./executor-runtime.ts";
 
 export type ExecutorPhase = "queued" | "running" | "checking" | "done" | "failed" | "stopped";
 
@@ -14,38 +16,42 @@ export interface ExecutorRecord {
   label: string;
   task: string;
   model: string;
+  thinking: string;
   background: boolean;
   phase: ExecutorPhase;
   queuedAt: number;
   startedAt?: number;
   endedAt?: number;
   turns: number;
+  maxTurns: number;
   toolCalls: number;
+  tokens: number;
   touchedFiles: number;
-  /** Latest tool call, e.g. `edit src/a.ts`. */
-  last?: string;
-  /** Tools running now, by call id; the widget shows them as `reading…`. */
+  /** Tools running now, by call id; shown as `reading…`. */
   readonly activeTools: Map<string, string>;
-  /** Text of the reply being streamed now, for the widget's activity line. */
+  /** Text of the reply being streamed now. */
   responseText: string;
-  /** Overrides the activity line while checks wait, e.g. `waiting for 2 executors`. */
+  /** Overrides the activity line, e.g. while checks wait for other executors. */
   note?: string;
-  /** One-line outcome once finished, e.g. `verified` or `failed: check test`. */
+  /** One-line outcome once finished, e.g. `verified` or `check test failed`. */
   outcome?: string;
-  /** The live agent; kept after the run so its transcript stays readable. */
-  agent?: Agent;
+  /** The live session; kept after the run so its transcript stays readable. */
+  session?: ExecutorSession;
   readonly controller: AbortController;
 }
+
+export type NewExecutor = Pick<ExecutorRecord, "label" | "task" | "model" | "thinking" | "background" | "maxTurns">;
 
 export class ExecutorRegistry {
   private readonly records = new Map<number, ExecutorRecord>();
   private readonly listeners = new Set<() => void>();
   private nextId = 1;
 
-  create(init: Pick<ExecutorRecord, "label" | "task" | "model" | "background">): ExecutorRecord {
+  create(init: NewExecutor): ExecutorRecord {
     const record: ExecutorRecord = {
       ...init, id: this.nextId++, phase: "queued", queuedAt: Date.now(),
-      turns: 0, toolCalls: 0, touchedFiles: 0, activeTools: new Map(), responseText: "", controller: new AbortController(),
+      turns: 0, toolCalls: 0, tokens: 0, touchedFiles: 0, activeTools: new Map(), responseText: "",
+      controller: new AbortController(),
     };
     this.records.set(record.id, record);
     this.changed();
@@ -62,24 +68,28 @@ export class ExecutorRegistry {
   }
 
   active(): ExecutorRecord[] {
-    return this.list().filter((record) => isActive(record));
+    return this.list().filter(isActive);
   }
 
-  /** Follow the executor's live activity: running tools and streamed reply text. */
-  track(record: ExecutorRecord, event: AgentEvent): void {
+  /** Follow the executor's live activity: running tools, streamed text, usage. */
+  track(record: ExecutorRecord, event: AgentSessionEvent): void {
     if (event.type === "tool_execution_start") record.activeTools.set(event.toolCallId, event.toolName);
     else if (event.type === "tool_execution_end") record.activeTools.delete(event.toolCallId);
     else if (event.type === "message_start" && event.message.role === "assistant") record.responseText = "";
     else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       record.responseText += event.assistantMessageEvent.delta;
+    } else if (event.type === "message_end" && event.message.role === "assistant") {
+      record.tokens += (event.message as { usage?: { totalTokens?: number } }).usage?.totalTokens ?? 0;
     }
     this.changed();
   }
 
   update(record: ExecutorRecord, patch: Partial<Omit<ExecutorRecord, "id" | "controller" | "activeTools">>): void {
     Object.assign(record, patch);
-    if (!isActive(record)) record.activeTools.clear();
-    if (!isActive(record) && record.endedAt === undefined) record.endedAt = Date.now();
+    if (!isActive(record)) {
+      record.activeTools.clear();
+      record.endedAt ??= Date.now();
+    }
     this.changed();
   }
 
@@ -87,8 +97,8 @@ export class ExecutorRegistry {
   steer(id: number, text: string): boolean {
     const record = this.records.get(id);
     const message = text.trim();
-    if (!record?.agent || record.phase !== "running" || !message) return false;
-    record.agent.steer({ role: "user", content: message, timestamp: Date.now() });
+    if (!record?.session || record.phase !== "running" || !message) return false;
+    void record.session.steer(message);
     return true;
   }
 
@@ -104,12 +114,17 @@ export class ExecutorRegistry {
     for (const record of this.active()) record.controller.abort();
   }
 
+  dispose(): void {
+    this.stopAll();
+    for (const record of this.records.values()) record.session?.dispose();
+    this.listeners.clear();
+  }
+
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
-  /** Listeners re-render; call after an agent event that changes the transcript. */
   changed(): void {
     for (const listener of this.listeners) listener();
   }

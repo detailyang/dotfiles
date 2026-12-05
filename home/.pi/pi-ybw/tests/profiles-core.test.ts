@@ -3,15 +3,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { consult, ProfileCallError } from "../profiles/core/advisor-runtime.ts";
 import { Budget } from "../profiles/core/budget.ts";
 import { findModel, parseConfig, resolveCheckCommands } from "../profiles/core/config.ts";
 import { detectChecks } from "../profiles/core/detect.ts";
-import { runExecutor } from "../profiles/core/executor-runtime.ts";
+import { runSessionExecutor, type SessionFactory } from "../profiles/core/executor-runtime.ts";
 import { resolveRole } from "../profiles/core/model.ts";
 import { settleUsage, UsageLedger } from "../profiles/core/usage.ts";
 import { checkPassed, gitContext, liveCheckCount, runCheck } from "../profiles/core/verifier.ts";
@@ -256,16 +254,58 @@ test("consult times out and cancels through the request signal", async () => {
   );
 });
 
-function fakeTools(cwd: string): AgentTool<any>[] {
-  const tool = (name: string, run: (params: any) => string): AgentTool<any> => ({
-    name, label: name, description: name, parameters: Type.Object({}, { additionalProperties: true }),
-    execute: async (_id, params) => ({ content: [{ type: "text", text: run(params) }], details: {} }),
-  });
-  return [
-    tool("write", (params) => { writeFileSync(join(cwd, params.path), params.content); return "ok"; }),
-    tool("bash", () => "ran"),
-    tool("read", () => "text"),
-  ];
+/**
+ * A fake ExecutorSession that plays Pi's event sequence: each scripted turn is
+ * an assistant message; its tool calls run through `tools` and emit
+ * tool_execution_start/end. Steering messages are queued like Pi's.
+ */
+function fakeSessions(cwd: string, script: Array<(signal: AbortSignal) => AssistantMessage | Promise<AssistantMessage>>) {
+  const requests: any[] = [];
+  const steered: string[] = [];
+  let calls = 0;
+  const tools: Record<string, (args: any) => string> = {
+    write: (args) => { writeFileSync(join(cwd, args.path), args.content); return "ok"; },
+    bash: () => "ran",
+    read: () => "text",
+  };
+  const factory: SessionFactory = {
+    async create(request) {
+      requests.push(request);
+      const listeners = new Set<(event: any) => void>();
+      const messages: any[] = [];
+      const controller = new AbortController();
+      const emit = (event: any) => { for (const listener of listeners) listener(event); };
+      return {
+        messages,
+        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        async prompt(text) {
+          messages.push({ role: "user", content: text });
+          for (;;) {
+            if (controller.signal.aborted) return;
+            const step = script[Math.min(calls, script.length - 1)]!;
+            calls += 1;
+            const reply = await step(controller.signal);
+            messages.push(reply);
+            emit({ type: "message_end", message: reply });
+            const toolCalls = reply.content.filter((part) => part.type === "toolCall") as any[];
+            for (const call of toolCalls) {
+              emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+              const output = tools[call.name]!(call.arguments);
+              messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: output }], isError: false });
+              emit({ type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result: output, isError: false });
+            }
+            emit({ type: "turn_end", message: reply, toolResults: [] });
+            if (toolCalls.length === 0 && steered.length === 0) return;
+            while (steered.length > 0) messages.push({ role: "user", content: steered.shift() });
+          }
+        },
+        async steer(text) { steered.push(text); },
+        async abort() { controller.abort(); },
+        dispose() {},
+      };
+    },
+  };
+  return { factory, requests, steered, calls: () => calls };
 }
 
 const toolCall = (name: string, args: Record<string, string>, id = name) =>
@@ -273,52 +313,73 @@ const toolCall = (name: string, args: Record<string, string>, id = name) =>
 
 test("executor records written files and shell use without Git, and returns its report", async (t) => {
   const cwd = tempDir(t);
-  const stream = scripted([
+  const fake = fakeSessions(cwd, [
     () => toolCall("write", { path: "a.txt", content: "A" }),
     () => toolCall("bash", { command: "sed -i s/A/B/ a.txt" }),
     () => message([{ type: "text", text: "changed a.txt" }]),
   ]);
   const progress: unknown[] = [];
-  const run = await runExecutor({
-    streamSimple: stream.fn as never, role: { model: model("cheap"), thinking: "medium", ref: "magpie/cheap" },
-    cwd, systemPrompt: "exec", task: "do it", maxTurns: 10, timeoutMs: 5_000, tools: fakeTools(cwd),
-    onProgress: (p) => progress.push(p),
+  let seen: unknown;
+  const run = await runSessionExecutor({
+    sessions: fake.factory, role: { model: model("cheap"), thinking: "medium", ref: "magpie/cheap" },
+    cwd, systemPrompt: "exec", task: "do it", maxTurns: 10, timeoutMs: 5_000,
+    onProgress: (p) => progress.push(p), onSession: (session) => { seen = session; },
   });
   assert.equal(run.status, "completed");
   assert.deepEqual(run.touchedFiles, [join(cwd, "a.txt")]);
   assert.equal(run.shellUsed, true);
   assert.equal(run.summary, "changed a.txt");
   assert.equal(run.turns, 3);
+  assert.equal(run.toolCalls, 2);
   assert.equal(run.ledger.total().totalTokens, 45);
   assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "A");
   assert.ok(progress.length >= 3);
+  assert.ok(seen);
+  assert.deepEqual(fake.requests[0].tools, ["read", "bash", "edit", "write"]);
+  assert.equal(fake.requests[0].systemPrompt, "exec");
   assert.equal(gitContext(cwd), undefined);
 });
 
-test("executor stops at the turn cap and on cancel, keeping what it already wrote", async (t) => {
+test("at the turn cap the executor is asked to wrap up, then stopped after the grace turns", async (t) => {
   const cwd = tempDir(t);
-  const looping = scripted([() => toolCall("write", { path: "loop.txt", content: "x" })]);
   const role = { model: model("cheap"), thinking: "off" as const, ref: "magpie/cheap" };
-  const capped = await runExecutor({
-    streamSimple: looping.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, timeoutMs: 5_000, tools: fakeTools(cwd),
-  });
+
+  const obedient = fakeSessions(cwd, [
+    () => toolCall("write", { path: "a.txt", content: "x" }),
+    () => toolCall("write", { path: "a.txt", content: "x" }),
+    () => message([{ type: "text", text: "final report" }]),
+  ]);
+  const wrapped = await runSessionExecutor({ sessions: obedient.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, timeoutMs: 5_000 });
+  assert.equal(wrapped.status, "completed");
+  assert.equal(wrapped.summary, "final report");
+  assert.match(wrapped.stopReason ?? "", /Wrapped up at the 2-turn limit/);
+
+  const looping = fakeSessions(cwd, [() => toolCall("write", { path: "loop.txt", content: "x" })]);
+  const capped = await runSessionExecutor({ sessions: looping.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, graceTurns: 1, timeoutMs: 5_000 });
   assert.equal(capped.status, "budget_exceeded");
   assert.match(capped.stopReason ?? "", /2-turn limit/);
-  assert.equal(looping.calls.length, 2);
+  assert.equal(looping.calls(), 3);
   assert.deepEqual(capped.touchedFiles, [join(cwd, "loop.txt")]);
+});
 
+test("executor reports cancel and model errors", async (t) => {
+  const cwd = tempDir(t);
+  const role = { model: model("cheap"), thinking: "off" as const, ref: "magpie/cheap" };
   const controller = new AbortController();
-  const hang = scripted([(options) => new Promise((resolve) => options.signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
+  const hang = fakeSessions(cwd, [(signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
   setTimeout(() => controller.abort(), 20);
-  const cancelled = await runExecutor({
-    streamSimple: hang.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000, tools: [], signal: controller.signal,
-  });
+  const cancelled = await runSessionExecutor({ sessions: hang.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000, signal: controller.signal });
   assert.equal(cancelled.status, "cancelled");
 
-  const failing = scripted([() => message([], "error", "upstream 500")]);
-  const failed = await runExecutor({ streamSimple: failing.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000, tools: [] });
+  const failing = fakeSessions(cwd, [() => message([], "error", "upstream 500")]);
+  const failed = await runSessionExecutor({ sessions: failing.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000 });
   assert.equal(failed.status, "failed");
   assert.match(failed.stopReason ?? "", /upstream 500/);
+
+  const slow = fakeSessions(cwd, [(signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
+  const timedOut = await runSessionExecutor({ sessions: slow.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 30 });
+  assert.equal(timedOut.status, "budget_exceeded");
+  assert.match(timedOut.stopReason ?? "", /time limit/);
 });
 
 test("verifier runs argv without a shell, keeps the output tail, and reports exit codes", async (t) => {
