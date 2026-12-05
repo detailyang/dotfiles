@@ -43,6 +43,11 @@ export function buildPrompt(question: string, context: string | undefined, trans
   ].filter(Boolean).join("\n\n");
 }
 
+/** Only a user cancel gives the call back; errors and timeouts count, so a failing provider cannot be retried without limit. */
+export function refundsAdvisorCall(error: unknown): boolean {
+  return error instanceof ProfileCallError && error.reason === "aborted";
+}
+
 export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: string } = {}): void {
   const host = setupProfile(pi, "advisor", {
     agentDir: options.agentDir,
@@ -113,7 +118,8 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
         );
       } catch (error) {
         if (error instanceof ProfileCallError) ledger = error.ledger;
-        reserve.reservation.release();
+        if (refundsAdvisorCall(error)) reserve.reservation.release();
+        else reserve.reservation.commit();
         const usage = host.settle(ledger, "advisor", role.ref);
         const message = error instanceof Error ? error.message : String(error);
         return result(

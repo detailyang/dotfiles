@@ -26,7 +26,7 @@ export class Budget {
     this.limits = limits;
   }
 
-  /** A new agent run: per-run caps start over, the cost ceiling does not. */
+  /** A new user prompt: every cap (advisor calls, delegations, delegated time) starts over. */
   startRun(): void {
     this.advisorCalls = 0;
     this.delegations = 0;

@@ -3,8 +3,8 @@
 A one-line footer that fits phone and desktop terminals:
 
 ```text
-dotfiles (main)     🌐 auto  opus xhigh · 42%/356k · 87%
-dotfiles (main)                                          opus xhigh · 42%
+dotfiles (main)     orchestrator  opus xhigh · 42%/356k · 87%
+dotfiles (main)                   opus xhigh · 42%
 ```
 
 The left group shows the current directory name in bold accent color, then the
