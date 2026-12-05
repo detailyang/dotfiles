@@ -95,6 +95,9 @@ Detection is limited to trusted projects because those commands are part of the
 repository. A copy of a cloned repo cannot run its own scripts until you trust
 it.
 
+A delegation that omits `verify` runs every available check, so the normal case
+is "delegate the change" with no check names at all; naming ids narrows it.
+
 Explicit configuration overrides detection and adds what it misses; both places
 are optional:
 

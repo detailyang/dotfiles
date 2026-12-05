@@ -129,7 +129,8 @@ test("a trusted project needs no verification config: its own test script is det
     files: { "package.json": JSON.stringify({ scripts: { test: `${process.execPath} -e "process.exit(0)"` } }) },
   });
   const { stdout } = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
-    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", verify: ["test"] }),
+    // No verify list at all: the detected checks must run on their own.
+    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt" }),
   });
   assert.match(stdout, /Check test \(npm run test\): passed/);
   assert.match(stdout, /verification: verified/);

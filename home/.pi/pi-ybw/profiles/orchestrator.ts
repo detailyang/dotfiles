@@ -122,7 +122,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = [
       "You are the coordinator. You read code, plan, delegate, and review; you cannot edit files or run commands yourself.",
       `Delegate each implementation step with ${DELEGATE}: give one self-contained task with the goal, the files, the exact change, and the acceptance criteria. The executor sees none of this conversation.`,
-      `Pass verification check ids in \`verify\` so the result is checked independently. Available ids: ${ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming"}.`,
+      `Verification runs the available checks; omit \`verify\` to run them all, or name the ids you need. Available ids: ${ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming"}.`,
       "Review each result against the code before you report: read the touched files, and treat a status of not_independently_verified or a shell warning as unproven. Delegate a focused fix if a check fails.",
       "Delegate one step at a time; give later steps the results of earlier ones.",
     ].join("\n");
@@ -163,7 +163,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         return text(`Executor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
       }
       const commands = checkCommands(ctx);
-      const requested = [...new Set(params.verify ?? [])];
+      // No list means "run the checks this workspace declares": the zero-config path.
+      const requested = params.verify?.length ? [...new Set(params.verify)] : Object.keys(commands);
       const unknownChecks = requested.filter((id) => !commands[id]);
       const reserve = host.budget.reserveExecutor();
       if (!reserve.ok) return text(reserve.reason, { blocked: true });
