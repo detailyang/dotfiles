@@ -36,9 +36,9 @@ The session model coordinates: it reads, plans, delegates, and reviews. Write
 tools are hidden, and a `tool_call` guard blocks any tool outside the allowlist,
 including calls from codemode scripts.
 
-`delegate_executor` runs a task in an in-process agent on the executor model,
-with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads no
-extensions or skills. Its prompt tells it to read the workspace `AGENTS.md`
+`delegate_executor` runs a task in a full Pi session of its own, on the executor
+model, with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads
+no extensions, skills, prompt templates, or context files. Its prompt tells it to read the workspace `AGENTS.md`
 or `CLAUDE.md` first. This isolates context and capability, not the file
 system: the executor edits your workspace. Then the named checks run, and the
 result says what is known:
@@ -63,43 +63,71 @@ A call blocks until its result is ready. With `background: true` it returns at
 once and the result arrives later as a message that starts a coordinator turn;
 in `-p` and JSON mode Pi waits for background executors before it exits.
 
-Turns, time, delegations per prompt, and delegated time per prompt are hard
-caps. Escape cancels the blocking executors and their checks; nothing is rolled
-back. Executors still running when Pi exits are stopped.
+At `executor.maxTurns` an executor is asked to wrap up and report, and it is
+stopped three turns later; `executor.timeoutMs` stops it outright. Escape
+cancels the blocking executors and their checks; nothing is rolled back.
+Executors still running when Pi exits are stopped.
 
-### Executor list
+### Live surfaces
 
-While executors run, a tree above the editor shows each one, as pi-subagents
-does. Running executors show what they are doing now; finished ones stay for a
-few seconds with their outcome; queued ones fold into a count:
+A blocking delegation draws one card in the transcript, the way any tool call
+does, and it updates while the executor works:
 
 ```
-● Executors                                                     ↓ manage
-├─ ⠹ Find TODO/FIXME comments  #1 · ↻3 · 4 tool uses · 12.4s
-│     ⎿  reading 2 files…
-├─ ⠹ Count files and LOC (bg)  #2 · 1.7s
-│     ⎿  thinking…
-├─ ✓ Summarize README  #3 verified · ↻3 · 2 tool uses · 9.0s
-└─ ◦ 2 queued
+ ▸ Executor  Add parser tests
+ ⠸ 4 tool uses · 41.2k token · 63.1s
+   ⎿  editing parser.test.ts…
+ ✓ 6 tool uses · 68.4k token · 91.0s
+   ⎿  Verified · checks test ✓
+```
+
+`ctrl+o` expands the card to the report, the written files, and each check.
+
+Background executors have no card to draw in, so they appear in a tree above the
+editor. Running ones show what they are doing now; finished ones stay for the
+rest of the turn; queued ones fold into a count. Blocking executors are left out
+on purpose: their card is already in the transcript.
+
+```
+● Executors
+├─ ✓ Summarize README · 2 tool uses · 9.0s
+└─ ⠹ Count files and LOC (bg) · 1.7s
+      ⎿  thinking…
+```
+
+FleetView lists every executor, `main` first, below the editor. Press `↓` or `←`
+at an empty prompt to move into it:
+
+```
+  esc to interrupt · ↓ to manage executors
+
+  ● main
+❯ ○ Add parser tests                                   63s · ↓ 68.4k tokens
+  ○ Count files and LOC (bg)                           12s · ↓ 4.2k tokens
 ```
 
 | Key | Effect |
 | --- | --- |
-| `↓` at an empty prompt | Move into the list. |
-| `↑` / `↓` | Select; `↑` past the first row returns to the prompt. |
+| `↓` / `←` at an empty prompt | Move into the list. |
+| `↑` / `↓` | Select; `↑` from `main` returns to the prompt. |
 | `Enter` | Open the selected executor's conversation. |
-| `x` twice | Stop the selected executor only. |
 | `Esc` or any other key | Return to the prompt. |
 
-The conversation overlay shows the task, the executor's replies, and each tool
-call with the head of its result, and follows new output until you scroll.
+The conversation overlay shows the task, the executor's replies as Markdown, and
+each tool call drawn by Pi's own renderer, and follows new output until you
+scroll. It stays open when the executor finishes.
 
 | Key | Effect |
 | --- | --- |
 | `Enter` | Type a message the executor reads before its next model call. |
 | `x` twice | Stop this executor. |
+| `ctrl+o` | Expand or collapse tool output. |
 | `↑↓`, `PgUp/PgDn`, `g`/`G` | Scroll. |
 | `Esc` | Close; the executor keeps running. |
+
+A background executor's result arrives as one message when the coordinator's
+turn ends, so several that finish together arrive as one. In `-p` and JSON mode
+the result is handed to one more turn before Pi exits.
 
 ## Configuration
 
@@ -174,7 +202,8 @@ With no checks, a delegation is reported as `not_independently_verified`.
   profile extensions.
 - [`core/`](core) holds config, the advisor cap, usage, the advisor and executor runtimes,
   the executor registry, the workspace gate, and the verifier.
-- [`ui/`](ui) holds the executor list and the conversation overlay.
+- [`ui/`](ui) holds the tool card's text, the widget, FleetView, and the
+  conversation overlay.
 
 Tests: `tests/profiles-*.test.ts`. The host test runs the real `pi` CLI offline
 against a scripted provider.
