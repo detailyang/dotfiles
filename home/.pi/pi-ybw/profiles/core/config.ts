@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { detectChecks } from "./detect.ts";
 
 export const CONFIG_FILE = "pi-profiles.json";
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -215,13 +216,16 @@ export function loadConfig(agentDir: string): { config: ProfilesConfig; warnings
 }
 
 /**
- * Verification commands are executable, so a cloned repository may only add
- * them once the user trusted the project. Project ids override user ids.
+ * Verification commands are executable. Detected and project-defined commands
+ * come from the repository, so they load only once the user trusted the
+ * project; user config applies everywhere. Later sources override earlier ids:
+ * detected, then user config, then the project's own file.
  */
 export function resolveCheckCommands(
   config: ProfilesConfig, cwd: string, trusted: boolean,
 ): { commands: Record<string, CheckCommand>; warnings: string[] } {
-  const commands = { ...config.verification.commands };
+  const commands: Record<string, CheckCommand> = trusted ? detectChecks(cwd) : {};
+  Object.assign(commands, config.verification.commands);
   const path = join(cwd, ".pi", CONFIG_FILE);
   if (!trusted || !existsSync(path)) return { commands, warnings: [] };
   const { raw, error } = readJson(path);

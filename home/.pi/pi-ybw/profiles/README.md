@@ -81,17 +81,30 @@ once, so the footer shows what profile calls cost.
 
 ## Verification commands
 
-Nothing is built in, and the profile never guesses a project's tooling. Checks
-are argv arrays (`["make", "test"]`, `["cargo", "test"]`, `["go", "test",
+Nothing needs configuring. For a trusted project the profile reads the checks
+the project already declares:
+
+| Source | Ids |
+| --- | --- |
+| `package.json` `scripts` | `test`, `typecheck`, `lint` (npm, pnpm, yarn, or bun from the lockfile) |
+| `Makefile` | `test`, `check` |
+| `Cargo.toml` | `test` → `cargo test` |
+| `go.mod` | `test` → `go test ./...` |
+
+Detection is limited to trusted projects because those commands are part of the
+repository. A copy of a cloned repo cannot run its own scripts until you trust
+it.
+
+Explicit configuration overrides detection and adds what it misses; both places
+are optional:
+
+- `~/.pi/agent/pi-profiles.json` for checks that work in every project.
+- `<project>/.pi/pi-profiles.json` for that project. Project ids override user
+  ids, and load only after you trust the project.
+
+Checks are argv arrays (`["make", "test"]`, `["cargo", "test"]`, `["go", "test",
 "./..."]`) run without a shell, and the model can only name them by id, so a
 read-only coordinator cannot smuggle a command through verification.
-
-Two places define them, and neither is required:
-
-- `~/.pi/agent/pi-profiles.json` for checks that work in every project, or none.
-- `<project>/.pi/pi-profiles.json` for that project's own checks. These load only
-  after you trust the project, so a fresh clone cannot inject commands; project
-  ids override user ids.
 
 A `verify` id that is not configured is reported as unresolved together with the
 ids this workspace does allow, so the coordinator can ask instead of assuming.

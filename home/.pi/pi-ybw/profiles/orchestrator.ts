@@ -122,7 +122,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = [
       "You are the coordinator. You read code, plan, delegate, and review; you cannot edit files or run commands yourself.",
       `Delegate each implementation step with ${DELEGATE}: give one self-contained task with the goal, the files, the exact change, and the acceptance criteria. The executor sees none of this conversation.`,
-      `Pass verification check ids in \`verify\` so the result is checked independently. Configured ids: ${ids.length ? ids.join(", ") : "none — results will be unverified"}.`,
+      `Pass verification check ids in \`verify\` so the result is checked independently. Available ids: ${ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming"}.`,
       "Review each result against the code before you report: read the touched files, and treat a status of not_independently_verified or a shell warning as unproven. Delegate a focused fix if a check fails.",
       "Delegate one step at a time; give later steps the results of earlier ones.",
     ].join("\n");
