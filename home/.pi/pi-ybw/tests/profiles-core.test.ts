@@ -10,6 +10,7 @@ import { Type } from "typebox";
 import { consult, ProfileCallError } from "../profiles/core/advisor-runtime.ts";
 import { Budget } from "../profiles/core/budget.ts";
 import { findModel, parseConfig, resolveCheckCommands } from "../profiles/core/config.ts";
+import { detectChecks } from "../profiles/core/detect.ts";
 import { runExecutor } from "../profiles/core/executor-runtime.ts";
 import { resolveRole } from "../profiles/core/model.ts";
 import { settleUsage, UsageLedger } from "../profiles/core/usage.ts";
@@ -74,6 +75,51 @@ test("project checks only merge into the user's checks when the project is trust
   const { config } = parseConfig({ verification: { commands: { test: ["npm", "test"] } } });
   assert.deepEqual(resolveCheckCommands(config, cwd, false).commands, { test: { argv: ["npm", "test"] } });
   assert.deepEqual(resolveCheckCommands(config, cwd, true).commands, { test: { argv: ["make", "test"] }, evil: { argv: ["curl", "x"] } });
+});
+
+test("checks are detected from the project's own manifests", (t) => {
+  const npm = tempDir(t);
+  writeFileSync(join(npm, "package.json"), JSON.stringify({ scripts: { test: "node --test", typecheck: "tsc", build: "x" } }));
+  writeFileSync(join(npm, "package-lock.json"), "{}");
+  writeFileSync(join(npm, "Makefile"), "test:\n\techo hi\ncheck: test\n");
+  assert.deepEqual(detectChecks(npm), {
+    test: { argv: ["npm", "run", "test"] },
+    typecheck: { argv: ["npm", "run", "typecheck"] },
+    check: { argv: ["make", "check"] },
+  });
+
+  const pnpm = tempDir(t);
+  writeFileSync(join(pnpm, "package.json"), JSON.stringify({ scripts: { test: "vitest" } }));
+  writeFileSync(join(pnpm, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
+  assert.deepEqual(detectChecks(pnpm), { test: { argv: ["pnpm", "run", "test"] } });
+
+  const rust = tempDir(t);
+  writeFileSync(join(rust, "Cargo.toml"), "[package]\n");
+  assert.deepEqual(detectChecks(rust), { test: { argv: ["cargo", "test"] } });
+
+  const go = tempDir(t);
+  writeFileSync(join(go, "go.mod"), "module x\n");
+  assert.deepEqual(detectChecks(go), { test: { argv: ["go", "test", "./..."] } });
+
+  assert.deepEqual(detectChecks(tempDir(t)), {});
+});
+
+test("detected checks need trust, and explicit config overrides them", (t) => {
+  const cwd = tempDir(t);
+  writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test", typecheck: "tsc" } }));
+  const { config } = parseConfig({ verification: { commands: { test: ["make", "test"] } } });
+
+  // Untrusted: only the user's own commands run.
+  assert.deepEqual(resolveCheckCommands(config, cwd, false).commands, { test: { argv: ["make", "test"] } });
+  // Trusted: the project's typecheck is picked up, and user config wins on conflict.
+  assert.deepEqual(resolveCheckCommands(config, cwd, true).commands, {
+    test: { argv: ["make", "test"] }, typecheck: { argv: ["npm", "run", "typecheck"] },
+  });
+  // The project's own file wins over both.
+  mkdirSync(join(cwd, ".pi"));
+  writeFileSync(join(cwd, ".pi", "pi-profiles.json"), JSON.stringify({ verification: { commands: { test: ["cargo", "test"] } } }));
+  assert.deepEqual(resolveCheckCommands(config, cwd, true).commands.test, { argv: ["cargo", "test"] });
+  assert.deepEqual(resolveCheckCommands(config, cwd, false).commands.test, { argv: ["make", "test"] });
 });
 
 test("model references match provider/id with slashes in the id, or a unique bare id", () => {

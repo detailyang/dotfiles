@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,7 @@ function fixture(t: { after(fn: () => void): void }, config: unknown = {
   advisor: { model: "scripted/strong", thinking: "high" },
   orchestrator: { executor: { model: "scripted/cheap" } },
   verification: { commands: { ok: [process.execPath, "-e", "0"], bad: [process.execPath, "-e", "process.exit(2)"] } },
-}) {
+}, extra: { files?: Record<string, string>; trust?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-profiles-host-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const agentDir = join(root, "agent");
@@ -32,6 +32,8 @@ function fixture(t: { after(fn: () => void): void }, config: unknown = {
   mkdirSync(agentDir);
   mkdirSync(cwd);
   writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
+  for (const [name, content] of Object.entries(extra.files ?? {})) writeFileSync(join(cwd, name), content);
+  if (extra.trust) writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(cwd)]: true }));
   const log = join(root, "requests.jsonl");
   const run = (args: string[], env: Record<string, string> = {}) => {
     const result = spawnSync(process.execPath, [CLI, "--offline", "-e", PROVIDER, "--model", "scripted/main", ...args], {
@@ -116,6 +118,22 @@ test("delegate_executor runs an isolated executor outside Git and verifies with 
   assert.match(stdout, /Check ok .*passed/);
   assert.match(stdout, /Check bad .*FAILED/);
   assert.match(stdout, /Unknown check id "typo"/);
+  // An unknown id must say what this workspace allows and where to add checks.
+  assert.match(stdout, /This workspace allows: ok, bad/);
+  assert.match(stdout, /pi-profiles\.json/);
+});
+
+test("a trusted project needs no verification config: its own test script is detected (zero config)", (t) => {
+  const f = fixture(t, { orchestrator: { executor: { model: "scripted/cheap" } } }, {
+    trust: true,
+    files: { "package.json": JSON.stringify({ scripts: { test: `${process.execPath} -e "process.exit(0)"` } }) },
+  });
+  const { stdout } = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
+    // No verify list at all: the detected checks must run on their own.
+    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt" }),
+  });
+  assert.match(stdout, /Check test \(npm run test\): passed/);
+  assert.match(stdout, /verification: verified/);
 });
 
 test("profiles record a session marker and usage reaches the session (C9, Pi 1.7 path)", (t) => {
