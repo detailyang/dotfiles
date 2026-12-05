@@ -37,6 +37,14 @@ export interface ExecutorRecord {
   outcome?: string;
   /** The live session; kept after the run so its transcript stays readable. */
   session?: ExecutorSession;
+  /** The saved conversation, when persistence is on; addresses it across restarts. */
+  sessionFile?: string;
+  /** Stable id of the conversation; the numeric `id` is per process. */
+  sessionId?: string;
+  /** The record entry has been appended, so eviction loses nothing. */
+  recorded?: boolean;
+  /** Read back from an earlier session: never steered, stopped, or listed live. */
+  historical?: boolean;
   readonly controller: AbortController;
 }
 
@@ -112,6 +120,31 @@ export class ExecutorRegistry {
 
   stopAll(): void {
     for (const record of this.active()) record.controller.abort();
+  }
+
+  /** Drop a finished record and its in-memory session; the entry and file remain. */
+  evict(id: number): boolean {
+    const record = this.records.get(id);
+    if (!record || isActive(record)) return false;
+    record.session?.dispose();
+    this.records.delete(id);
+    this.changed();
+    return true;
+  }
+
+  /**
+   * Evict finished records older than `maxAgeMs` whose entry is written, or
+   * that never started a session (a queued run that was cancelled leaves no
+   * entry). Active records, and ones whose entry is not yet written, stay.
+   */
+  evictFinished(maxAgeMs: number, now = Date.now(), keep?: (record: ExecutorRecord) => boolean): number[] {
+    const evicted: number[] = [];
+    for (const record of this.list()) {
+      if (isActive(record) || (record.sessionId && !record.recorded) || record.endedAt === undefined || now - record.endedAt < maxAgeMs) continue;
+      if (keep?.(record)) continue;
+      if (this.evict(record.id)) evicted.push(record.id);
+    }
+    return evicted;
   }
 
   dispose(): void {

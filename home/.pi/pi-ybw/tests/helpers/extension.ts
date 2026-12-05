@@ -10,6 +10,7 @@ export function createExtensionHarness(factory: ExtensionFactory) {
   const sent: any[] = [];
   const notices: string[] = [];
   let branch = entries;
+  let activeTools: string[] = [];
   const ctx: any = {
     cwd: "/offline", mode: "print", hasUI: true, model: undefined,
     isIdle: () => true, hasPendingMessages: () => false, isProjectTrusted: () => false,
@@ -33,6 +34,10 @@ export function createExtensionHarness(factory: ExtensionFactory) {
     registerMessageRenderer: (name: string, renderer: any) => renderers.set(name, renderer),
     registerEntryRenderer: (name: string, renderer: any) => entryRenderers.set(name, renderer),
     getThinkingLevel: () => "off",
+    getAllTools: () => [...tools.values()],
+    getActiveTools: () => activeTools,
+    setActiveTools: (names: string[]) => { activeTools = names; },
+    appendUsage: () => {},
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
     sendMessage: (message: any, options: any) => sent.push({ message, options }),
     sendUserMessage: (message: any, options: any) => sent.push({ message, options }),

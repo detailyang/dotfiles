@@ -20,7 +20,7 @@ its recorded model.
 | Input | Effect |
 | --- | --- |
 | `/profile` | Show the profile, models, limits, and checks. |
-| `/executors` | Pick any executor from this session and open its conversation. |
+| `/executors` | Open an executor's conversation: this session's, or an earlier one read-only. |
 
 ## pi-advisor
 
@@ -136,6 +136,36 @@ A background executor's result arrives as one message when the coordinator's
 turn ends, so several that finish together arrive as one. In `-p` and JSON mode
 the result is handed to one more turn before Pi exits.
 
+### Saved conversations
+
+As in pi-subagents, each executor's conversation is saved as a Pi session file
+in the coordinator's session directory, its header naming the coordinator's
+session as its parent. The result names it once:
+
+```
+transcript: ~/.pi/agent/sessions-orchestrator/2026-…_01a2….jsonl
+resume handle: 01a2…
+```
+
+When an executor finishes, a `pi-orchestrator:record` entry in the coordinator's
+session keeps its label, outcome, the first 8 KB of its report, and the session
+file. Ten minutes after it finishes the live record is dropped; the entry and
+the file stay. So after a restart, `-c`, or `/resume`, `/executors` lists:
+
+- **This session**: live executors, steerable while they run.
+- **Earlier**: recorded ones, opened read-only from their session file. If
+  persistence was off or the file is gone, it shows the outcome and report.
+
+`delegate_executor` with `resume: "<handle or unique prefix>"` continues an
+earlier executor with its whole conversation; `task` is the follow-up. A
+conversation another coordinator session owns (after `/fork`) is forked rather
+than appended to. Each resumed run has its own turn and time limits and records
+a new entry. Session files are never deleted for you.
+
+Set `orchestrator.executor.persistSession` to `false` to keep executors in
+memory, as before: nothing is saved, and only the entry's outcome and report
+survive.
+
 ## Configuration
 
 `~/.pi/agent/pi-profiles.json`. Models use the names from `pi --list-models`, so
@@ -154,7 +184,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
 
 Other keys and their defaults: `advisor.maxOutputTokens` (16384), `timeoutMs`
 (600000), `contextChars` (24000); `coordinator.allowedTools`; `executor.timeoutMs`
-(600000); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
+(600000), `executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
 and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
 values fall back to the default with a warning at startup.
 

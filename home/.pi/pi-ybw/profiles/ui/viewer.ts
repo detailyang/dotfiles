@@ -98,8 +98,8 @@ export class ExecutorViewer implements Component, Focusable {
       this.close();
       return;
     }
-    if (matchesKey(data, "enter") && this.names.steer && this.record.phase === "running") this.openComposer();
-    else if (matchesKey(data, "x") && isActive(this.record)) {
+    if (matchesKey(data, "enter") && this.canSteer()) this.openComposer();
+    else if (matchesKey(data, "x") && this.canStop()) {
       if (armed) {
         this.registry.stop(this.record.id);
         this.notice = "stopping…";
@@ -112,6 +112,15 @@ export class ExecutorViewer implements Component, Focusable {
       }
     } else this.scrollKey(data);
     this.tui.requestRender();
+  }
+
+  /** A conversation read back from an earlier session is read-only. */
+  private canSteer(): boolean {
+    return this.names.steer && !this.record.historical && this.record.phase === "running";
+  }
+
+  private canStop(): boolean {
+    return !this.record.historical && isActive(this.record);
   }
 
   private scrollKey(data: string): void {
@@ -248,7 +257,7 @@ export class ExecutorViewer implements Component, Focusable {
     const record = this.record;
 
     const header = `${statusIcon(record, paint)} ${paint.bold(record.label)} ${paint.fg("dim", `· ${stats(record)}`)}`;
-    const meta = paint.fg("dim", `  ↳ ${record.model}${record.thinking ? ` · ${record.thinking}` : ""}${record.outcome ? ` · ${record.outcome}` : ""}`);
+    const meta = paint.fg("dim", `  ↳ ${record.model}${record.thinking ? ` · ${record.thinking}` : ""}${record.outcome ? ` · ${record.outcome}` : ""}${record.historical ? " · earlier session, read-only" : ""}`);
 
     const body = this.contentLines(inner);
     const height = this.height();
@@ -261,8 +270,8 @@ export class ExecutorViewer implements Component, Focusable {
     while (visible.length < height) visible.push("");
 
     const keys: string[] = [];
-    if (this.names.steer && record.phase === "running") keys.push("enter steer");
-    if (isActive(record)) keys.push(this.stopArmed ? paint.fg("warning", "x again to stop") : "x stop");
+    if (this.canSteer()) keys.push("enter steer");
+    if (this.canStop()) keys.push(this.stopArmed ? paint.fg("warning", "x again to stop") : "x stop");
     keys.push("ctrl+o expand", "↑↓ scroll", "esc close");
     const more = this.follow ? "" : `  ${paint.fg("accent", `↓ ${max - this.scroll} more`)}`;
     const footer = this.notice ? paint.fg("accent", this.notice) : `${paint.fg("dim", keys.join(" · "))}${more}`;

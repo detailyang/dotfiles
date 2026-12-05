@@ -30,7 +30,7 @@ export interface ProfilesConfig {
   };
   orchestrator: {
     coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[] };
-    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; maxParallel: number };
+    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; maxParallel: number; persistSession: boolean };
   };
   verification: {
     gitContext: "off" | "auto";
@@ -47,7 +47,7 @@ export function defaultConfig(): ProfilesConfig {
     },
     orchestrator: {
       coordinator: { allowedTools: ["read", "grep", "find", "ls"] },
-      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, maxParallel: 4 },
+      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
   };
@@ -92,6 +92,14 @@ class Reader {
     if (value === undefined) return fallback;
     if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
     this.warn(`${path}${key} must be an integer from ${min} to ${max}`);
+    return fallback;
+  }
+
+  bool(raw: Record<string, unknown>, key: string, path: string, fallback: boolean): boolean {
+    const value = raw[key];
+    if (value === undefined) return fallback;
+    if (typeof value === "boolean") return value;
+    this.warn(`${path}${key} must be true or false`);
     return fallback;
   }
 
@@ -175,6 +183,7 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 500);
   e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
   e.maxParallel = read.int(executor, "maxParallel", "orchestrator.executor.", e.maxParallel, 1, 16);
+  e.persistSession = read.bool(executor, "persistSession", "orchestrator.executor.", e.persistSession);
 
   const verification = read.section(raw, "verification", "");
   const v = config.verification;

@@ -189,6 +189,36 @@ test("profiles record a session marker and usage reaches the session (C9, Pi 1.7
   assert.equal(usageEntries.length + (toolResult?.usage ? 1 : 0), 1);
 });
 
+test("an executor's conversation is saved, recorded, and resumable from a later process", (t) => {
+  const f = fixture(t);
+  const sessions = join(f.root, "sessions");
+  const first = f.run(["-e", ORCHESTRATOR, "--session-dir", sessions, "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ label: "Make file", task: "create made.txt" }),
+  });
+  const file = /transcript: (\S+)/.exec(first.stdout)?.[1];
+  const handle = /resume handle: (\S+)/.exec(first.stdout)?.[1];
+  assert.ok(file && handle, first.stdout);
+  const saved = readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(saved[0].type, "session");
+  assert.match(saved[0].parentSession, /sessions\//, "the executor nests under the coordinator's session");
+  assert.ok(saved.some((entry) => entry.message?.role === "toolResult"), "the executor's tool calls are in its file");
+  const coordinator = readdirSync(sessions).map((name) => join(sessions, name)).find((path) => path !== file)!;
+  const records = readFileSync(coordinator, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    .filter((entry) => entry.type === "custom" && entry.customType === "pi-orchestrator:record");
+  assert.equal(records.length, 1);
+  assert.equal(records[0].data.sessionId, handle);
+  assert.equal(records[0].data.sessionFile, file);
+
+  // A new process continues the coordinator session and resumes the executor from its entry.
+  const second = f.run(["-e", ORCHESTRATOR, "--session-dir", sessions, "-c", "-p", "again"], {
+    PI_SCRIPTED_PROMPT: "again", PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ resume: handle!.slice(0, 12), task: "now verify it" }),
+  });
+  assert.match(second.stdout, new RegExp(`resumed: ${handle}`));
+  const executor = second.requests.filter((request) => request.model === "cheap");
+  assert.ok(executor[0]!.roles.length > 2, "the resumed executor sees its earlier conversation");
+  assert.match(executor[0]!.last, /now verify it/);
+});
+
 test("the launcher argv works with the real CLI parser for each mode (C2, C7)", (t) => {
   const f = fixture(t, { orchestrator: { coordinator: { defaultModel: "scripted/main" } } });
   const args = buildArgs("orchestrator", ["--mode", "json", "-p", "hi"], { dir: f.agentDir })

@@ -59,7 +59,15 @@ export default function scriptedProvider(pi: ExtensionAPI): void {
         })}\n`);
       }
       const nonSystem = messages.filter((message) => message.role !== "system");
-      const toolResults = nonSystem.filter((message) => message.role === "toolResult");
+      // The main model scripts each prompt afresh: a continued session (`-c`)
+      // must not count the tool results of earlier prompts. Only the first
+      // user message of the current run counts as the prompt (the CLI's `-p`
+      // text); later ones, such as delivered background results, do not.
+      // Executors and a resumed executor count their whole conversation.
+      const prompt = process.env.PI_SCRIPTED_PROMPT;
+      const start = prompt ? nonSystem.map((message) => (message.role === "user" ? text(message.content) : "")).lastIndexOf(prompt) : -1;
+      const scope = target.id === "main" && start >= 0 ? nonSystem.slice(start) : nonSystem;
+      const toolResults = scope.filter((message) => message.role === "toolResult");
       const content: AssistantMessage["content"] = [];
       let stopReason: AssistantMessage["stopReason"] = "stop";
       const call = (name: string, args: Record<string, string>) => {

@@ -5,6 +5,7 @@
  *
  * Loaded only by the `pi-orchestrator` launcher with `-e`; plain `pi` never sees it.
  */
+import { existsSync } from "node:fs";
 import { relative } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
@@ -12,12 +13,15 @@ import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { resolveCheckCommands, type CheckCommand } from "./core/config.ts";
 import { runSessionExecutor, type ExecutorRun, type SessionFactory } from "./core/executor-runtime.ts";
-import { piSessionFactory } from "./core/executor-session.ts";
+import { piSessionFactory, savedConversation } from "./core/executor-session.ts";
+import {
+  cap, findRecordEntry, readRecordEntries, RECORD_ENTRY_TYPE, REPORT_CAP, TASK_CAP, type ExecutorRecordEntry,
+} from "./core/record-entry.ts";
 import { formatThinking, resolveRole } from "./core/model.ts";
 import { setupProfile, usageLine } from "./core/host.ts";
 import { checkPassed, gitContext, runCheck, type CheckResult } from "./core/verifier.ts";
 import { WorkspaceGate, type Overlap } from "./core/workspace-gate.ts";
-import { ExecutorRegistry, type ExecutorRecord } from "./core/executor-registry.ts";
+import { ExecutorRegistry, isActive, type ExecutorRecord } from "./core/executor-registry.ts";
 import { Outbox } from "./core/outbox.ts";
 import { activity, formatMs, spinner, stats, type Paint } from "./ui/format.ts";
 import { FleetView } from "./ui/fleet.ts";
@@ -27,6 +31,9 @@ import { ExecutorWidget } from "./ui/widget.ts";
 export const DELEGATE = "delegate_executor";
 export const ORCHESTRATOR_SECTION = "pi_orchestrator_profile";
 export const RESULT_MESSAGE = "pi-orchestrator-result";
+/** A finished live record is dropped this long after it ends, as pi-subagents does. */
+export const EVICT_AFTER_MS = 10 * 60_000;
+const EVICT_TICK_MS = 60_000;
 
 export interface ExecutionResult {
   status: ExecutorRun["status"] | "failed";
@@ -155,7 +162,12 @@ export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): stri
   return lines;
 }
 
-export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDir?: string; sessions?: (ctx: ExtensionContext) => SessionFactory } = {}): void {
+export default function orchestratorProfile(pi: ExtensionAPI, options: {
+  agentDir?: string;
+  sessions?: (ctx: ExtensionContext) => SessionFactory;
+  /** Tests open saved conversations without real files. */
+  openSaved?: (file: string) => ExecutorRecord["session"];
+} = {}): void {
   const host = setupProfile(pi, "orchestrator", {
     agentDir: options.agentDir,
     describe: (ctx) => {
@@ -182,6 +194,24 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
   const checkCache = new Map<string, { version: number; result: CheckResult }>();
   let commandsCache: { cwd: string; trusted: boolean; commands: Record<string, CheckCommand> } | undefined;
   let coordinatorBusy = false;
+  /** Finished executors recorded on this branch, latest per conversation. */
+  let history: ExecutorRecordEntry[] = [];
+  let evictTimer: ReturnType<typeof setInterval> | undefined;
+
+  function rehydrate(ctx: ExtensionContext): void {
+    history = readRecordEntries(ctx.sessionManager.getBranch() as readonly unknown[]);
+  }
+
+  function evict(): void {
+    // The viewer may be showing an executor; keep it until it closes.
+    registry.evictFinished(EVICT_AFTER_MS, Date.now(), (record) => record.id === fleet.state.viewing);
+  }
+
+  function startEviction(): void {
+    if (evictTimer) return;
+    evictTimer = setInterval(evict, EVICT_TICK_MS);
+    evictTimer.unref?.();
+  }
   const outbox = new Outbox<CardDetails>(
     (message) => pi.sendMessage({ customType: RESULT_MESSAGE, display: true, content: message.content, details: { executors: message.details } },
       { deliverAs: "steer", triggerTurn: true }),
@@ -198,7 +228,11 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
 
   async function openViewer(id: number): Promise<void> {
     const record = registry.get(id);
-    if (!record || !ui) return;
+    if (record) await showViewer(record);
+  }
+
+  async function showViewer(record: ExecutorRecord): Promise<void> {
+    if (!ui) return;
     await ui.custom<void>((tui, theme, keys, done) =>
       new ExecutorViewer(tui, registry, record, theme as Paint, keys as never, viewerCwd, () => done()), {
       overlay: true,
@@ -231,9 +265,16 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
   pi.on("session_start", (_event, ctx) => {
     enforceLoadout();
     attach(ctx);
+    rehydrate(ctx);
+    startEviction();
   });
-  pi.on("session_tree", () => enforceLoadout());
+  pi.on("session_tree", (_event, ctx) => {
+    enforceLoadout();
+    rehydrate(ctx);
+  });
   pi.on("session_shutdown", () => {
+    if (evictTimer) clearInterval(evictTimer);
+    evictTimer = undefined;
     outbox.dispose();
     registry.dispose();
     widget.dispose();
@@ -317,19 +358,70 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     return new Text(lines.join("\n"), 0, 0);
   });
 
+  /**
+   * An earlier executor as a read-only record, from its saved conversation.
+   * Without one, the reason the transcript cannot be shown.
+   */
+  function historicalRecord(entry: ExecutorRecordEntry): ExecutorRecord | string {
+    if (!entry.sessionFile) return "its session was not persisted (orchestrator.executor.persistSession was off)";
+    if (!existsSync(entry.sessionFile) && !options.openSaved) return `the transcript file is gone: ${entry.sessionFile}`;
+    let session: ExecutorRecord["session"];
+    try {
+      session = options.openSaved ? options.openSaved(entry.sessionFile) : savedConversation(entry.sessionFile);
+    } catch (error) {
+      return `the transcript could not be read: ${(error as Error).message}`;
+    }
+    if (!session) return `the transcript file is gone: ${entry.sessionFile}`;
+    return {
+      id: 0, label: entry.label, task: entry.task, model: entry.model, thinking: entry.thinking, background: false,
+      phase: entry.status === "cancelled" ? "stopped" : entry.status === "completed" && entry.verification !== "failed" ? "done" : "failed",
+      queuedAt: entry.startedAt, startedAt: entry.startedAt, endedAt: entry.endedAt ?? entry.startedAt,
+      turns: entry.turns, maxTurns: config.orchestrator.executor.maxTurns, toolCalls: entry.toolCalls, tokens: entry.tokens,
+      touchedFiles: entry.files?.length ?? 0, activeTools: new Map(), responseText: "", outcome: entry.outcome,
+      session, sessionFile: entry.sessionFile, sessionId: entry.sessionId, recorded: true, historical: true,
+      controller: new AbortController(),
+    };
+  }
+
+  /** Live records first, then earlier ones the registry no longer holds. */
+  function executorChoices(): Array<{ text: string; live?: ExecutorRecord; earlier?: ExecutorRecordEntry }> {
+    const live = registry.list().filter((record) => record.session).reverse();
+    const liveIds = new Set(live.map((record) => record.sessionId).filter(Boolean));
+    const earlier = history.filter((entry) => !liveIds.has(entry.sessionId)).reverse();
+    return [
+      ...live.map((record) => ({ text: `This session · ${record.label} — ${record.outcome ?? record.phase}`, live: record })),
+      ...earlier.map((entry) => ({
+        text: `Earlier · ${entry.label} — ${entry.outcome ?? entry.status} · ${entry.sessionId.slice(0, 8)}`, earlier: entry,
+      })),
+    ];
+  }
+
   pi.registerCommand("executors", {
-    description: "Open an executor's live conversation: steer it, stop it, or read its result",
+    description: "Open an executor's conversation: this session's live ones, or earlier ones read-only",
     handler: async (_args, ctx) => {
       attach(ctx);
-      const records = registry.list().filter((record) => record.session);
-      if (records.length === 0) {
+      rehydrate(ctx);
+      const choices = executorChoices();
+      if (choices.length === 0) {
         ctx.ui.notify("No executors in this session yet.", "info");
         return;
       }
-      const choices = [...records].reverse().map((record) => `${record.label} — ${record.outcome ?? record.phase}`);
-      const choice = await ctx.ui.select("Executors", choices);
-      const picked = choice === undefined ? undefined : [...records].reverse()[choices.indexOf(choice)];
-      if (picked) await fleet.view(picked.id);
+      const choice = await ctx.ui.select("Executors", choices.map((item) => item.text));
+      const picked = choices.find((item) => item.text === choice);
+      if (picked?.live) await fleet.view(picked.live.id);
+      else if (picked?.earlier) {
+        const record = historicalRecord(picked.earlier);
+        if (typeof record !== "string") {
+          await showViewer(record);
+          return;
+        }
+        const entry = picked.earlier;
+        ctx.ui.notify([
+          `${entry.label} — ${entry.outcome ?? entry.status}`,
+          `The transcript is not available: ${record}.`,
+          ...(entry.report ? ["", entry.report] : []),
+        ].join("\n"), "info");
+      }
     },
   });
 
@@ -338,9 +430,30 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     ({ content: [{ type: "text" as const, text: body }], details, ...extra });
 
   /** Run one delegation to completion: queue, executor, checks, result. */
+  /** Record a finished run in the coordinator's session; once per run, only if it started a session. */
+  function appendRecord(record: ExecutorRecord, run: ExecutorRun, result: ExecutionResult | undefined, files: string[]): void {
+    if (!record.sessionId || record.recorded) return;
+    const entry: ExecutorRecordEntry = {
+      sessionId: record.sessionId, label: record.label, task: cap(record.task, TASK_CAP),
+      status: result?.status ?? run.status, ...(result ? { verification: result.verificationState } : {}),
+      outcome: record.outcome, startedAt: record.startedAt ?? record.queuedAt, endedAt: record.endedAt,
+      turns: run.turns, toolCalls: run.toolCalls, tokens: record.tokens, model: record.model, thinking: record.thinking,
+      ...(record.sessionFile ? { sessionFile: record.sessionFile } : {}),
+      report: cap(run.summary, REPORT_CAP), files,
+    };
+    try {
+      pi.appendEntry(RECORD_ENTRY_TYPE, entry);
+    } catch {
+      // A session that went away mid-run; the live record still holds it.
+      return;
+    }
+    record.recorded = true;
+    history = [...history.filter((item) => item.sessionId !== entry.sessionId), entry];
+  }
+
   async function runDelegation(
     record: ExecutorRecord, params: { task: string; verify?: string[] }, ctx: ExtensionContext,
-    role: ReturnType<typeof resolveRole>,
+    role: ReturnType<typeof resolveRole>, resume?: ExecutorRecordEntry,
   ): Promise<ToolText> {
     const executor = config.orchestrator.executor;
     const signal = record.controller.signal;
@@ -348,7 +461,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     // No list means "run the checks this workspace declares": the zero-config path.
     const requested = params.verify?.length ? [...new Set(params.verify)] : Object.keys(commands);
     const unknownChecks = requested.filter((id) => !commands[id]);
-    const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})`;
+    const resumed = resume ? `, resumed: ${resume.sessionId}` : "";
+    const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})${resumed}`;
     const slot = await gate.executor(signal);
     if (!slot) {
       registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
@@ -363,7 +477,13 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
           sessions: (options.sessions ?? piSessionFactory)(ctx),
           role, cwd: ctx.cwd, systemPrompt: EXECUTOR_SYSTEM, task: params.task,
           maxTurns: executor.maxTurns, timeoutMs: executor.timeoutMs, signal,
-          onSession: (session) => { record.session = session; registry.changed(); },
+          persistSession: executor.persistSession, resumeSessionFile: resume?.sessionFile,
+          onSession: (session) => {
+            record.session = session;
+            record.sessionFile = session.sessionFile;
+            record.sessionId = session.sessionId ?? `memory-${process.pid}-${record.id}-${record.queuedAt}`;
+            registry.changed();
+          },
           onEvent: (event) => registry.track(record, event),
           onProgress: (p) => registry.update(record, { turns: p.turns, toolCalls: p.toolCalls, touchedFiles: p.touchedFiles }),
         });
@@ -424,18 +544,50 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       registry.update(record, { phase: result.status === "cancelled" ? "stopped" : failed ? "failed" : "done", outcome: outcomeLine(result) });
       const usage = host.settle(run.ledger, "executor", role.ref);
       const spent = usageLine(run.ledger);
+      const files = run.touchedFiles.map((file) => relative(ctx.cwd, file) || file);
+      appendRecord(record, run, result, files);
       const details = cardDetails(record, {
         checks: checks.map((check) => ({ id: check.id, passed: checkPassed(check) })),
-        files: run.touchedFiles.map((file) => relative(ctx.cwd, file) || file),
-        report: run.summary,
+        files, report: run.summary,
       });
-      return text(`${header}${spent ? `, ${spent}` : ""}\n${renderResult(result, ctx.cwd)}`, { ...details, result, model: role.ref }, usage ? { usage } : {});
+      const transcript = transcriptLine(record);
+      return text(`${header}${spent ? `, ${spent}` : ""}\n${transcript}${renderResult(result, ctx.cwd)}`,
+        { ...details, result, model: role.ref, sessionId: record.sessionId, sessionFile: record.sessionFile }, usage ? { usage } : {});
     } catch (error) {
       const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
       const message = error instanceof Error ? error.message : String(error);
       registry.update(record, { phase: "failed", outcome: `error: ${message}` });
+      if (run) appendRecord(record, run, undefined, run.touchedFiles.map((file) => relative(ctx.cwd, file) || file));
       return text(`${header} failed: ${message}`, cardDetails(record, { report: message }), { isError: true, ...(usage ? { usage } : {}) });
     }
+  }
+
+  /** Named once in the result, not on every redraw. */
+  function transcriptLine(record: ExecutorRecord): string {
+    if (record.sessionFile) return `transcript: ${record.sessionFile}\nresume handle: ${record.sessionId}\n`;
+    return "";
+  }
+
+  /** Resolve `resume` to a saved conversation, or the reason it cannot be continued. */
+  function resumeTarget(handle: string, ctx: ExtensionContext): ExecutorRecordEntry | string {
+    rehydrate(ctx);
+    const live = registry.list().filter((record) => record.sessionId);
+    const busy = live.find((record) => isActive(record) && (record.sessionId === handle.trim() || record.sessionId!.startsWith(handle.trim())));
+    if (busy) return `Executor "${busy.label}" (${busy.sessionId}) is still running; wait for its result before resuming it.`;
+    const found = findRecordEntry(history, handle);
+    if (!found) {
+      return `No earlier executor matches resume "${handle}". Use the resume handle from a result's \`resume handle:\` line, ` +
+        "or delegate a new task.";
+    }
+    if ("ambiguous" in found) return `resume "${handle}" matches several executors (${found.ambiguous.join(", ")}); give more of the id.`;
+    if (!found.sessionFile) {
+      return `Executor "${found.label}" cannot be resumed: its session was not persisted (orchestrator.executor.persistSession was off). ` +
+        "Delegate a new task with the context it needs.";
+    }
+    if (!existsSync(found.sessionFile)) {
+      return `Executor "${found.label}" cannot be resumed: its transcript file is gone (${found.sessionFile}). Delegate a new task instead.`;
+    }
+    return found;
   }
 
   pi.registerTool({
@@ -452,6 +604,9 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       task: Type.String({ description: "Self-contained instructions: goal, files, exact change, constraints, and acceptance criteria." }),
       verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor." })),
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
+      resume: Type.Optional(Type.String({
+        description: "Continue an earlier executor's conversation: its `resume handle:` id (or a unique prefix). `task` is then the follow-up instruction.",
+      })),
     }),
 
     // The tool draws its own frame, so an empty card takes no rows at all:
@@ -483,7 +638,13 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         return text(`Executor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
       }
       attach(ctx);
-      const label = params.label?.trim() || params.task.trim().split("\n")[0]!.slice(0, 60);
+      let resume: ExecutorRecordEntry | undefined;
+      if (params.resume?.trim()) {
+        const target = resumeTarget(params.resume, ctx);
+        if (typeof target === "string") return text(target, { error: target }, { isError: true });
+        resume = target;
+      }
+      const label = params.label?.trim() || (resume ? resume.label : params.task.trim().split("\n")[0]!.slice(0, 60));
       const record = registry.create({
         label, task: params.task, model: role.ref, thinking: formatThinking(role),
         background: params.background === true, maxTurns: executor.maxTurns,
@@ -492,14 +653,15 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       if (!record.background) {
         // Escape on the coordinator stops this executor; FleetView's viewer stops it alone.
         const onAbort = () => record.controller.abort();
-        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
         const stream = () => onUpdate?.(text(`${record.toolCalls} tool uses…`, cardDetails(record)));
         const ticker = setInterval(stream, 80);
         ticker.unref?.();
         const unsubscribe = registry.subscribe(stream);
         stream();
         try {
-          return await runDelegation(record, params, ctx, role);
+          return await runDelegation(record, params, ctx, role, resume);
         } finally {
           clearInterval(ticker);
           unsubscribe();
@@ -507,7 +669,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         }
       }
 
-      const job = runDelegation(record, params, ctx, role).then((result) => {
+      const job = runDelegation(record, params, ctx, role, resume).then((result) => {
         const body = result.content.map((part) => part.text).join("\n");
         outbox.add(`Background executor #${record.id} (${label}) finished.\n${body}`, cardDetails(record, {
           ...(result.details as Partial<CardDetails>),

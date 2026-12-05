@@ -74,6 +74,9 @@ export interface SessionFactory {
 /** The part of Pi's AgentSession an executor run uses. */
 export interface ExecutorSession {
   readonly messages: readonly AgentMessage[];
+  /** Where the conversation is saved; absent for an in-memory session. */
+  readonly sessionFile?: string;
+  readonly sessionId?: string;
   subscribe(listener: (event: AgentSessionEvent) => void): () => void;
   prompt(text: string): Promise<void>;
   steer(text: string): Promise<unknown>;
@@ -86,6 +89,10 @@ export interface SessionRequest {
   role: ResolvedRole;
   systemPrompt: string;
   tools: string[];
+  /** Write the conversation to a session file, so it outlives this process. */
+  persistSession?: boolean;
+  /** Continue this saved conversation instead of starting a new one. */
+  resumeSessionFile?: string;
 }
 
 export interface SessionExecutorRequest {
@@ -100,6 +107,8 @@ export interface SessionExecutorRequest {
   timeoutMs: number;
   signal?: AbortSignal;
   tools?: string[];
+  persistSession?: boolean;
+  resumeSessionFile?: string;
   onProgress?: (progress: ExecutorProgress) => void;
   /** Receives the live session once, before the task is sent: the UI reads and steers it. */
   onSession?: (session: ExecutorSession) => void;
@@ -133,6 +142,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   const limit = deadline(request.timeoutMs, request.signal);
   const session = await request.sessions.create({
     cwd: request.cwd, role: request.role, systemPrompt: request.systemPrompt, tools: request.tools ?? ["read", "bash", "edit", "write"],
+    persistSession: request.persistSession, resumeSessionFile: request.resumeSessionFile,
   });
   const progress = () => request.onProgress?.({ turns, toolCalls, last, touchedFiles: touched.size });
   const unsubscribe = session.subscribe((event) => {

@@ -65,6 +65,12 @@ test("config keeps valid fields, warns on invalid ones, and only takes argv arra
   assert.deepEqual(config.verification.commands, { test: { argv: ["npm", "test"] }, typecheck: { argv: ["npx", "tsc"], timeoutMs: 5_000 } });
   assert.equal(warnings.length, 3, warnings.join("\n"));
   assert.match(parseConfig({ budget: { maxDelegationsPerTurn: 4 } }).warnings.join("\n"), /budget is no longer used/);
+  assert.equal(config.orchestrator.executor.persistSession, true, "executors persist by default");
+  const off = parseConfig({ orchestrator: { executor: { persistSession: false } } });
+  assert.equal(off.config.orchestrator.executor.persistSession, false);
+  const bad = parseConfig({ orchestrator: { executor: { persistSession: "yes" } } });
+  assert.equal(bad.config.orchestrator.executor.persistSession, true);
+  assert.match(bad.warnings.join("\n"), /persistSession must be true or false/);
 });
 
 test("project checks only merge into the user's checks when the project is trusted", (t) => {
