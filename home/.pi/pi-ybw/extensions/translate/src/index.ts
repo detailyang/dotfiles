@@ -3,7 +3,7 @@
  * - src/llm.ts      — model resolution, LLM calls, session-fork tracking
  * - src/grammar.ts  — the "✏ Writing check" widget
  * - src/translate.ts — bilingual translation cards (alt+t, /t, auto)
- * - src/settings.ts — /lang command, settings menu, status bar, warnings
+ * - src/settings.ts — /lang command, settings menu, warnings
  */
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'

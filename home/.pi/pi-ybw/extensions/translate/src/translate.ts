@@ -25,7 +25,6 @@ import {
 } from './core.ts'
 import type { ForkContext, ResolvedModel } from './llm.ts'
 import { resolveModel, runLlm } from './llm.ts'
-import { STATUS_KEY, updateStatus } from './settings.ts'
 
 const ENTRY_TYPE = 'lang-translation'
 
@@ -164,7 +163,6 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
       return
     }
 
-    ctx.ui.setStatus(STATUS_KEY, '🌐 translating…')
     try {
       const clipped = source.slice(0, MAX_TRANSLATE_CHARS)
 
@@ -207,8 +205,6 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
     } catch (err) {
       const detail = err instanceof Error && err.message ? `: ${err.message}` : ''
       notify(`Translation failed${detail}`)
-    } finally {
-      updateStatus(ctx, cfg)
     }
   }
 

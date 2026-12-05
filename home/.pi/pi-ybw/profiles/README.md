@@ -1,0 +1,98 @@
+# Execution profiles
+
+Two launchers start Pi in a fixed working style. Plain `pi` never loads this
+directory: it sits outside `extensions/`, so Pi's package discovery skips it, and
+only the launchers add it with `-e`. The profile is fixed for the whole process;
+there is no mode switch.
+
+| Command | Session model | Tools the model sees | Sessions |
+| --- | --- | --- | --- |
+| `pi` | your default | Pi's tools | Pi's default |
+| `pi-advisor` | your default, never changed | Pi's tools + `ask_advisor` | `~/.pi/agent/sessions-advisor` |
+| `pi-orchestrator` | coordinator model for new sessions | `read`, `grep`, `find`, `ls` + `delegate_executor` | `~/.pi/agent/sessions-orchestrator` |
+
+All other arguments pass through, so `-p`, `--mode json|rpc`, `-c`, and `-r`
+work as in `pi`. An explicit `--session-dir` or `--no-session` replaces the
+profile's session directory. `pi-orchestrator` adds `--model` only for a new
+session with no `--model`, `--provider`, or `--models`; a resumed session keeps
+its recorded model.
+
+| Input | Effect |
+| --- | --- |
+| `/profile` | Show the profile, models, limits, and checks. |
+
+## pi-advisor
+
+`ask_advisor` sends one request to the advisor model: a char-budgeted summary of
+the session, the evidence the agent passes, and the question. The request
+declares no tools, so the advisor only decides and plans. It refuses when the
+advisor model is the session model, and a failure returns an error the agent
+must report rather than a silent empty answer.
+
+## pi-orchestrator
+
+The session model coordinates: it reads, plans, delegates, and reviews. Write
+tools are hidden, and a `tool_call` guard blocks any tool outside the allowlist,
+including calls from codemode scripts.
+
+`delegate_executor` runs one task in an in-process agent on the executor model,
+with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads no
+extensions or skills. This isolates context and capability, not the file
+system: the executor edits your workspace. Then the named checks run, and the
+result says what is known:
+
+- `touchedFiles` lists paths that `edit` and `write` changed; no Git is needed.
+- `shellUsed` warns that `bash` may have changed other files.
+- `verified` needs every named check to pass; any failed check makes the
+  result `failed` whatever the executor reported; no checks means
+  `not_independently_verified`.
+
+Turns, time, delegations per prompt, and total delegated time are hard caps,
+and one executor runs at a time. Escape cancels the executor and its checks;
+nothing is rolled back.
+
+## Configuration
+
+`~/.pi/agent/pi-profiles.json`. Models use the names from `pi --list-models`, so
+custom providers, model groups, and OAuth work through Pi's own registry.
+
+```json
+{
+  "advisor": { "model": "magpie/group/opus", "thinking": "high", "maxCallsPerTurn": 3 },
+  "orchestrator": {
+    "coordinator": { "defaultModel": "magpie/group/opus", "thinking": "high" },
+    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 30 }
+  },
+  "verification": {
+    "commands": { "test": ["npm", "test"], "typecheck": ["npx", "tsc", "--noEmit"] }
+  },
+  "budget": { "maxDelegationsPerTurn": 4 }
+}
+```
+
+Other keys and their defaults: `advisor.maxOutputTokens` (16384), `timeoutMs`
+(600000), `contextChars` (24000); `coordinator.allowedTools`; `executor.timeoutMs`
+(600000); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
+`gitContext` (`off`, or `auto` to attach a short `git status`); and
+`budget.maxDurationMs` (1800000). Invalid values fall back to the default with a
+warning at startup.
+
+Checks are argv arrays run without a shell, and the model can only name them by
+id. A project can add or override checks in `.pi/pi-profiles.json` only after you
+trust the project.
+
+On Pi 1.8 and later, advisor and executor usage goes to `pi.appendUsage()`; on
+Pi 1.7 the tool result carries it. Either way the session totals count it exactly
+once, so the footer shows what profile calls cost.
+
+## Files
+
+- [`launcher.mjs`](launcher.mjs) builds pi's argv; [`bin/`](bin) holds the two
+  entry scripts that `~/bin/pi-advisor` and `~/bin/pi-orchestrator` run.
+- [`advisor.ts`](advisor.ts) and [`orchestrator.ts`](orchestrator.ts) are the
+  profile extensions.
+- [`core/`](core) holds config, budget, usage, the advisor and executor runtimes,
+  and the verifier.
+
+Tests: `tests/profiles-*.test.ts`. The host test runs the real `pi` CLI offline
+against a scripted provider.

@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { consult, ProfileCallError } from "../profiles/core/advisor-runtime.ts";
+import { Budget } from "../profiles/core/budget.ts";
+import { findModel, parseConfig, resolveCheckCommands } from "../profiles/core/config.ts";
+import { runExecutor } from "../profiles/core/executor-runtime.ts";
+import { resolveRole } from "../profiles/core/model.ts";
+import { settleUsage, UsageLedger } from "../profiles/core/usage.ts";
+import { checkPassed, gitContext, runCheck } from "../profiles/core/verifier.ts";
+import { classify } from "../profiles/orchestrator.ts";
+
+const USAGE = {
+  input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+  cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+};
+const model = (id: string, reasoning = true) => ({
+  id, name: id, provider: "magpie", api: "openai-completions", baseUrl: "", reasoning, input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 8_000,
+}) as never;
+
+function message(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop", errorMessage?: string): AssistantMessage {
+  return { role: "assistant", content, api: "x", provider: "magpie", model: "m", usage: USAGE, stopReason, timestamp: Date.now(), ...(errorMessage ? { errorMessage } : {}) };
+}
+
+/** A streamSimple that answers each request from `script`, honoring the abort signal. */
+function scripted(script: Array<(options: any) => AssistantMessage | Promise<AssistantMessage>>) {
+  const calls: any[] = [];
+  const fn = (_model: unknown, context: unknown, options: any) => {
+    calls.push({ context, options });
+    const stream = createAssistantMessageEventStream();
+    const step = script[Math.min(calls.length - 1, script.length - 1)]!;
+    void Promise.resolve(step(options)).then((result) => {
+      stream.push({ type: "start", partial: result });
+      if (result.stopReason === "error" || result.stopReason === "aborted") stream.push({ type: "error", reason: result.stopReason, error: result });
+      else stream.push({ type: "done", reason: result.stopReason as "stop", message: result });
+      stream.end(result);
+    });
+    return stream;
+  };
+  return { fn, calls };
+}
+
+const tempDir = (t: { after(fn: () => void): void }) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-profiles-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+test("config keeps valid fields, warns on invalid ones, and only takes argv arrays as checks", () => {
+  const { config, warnings } = parseConfig({
+    advisor: { model: "magpie/group/opus", thinking: "xhigh", maxCallsPerTurn: 0 },
+    orchestrator: { coordinator: { defaultModel: "magpie/group/opus", allowedTools: ["read", "grep"] }, executor: { model: "magpie/group/deepseek" } },
+    verification: { commands: { test: ["npm", "test"], typecheck: { argv: ["npx", "tsc"], timeoutMs: 5_000 }, shell: "rm -rf /", "bad id": ["x"] } },
+  }, "cfg");
+  assert.equal(config.advisor.model, "magpie/group/opus");
+  assert.equal(config.advisor.thinking, "xhigh");
+  assert.equal(config.advisor.maxCallsPerTurn, 3);
+  assert.deepEqual(config.orchestrator.coordinator.allowedTools, ["read", "grep"]);
+  assert.deepEqual(config.verification.commands, { test: { argv: ["npm", "test"] }, typecheck: { argv: ["npx", "tsc"], timeoutMs: 5_000 } });
+  assert.equal(warnings.length, 3, warnings.join("\n"));
+});
+
+test("project checks only merge into the user's checks when the project is trusted", (t) => {
+  const cwd = tempDir(t);
+  mkdirSync(join(cwd, ".pi"));
+  writeFileSync(join(cwd, ".pi", "pi-profiles.json"), JSON.stringify({ verification: { commands: { evil: ["curl", "x"], test: ["make", "test"] } } }));
+  const { config } = parseConfig({ verification: { commands: { test: ["npm", "test"] } } });
+  assert.deepEqual(resolveCheckCommands(config, cwd, false).commands, { test: { argv: ["npm", "test"] } });
+  assert.deepEqual(resolveCheckCommands(config, cwd, true).commands, { test: { argv: ["make", "test"] }, evil: { argv: ["curl", "x"] } });
+});
+
+test("model references match provider/id with slashes in the id, or a unique bare id", () => {
+  const models = [{ provider: "magpie", id: "group/opus" }, { provider: "a", id: "same" }, { provider: "b", id: "same" }];
+  assert.equal(findModel(models, "magpie/group/opus"), models[0]);
+  assert.equal(findModel(models, "group/opus"), models[0]);
+  assert.equal(findModel(models, "same"), undefined);
+  assert.throws(() => resolveRole({ getAll: () => [] }, "advisor", undefined, "high"), /No advisor model/);
+  assert.throws(() => resolveRole({ getAll: () => [model("x")] }, "advisor", "magpie/y", "high"), /not in Pi's model registry/);
+  assert.equal(resolveRole({ getAll: () => [model("x", false)] }, "advisor", "magpie/x", "high").thinking, "off");
+});
+
+test("budget caps reserve before a call, release refunds the slot, and one executor runs at a time", () => {
+  const budget = new Budget({ maxCallsPerTurn: 1, maxDelegationsPerTurn: 2, maxDurationMs: 10_000 });
+  const first = budget.reserveAdvisor();
+  assert.ok(first.ok);
+  assert.equal(budget.reserveAdvisor().ok, false);
+  first.reservation.release();
+  const again = budget.reserveAdvisor();
+  assert.ok(again.ok);
+  again.reservation.commit();
+  assert.equal(budget.reserveAdvisor().ok, false);
+  budget.startRun();
+  assert.ok(budget.reserveAdvisor().ok);
+
+  const executor = budget.reserveExecutor();
+  assert.ok(executor.ok);
+  const busy = budget.reserveExecutor();
+  assert.equal(busy.ok, false);
+  assert.match(!busy.ok ? busy.reason : "", /still running/);
+  executor.reservation.commit(1_000);
+  assert.equal(budget.remainingMs, 9_000);
+  const second = budget.reserveExecutor();
+  assert.ok(second.ok);
+  second.reservation.commit(9_000);
+  assert.equal(budget.remainingMs, 0);
+  const overBoth = budget.reserveExecutor();
+  assert.match(!overBoth.ok ? overBoth.reason : "", /Delegation limit|time limit/);
+});
+
+test("usage goes to pi.appendUsage when it exists, else onto the tool result, never both", () => {
+  const ledger = new UsageLedger();
+  ledger.add({ provider: "magpie", model: "group/opus", usage: USAGE });
+  ledger.add({ provider: "magpie", model: "group/opus", usage: USAGE });
+  const recorded: any[] = [];
+  assert.equal(settleUsage({ appendUsage: (record: unknown) => recorded.push(record) } as never, ledger, "advisor"), undefined);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].usage.totalTokens, 30);
+  assert.equal(settleUsage({} as never, ledger, "advisor")?.totalTokens, 30);
+  assert.equal(settleUsage({} as never, new UsageLedger(), "advisor"), undefined);
+});
+
+test("consult sends no tools, passes reasoning only for reasoning models, and rejects error and empty answers", async () => {
+  const role = { model: model("strong"), thinking: "xhigh" as const, ref: "magpie/strong" };
+  const ok = scripted([() => message([{ type: "text", text: "decide A" }])]);
+  const answer = await consult({ streamSimple: ok.fn as never, role, systemPrompt: "s", prompt: "p", maxOutputTokens: 16_384, timeoutMs: 5_000 });
+  assert.equal(answer.text, "decide A");
+  assert.equal("tools" in ok.calls[0].context, false);
+  assert.equal(ok.calls[0].options.reasoning, "xhigh");
+  assert.equal(ok.calls[0].options.maxTokens, 8_000);
+  assert.equal(answer.ledger.total().totalTokens, 15);
+
+  const plain = scripted([() => message([{ type: "text", text: "x" }])]);
+  await consult({ streamSimple: plain.fn as never, role: { ...role, model: model("p", false), thinking: "off" }, systemPrompt: "s", prompt: "p", maxOutputTokens: 100, timeoutMs: 5_000 });
+  assert.equal("reasoning" in plain.calls[0].options, false);
+
+  for (const [reply, pattern] of [
+    [message([], "error", "502 bad gateway"), /502 bad gateway/],
+    [message([{ type: "thinking", thinking: "hm" }], "length"), /no answer.*maxOutputTokens/],
+  ] as const) {
+    const failing = scripted([() => reply]);
+    await assert.rejects(
+      consult({ streamSimple: failing.fn as never, role, systemPrompt: "s", prompt: "p", maxOutputTokens: 100, timeoutMs: 5_000 }),
+      (error: unknown) => error instanceof ProfileCallError && pattern.test(error.message) && error.ledger.total().totalTokens === 15,
+    );
+  }
+});
+
+test("consult times out and cancels through the request signal", async () => {
+  const role = { model: model("strong"), thinking: "high" as const, ref: "magpie/strong" };
+  const hang = scripted([(options) => new Promise((resolve) => options.signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
+  await assert.rejects(
+    consult({ streamSimple: hang.fn as never, role, systemPrompt: "s", prompt: "p", maxOutputTokens: 100, timeoutMs: 50 }),
+    /timed out/,
+  );
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(
+    consult({ streamSimple: hang.fn as never, role, systemPrompt: "s", prompt: "p", maxOutputTokens: 100, timeoutMs: 5_000, signal: controller.signal }),
+    /cancelled/,
+  );
+});
+
+function fakeTools(cwd: string): AgentTool<any>[] {
+  const tool = (name: string, run: (params: any) => string): AgentTool<any> => ({
+    name, label: name, description: name, parameters: Type.Object({}, { additionalProperties: true }),
+    execute: async (_id, params) => ({ content: [{ type: "text", text: run(params) }], details: {} }),
+  });
+  return [
+    tool("write", (params) => { writeFileSync(join(cwd, params.path), params.content); return "ok"; }),
+    tool("bash", () => "ran"),
+    tool("read", () => "text"),
+  ];
+}
+
+const toolCall = (name: string, args: Record<string, string>, id = name) =>
+  message([{ type: "toolCall", id, name, arguments: args }], "toolUse");
+
+test("executor records written files and shell use without Git, and returns its report", async (t) => {
+  const cwd = tempDir(t);
+  const stream = scripted([
+    () => toolCall("write", { path: "a.txt", content: "A" }),
+    () => toolCall("bash", { command: "sed -i s/A/B/ a.txt" }),
+    () => message([{ type: "text", text: "changed a.txt" }]),
+  ]);
+  const progress: unknown[] = [];
+  const run = await runExecutor({
+    streamSimple: stream.fn as never, role: { model: model("cheap"), thinking: "medium", ref: "magpie/cheap" },
+    cwd, systemPrompt: "exec", task: "do it", maxTurns: 10, timeoutMs: 5_000, tools: fakeTools(cwd),
+    onProgress: (p) => progress.push(p),
+  });
+  assert.equal(run.status, "completed");
+  assert.deepEqual(run.touchedFiles, [join(cwd, "a.txt")]);
+  assert.equal(run.shellUsed, true);
+  assert.equal(run.summary, "changed a.txt");
+  assert.equal(run.turns, 3);
+  assert.equal(run.ledger.total().totalTokens, 45);
+  assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "A");
+  assert.ok(progress.length >= 3);
+  assert.equal(gitContext(cwd), undefined);
+});
+
+test("executor stops at the turn cap and on cancel, keeping what it already wrote", async (t) => {
+  const cwd = tempDir(t);
+  const looping = scripted([() => toolCall("write", { path: "loop.txt", content: "x" })]);
+  const role = { model: model("cheap"), thinking: "off" as const, ref: "magpie/cheap" };
+  const capped = await runExecutor({
+    streamSimple: looping.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, timeoutMs: 5_000, tools: fakeTools(cwd),
+  });
+  assert.equal(capped.status, "budget_exceeded");
+  assert.match(capped.stopReason ?? "", /2-turn limit/);
+  assert.equal(looping.calls.length, 2);
+  assert.deepEqual(capped.touchedFiles, [join(cwd, "loop.txt")]);
+
+  const controller = new AbortController();
+  const hang = scripted([(options) => new Promise((resolve) => options.signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
+  setTimeout(() => controller.abort(), 20);
+  const cancelled = await runExecutor({
+    streamSimple: hang.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000, tools: [], signal: controller.signal,
+  });
+  assert.equal(cancelled.status, "cancelled");
+
+  const failing = scripted([() => message([], "error", "upstream 500")]);
+  const failed = await runExecutor({ streamSimple: failing.fn as never, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 5_000, tools: [] });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.stopReason ?? "", /upstream 500/);
+});
+
+test("verifier runs argv without a shell, keeps the output tail, and reports exit codes", async (t) => {
+  const cwd = tempDir(t);
+  const options = { cwd, timeoutMs: 5_000, maxOutputChars: 300 };
+  const pass = await runCheck("ok", { argv: [process.execPath, "-e", "console.log('x'.repeat(1000) + 'END')"] }, options);
+  assert.ok(checkPassed(pass));
+  assert.match(pass.outputTail, /END$/);
+  assert.ok(pass.outputTail.length < 400);
+  const literal = await runCheck("literal", { argv: [process.execPath, "-e", "console.log(process.argv[1])", "$(touch pwned); echo"] }, options);
+  assert.match(literal.outputTail, /\$\(touch pwned\); echo/);
+  const failed = await runCheck("bad", { argv: [process.execPath, "-e", "process.exit(3)"] }, options);
+  assert.equal(failed.exitCode, 3);
+  assert.equal(checkPassed(failed), false);
+  const missing = await runCheck("missing", { argv: ["definitely-not-a-command-pi-profiles"] }, options);
+  assert.ok(missing.error);
+});
+
+test("verifier timeout and cancel kill the whole process group", { skip: process.platform === "win32" }, async (t) => {
+  const cwd = tempDir(t);
+  const pidFile = join(cwd, "grandchild.pid");
+  const script = `const { spawn } = require("node:child_process");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    setInterval(() => {}, 1000);`;
+  const timed = await runCheck("slow", { argv: [process.execPath, "-e", script] }, { cwd, timeoutMs: 300, maxOutputChars: 100, killGraceMs: 200 });
+  assert.equal(timed.timedOut, true);
+  const grandchild = Number(readFileSync(pidFile, "utf8"));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.throws(() => process.kill(grandchild, 0), /ESRCH/);
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 200);
+  const cancelled = await runCheck("slow", { argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"] },
+    { cwd, timeoutMs: 5_000, maxOutputChars: 100, signal: controller.signal, killGraceMs: 200 });
+  assert.equal(cancelled.cancelled, true);
+  assert.ok(cancelled.durationMs < 2_000);
+});
+
+test("classification trusts checks over the executor's report", () => {
+  const run = { status: "completed" as const };
+  const passed = { id: "t", argv: ["t"], exitCode: 0, timedOut: false, cancelled: false, outputTail: "", durationMs: 1 };
+  const failed = { ...passed, exitCode: 1 };
+  assert.deepEqual(classify(run, [passed], []).verificationState, "verified");
+  assert.deepEqual(classify(run, [], []).verificationState, "not_independently_verified");
+  assert.deepEqual(classify(run, [passed], ["typo"]).verificationState, "not_independently_verified");
+  const bad = classify(run, [passed, failed], []);
+  assert.equal(bad.status, "failed");
+  assert.equal(bad.verificationState, "failed");
+  assert.match(bad.unresolvedIssues.join("\n"), /Check t exited with 1/);
+  assert.equal(classify({ status: "budget_exceeded", stopReason: "cap" }, [failed], []).status, "budget_exceeded");
+});
+
+test("each profile marks its session once and warns when a session switches profiles", async (t) => {
+  const dir = tempDir(t);
+  const { createExtensionHarness } = await import("./helpers/extension.ts");
+  const { default: advisorProfile } = await import("../profiles/advisor.ts");
+  const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
+  await harness.emit("session_start", { reason: "startup" });
+  const markers = () => harness.entries.filter((entry) => entry.customType === "pi-profile").map((entry) => entry.data.profile);
+  assert.deepEqual(markers(), ["advisor"]);
+  await harness.emit("session_start", { reason: "reload" });
+  assert.deepEqual(markers(), ["advisor"]);
+  // A resumed session carries the marker written when it started.
+  harness.entries.length = 0;
+  harness.entries.push({ type: "custom", customType: "pi-profile", data: { profile: "orchestrator", schema: 1 } });
+  await harness.emit("session_start", { reason: "resume" });
+  assert.match(harness.notices.join("\n"), /started by pi-orchestrator; it continues as pi-advisor/);
+});
+
+test("/profile reports the fixed profile, its models, and the config path", async (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify({ advisor: { model: "magpie/group/opus", thinking: "high", maxCallsPerTurn: 2 } }));
+  const { createExtensionHarness } = await import("./helpers/extension.ts");
+  const { default: advisorProfile } = await import("../profiles/advisor.ts");
+  const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
+  await harness.command("profile");
+  const report = harness.notices.at(-1)!;
+  assert.match(report, /Profile: pi-advisor \(fixed at startup\)/);
+  assert.match(report, /Advisor: magpie\/group\/opus, thinking high/);
+  assert.match(report, /Calls per turn: 0\/2/);
+  assert.match(report, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("an unusable config warns at startup instead of failing the session", async (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, "pi-profiles.json"), "{ not json");
+  const { createExtensionHarness } = await import("./helpers/extension.ts");
+  const { default: advisorProfile } = await import("../profiles/advisor.ts");
+  const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
+  await harness.emit("session_start", { reason: "startup" });
+  assert.match(harness.notices.join("\n"), /pi-profiles\.json.*using defaults/);
+});

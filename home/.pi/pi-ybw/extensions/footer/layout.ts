@@ -31,7 +31,7 @@ const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeCol
   separator: "dim",
 };
 
-/** Role colors shared by the executor footer and the advisor pane footer. */
+/** Role colors for the footer segments. */
 export function footerStyle(theme: Theme, thinking?: ThinkingLevel): FooterStyle {
   return (role, text) => {
     if (role === "thinking") return theme.getThinkingBorderColor(thinking ?? "off")(text);

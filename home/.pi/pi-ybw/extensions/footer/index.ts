@@ -1,7 +1,7 @@
 /**
  * Responsive footer: directory and branch on the left, model and usage on the right.
  *
- *   dotfiles (main)     Advisor · waiting  opus xhigh · ▰▰▰▱▱▱▱▱ 42%/356k · CH 87%
+ *   dotfiles (main)     🌐 auto  opus xhigh · ▰▰▰▱▱▱▱▱ 42%/356k · CH 87%
  *   pi-ybw (main)                                      opus xhigh · 42%
  *
  * `/footer` switches between this footer and Pi's default until the next reload.

@@ -1,0 +1,233 @@
+/**
+ * Profile configuration: ~/.pi/agent/pi-profiles.json, plus verification
+ * commands from <cwd>/.pi/pi-profiles.json when the project is trusted.
+ *
+ * This module has no runtime Pi imports: the launcher runs it with plain Node
+ * before Pi starts.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+
+export const CONFIG_FILE = "pi-profiles.json";
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CHECK_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+
+/** A model as Pi's `--model` takes it: `provider/modelId`, or a model id alone. */
+export type ModelRef = string;
+export type CheckCommand = { argv: string[]; timeoutMs?: number };
+
+export interface ProfilesConfig {
+  advisor: {
+    model?: ModelRef;
+    thinking: ThinkingLevel;
+    maxOutputTokens: number;
+    maxCallsPerTurn: number;
+    timeoutMs: number;
+    contextChars: number;
+  };
+  orchestrator: {
+    coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[] };
+    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number };
+  };
+  verification: {
+    gitContext: "off" | "auto";
+    defaultTimeoutMs: number;
+    maxOutputChars: number;
+    commands: Record<string, CheckCommand>;
+  };
+  budget: { maxDelegationsPerTurn: number; maxDurationMs: number };
+}
+
+export function defaultConfig(): ProfilesConfig {
+  return {
+    advisor: {
+      thinking: "high", maxOutputTokens: 16_384, maxCallsPerTurn: 3, timeoutMs: 600_000, contextChars: 24_000,
+    },
+    orchestrator: {
+      coordinator: { allowedTools: ["read", "grep", "find", "ls"] },
+      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000 },
+    },
+    verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
+    budget: { maxDelegationsPerTurn: 4, maxDurationMs: 1_800_000 },
+  };
+}
+
+/**
+ * Find a configured model: `provider/modelId` first (the id may contain
+ * slashes, as in `magpie/group/deepseek`), then a model id that only one
+ * provider has.
+ */
+export function findModel<M extends { provider: string; id: string }>(models: readonly M[], ref: string): M | undefined {
+  const exact = models.find((model) => `${model.provider}/${model.id}` === ref);
+  if (exact) return exact;
+  const byId = models.filter((model) => model.id === ref);
+  return byId.length === 1 ? byId[0] : undefined;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+class Reader {
+  readonly warnings: string[] = [];
+  private readonly source: string;
+  constructor(source: string) {
+    this.source = source;
+  }
+
+  section(raw: Record<string, unknown>, key: string, path: string): Record<string, unknown> {
+    const value = raw[key];
+    if (value === undefined) return {};
+    if (isRecord(value)) return value;
+    this.warn(`${path}${key} must be an object`);
+    return {};
+  }
+
+  warn(message: string): void {
+    this.warnings.push(`${this.source}: ${message}; using the default`);
+  }
+
+  int(raw: Record<string, unknown>, key: string, path: string, fallback: number, min: number, max: number): number {
+    const value = raw[key];
+    if (value === undefined) return fallback;
+    if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
+    this.warn(`${path}${key} must be an integer from ${min} to ${max}`);
+    return fallback;
+  }
+
+  model(raw: Record<string, unknown>, key: string, path: string): ModelRef | undefined {
+    const value = raw[key];
+    if (value === undefined) return undefined;
+    if (typeof value === "string" && value.trim() && !/\s/.test(value.trim())) return value.trim();
+    this.warn(`${path}${key} must be a model reference such as "provider/modelId"`);
+    return undefined;
+  }
+
+  thinking(raw: Record<string, unknown>, key: string, path: string): ThinkingLevel | undefined {
+    const value = raw[key];
+    if (value === undefined) return undefined;
+    if (THINKING_LEVELS.includes(value as ThinkingLevel)) return value as ThinkingLevel;
+    this.warn(`${path}${key} must be one of ${THINKING_LEVELS.join("|")}`);
+    return undefined;
+  }
+
+  commands(raw: unknown, path: string): Record<string, CheckCommand> {
+    const commands: Record<string, CheckCommand> = {};
+    if (raw === undefined) return commands;
+    if (!isRecord(raw)) {
+      this.warn(`${path} must be an object of id → argv`);
+      return commands;
+    }
+    for (const [id, value] of Object.entries(raw)) {
+      const entry = isRecord(value) ? value : { argv: value };
+      const argv = entry.argv;
+      const valid = CHECK_ID.test(id) && Array.isArray(argv) && argv.length > 0 &&
+        argv.every((part) => typeof part === "string" && part.length > 0);
+      if (!valid) {
+        this.warnings.push(`${this.source}: ${path}.${id} must map a [A-Za-z0-9_.:-] id to a non-empty string argv; skipped`);
+        continue;
+      }
+      const timeoutMs = entry.timeoutMs;
+      const command: CheckCommand = { argv: [...(argv as string[])] };
+      if (typeof timeoutMs === "number" && Number.isInteger(timeoutMs) && timeoutMs >= 1_000) command.timeoutMs = timeoutMs;
+      else if (timeoutMs !== undefined) this.warnings.push(`${this.source}: ${path}.${id}.timeoutMs must be an integer ≥ 1000; ignored`);
+      commands[id] = command;
+    }
+    return commands;
+  }
+}
+
+/** Validate a parsed config object. Invalid fields fall back to defaults with a warning. */
+export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: ProfilesConfig; warnings: string[] } {
+  const config = defaultConfig();
+  const read = new Reader(source);
+  if (raw === undefined) return { config, warnings: [] };
+  if (!isRecord(raw)) {
+    read.warn("the file must contain a JSON object");
+    return { config, warnings: read.warnings };
+  }
+
+  const advisor = read.section(raw, "advisor", "");
+  const a = config.advisor;
+  a.model = read.model(advisor, "model", "advisor.");
+  a.thinking = read.thinking(advisor, "thinking", "advisor.") ?? a.thinking;
+  a.maxOutputTokens = read.int(advisor, "maxOutputTokens", "advisor.", a.maxOutputTokens, 256, 1_000_000);
+  a.maxCallsPerTurn = read.int(advisor, "maxCallsPerTurn", "advisor.", a.maxCallsPerTurn, 1, 100);
+  a.timeoutMs = read.int(advisor, "timeoutMs", "advisor.", a.timeoutMs, 1_000, 86_400_000);
+  a.contextChars = read.int(advisor, "contextChars", "advisor.", a.contextChars, 0, 1_000_000);
+
+  const orchestrator = read.section(raw, "orchestrator", "");
+  const coordinator = read.section(orchestrator, "coordinator", "orchestrator.");
+  const c = config.orchestrator.coordinator;
+  c.model = read.model(coordinator, "defaultModel", "orchestrator.coordinator.");
+  c.thinking = read.thinking(coordinator, "thinking", "orchestrator.coordinator.");
+  const allowed = coordinator.allowedTools;
+  if (Array.isArray(allowed) && allowed.every((name) => typeof name === "string" && name.length > 0)) {
+    c.allowedTools = [...new Set(allowed as string[])];
+  } else if (allowed !== undefined) {
+    read.warn("orchestrator.coordinator.allowedTools must be an array of tool names");
+  }
+
+  const executor = read.section(orchestrator, "executor", "orchestrator.");
+  const e = config.orchestrator.executor;
+  e.model = read.model(executor, "model", "orchestrator.executor.");
+  e.thinking = read.thinking(executor, "thinking", "orchestrator.executor.") ?? e.thinking;
+  e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 500);
+  e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
+
+  const verification = read.section(raw, "verification", "");
+  const v = config.verification;
+  if (verification.gitContext === "off" || verification.gitContext === "auto") v.gitContext = verification.gitContext;
+  else if (verification.gitContext !== undefined) read.warn('verification.gitContext must be "off" or "auto"');
+  v.defaultTimeoutMs = read.int(verification, "defaultTimeoutMs", "verification.", v.defaultTimeoutMs, 1_000, 86_400_000);
+  v.maxOutputChars = read.int(verification, "maxOutputChars", "verification.", v.maxOutputChars, 200, 1_000_000);
+  v.commands = read.commands(verification.commands, "verification.commands");
+
+  const budget = read.section(raw, "budget", "");
+  const b = config.budget;
+  b.maxDelegationsPerTurn = read.int(budget, "maxDelegationsPerTurn", "budget.", b.maxDelegationsPerTurn, 1, 100);
+  b.maxDurationMs = read.int(budget, "maxDurationMs", "budget.", b.maxDurationMs, 1_000, 86_400_000);
+  return { config, warnings: read.warnings };
+}
+
+function readJson(path: string): { raw?: unknown; error?: string } {
+  if (!existsSync(path)) return {};
+  try {
+    return { raw: JSON.parse(readFileSync(path, "utf8")) };
+  } catch (error) {
+    return { error: `${path}: ${error instanceof Error ? error.message : String(error)}; using defaults` };
+  }
+}
+
+/** Mirror Pi's agent dir: PI_CODING_AGENT_DIR, else ~/.pi/agent. */
+export function defaultAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dir = env.PI_CODING_AGENT_DIR;
+  if (dir) return dir === "~" ? homedir() : dir.startsWith("~/") ? join(homedir(), dir.slice(2)) : dir;
+  return join(homedir(), ".pi", "agent");
+}
+
+export function loadConfig(agentDir: string): { config: ProfilesConfig; warnings: string[]; path: string } {
+  const path = join(agentDir, CONFIG_FILE);
+  const { raw, error } = readJson(path);
+  if (error) return { config: defaultConfig(), warnings: [error], path };
+  return { ...parseConfig(raw, path), path };
+}
+
+/**
+ * Verification commands are executable, so a cloned repository may only add
+ * them once the user trusted the project. Project ids override user ids.
+ */
+export function resolveCheckCommands(
+  config: ProfilesConfig, cwd: string, trusted: boolean,
+): { commands: Record<string, CheckCommand>; warnings: string[] } {
+  const commands = { ...config.verification.commands };
+  const path = join(cwd, ".pi", CONFIG_FILE);
+  if (!trusted || !existsSync(path)) return { commands, warnings: [] };
+  const { raw, error } = readJson(path);
+  if (error) return { commands, warnings: [error] };
+  const read = new Reader(path);
+  const verification = isRecord(raw) && isRecord(raw.verification) ? raw.verification : {};
+  Object.assign(commands, read.commands(verification.commands, "verification.commands"));
+  return { commands, warnings: read.warnings };
+}
