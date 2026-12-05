@@ -47,6 +47,21 @@ function terminate(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
   }
 }
 
+const live = new Set<ChildProcess>();
+let exitHookInstalled = false;
+
+function track(child: ChildProcess): void {
+  live.add(child);
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  // Detached groups survive their parent; retire them when Pi exits.
+  process.once("exit", () => { for (const running of live) terminate(running, "SIGKILL"); });
+}
+
+export function liveCheckCount(): number {
+  return live.size;
+}
+
 /** Keep only the tail: test runners and compilers print the failure and summary last. */
 export function tail(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -83,6 +98,7 @@ export function runCheck(id: string, command: CheckCommand, options: RunCheckOpt
       resolve({ ...base, exitCode: null, error: String(error), outputTail: "", durationMs: Date.now() - started });
       return;
     }
+    track(child);
     const stop = () => {
       if (killTimer) return;
       terminate(child, "SIGTERM");
@@ -95,6 +111,7 @@ export function runCheck(id: string, command: CheckCommand, options: RunCheckOpt
     child.stderr?.on("data", (chunk: Buffer) => append(decoders[1]!.write(chunk)));
     child.on("error", (error) => { spawnError = error.message; });
     child.on("close", (code, signal) => {
+      live.delete(child);
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
       // The leader can exit before its children; retire the whole group.

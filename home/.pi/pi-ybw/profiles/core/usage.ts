@@ -75,11 +75,16 @@ export function settleUsage(pi: ExtensionAPI, ledger: UsageLedger, kind: string,
   if (entries.length === 0) return undefined;
   if (hasAppendUsage(pi)) {
     const append = (pi as unknown as { appendUsage: AppendUsage }).appendUsage;
+    let recorded = 0;
     try {
-      for (const entry of entries) append({ kind, provider: entry.provider, model: entry.model, usage: entry.usage, note });
+      for (const entry of entries) {
+        append({ kind, provider: entry.provider, model: entry.model, usage: entry.usage, note });
+        recorded += 1;
+      }
       return undefined;
     } catch {
-      // A stale or older runtime: fall back to the tool-result path below.
+      // A stale or older runtime: the tool result carries only what Pi did not record.
+      return entries.slice(recorded).reduce((sum, entry) => addUsage(sum, entry.usage), emptyUsage());
     }
   }
   return ledger.total();

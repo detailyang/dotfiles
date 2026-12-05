@@ -13,7 +13,7 @@ import { findModel, parseConfig, resolveCheckCommands } from "../profiles/core/c
 import { runExecutor } from "../profiles/core/executor-runtime.ts";
 import { resolveRole } from "../profiles/core/model.ts";
 import { settleUsage, UsageLedger } from "../profiles/core/usage.ts";
-import { checkPassed, gitContext, runCheck } from "../profiles/core/verifier.ts";
+import { checkPassed, gitContext, liveCheckCount, runCheck } from "../profiles/core/verifier.ts";
 import { classify } from "../profiles/orchestrator.ts";
 
 const USAGE = {
@@ -124,6 +124,48 @@ test("usage goes to pi.appendUsage when it exists, else onto the tool result, ne
   assert.equal(recorded[0].usage.totalTokens, 30);
   assert.equal(settleUsage({} as never, ledger, "advisor")?.totalTokens, 30);
   assert.equal(settleUsage({} as never, new UsageLedger(), "advisor"), undefined);
+});
+
+test("a partial appendUsage failure returns only the unrecorded usage", () => {
+  const ledger = new UsageLedger();
+  ledger.add({ provider: "magpie", model: "a", usage: USAGE });
+  ledger.add({ provider: "magpie", model: "b", usage: USAGE });
+  const recorded: any[] = [];
+  const pi = {
+    appendUsage: (record: any) => {
+      if (record.model === "b") throw new Error("stale runtime");
+      recorded.push(record);
+    },
+  } as never;
+  const usage = settleUsage(pi, ledger, "advisor");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].model, "a");
+  assert.equal(usage?.totalTokens, USAGE.totalTokens);
+});
+
+test("only a user cancel refunds an advisor call", async () => {
+  const { refundsAdvisorCall } = await import("../profiles/advisor.ts");
+  assert.equal(refundsAdvisorCall(new ProfileCallError("x", "aborted", new UsageLedger())), true);
+  for (const reason of ["error", "timeout", "empty"] as const) {
+    assert.equal(refundsAdvisorCall(new ProfileCallError("x", reason, new UsageLedger())), false);
+  }
+  assert.equal(refundsAdvisorCall(new Error("x")), false);
+
+  const budget = new Budget({ maxCallsPerTurn: 2, maxDelegationsPerTurn: 1, maxDurationMs: 1_000 });
+  for (let index = 0; index < 2; index += 1) {
+    const reserve = budget.reserveAdvisor();
+    assert.ok(reserve.ok);
+    reserve.reservation.commit();
+  }
+  const limited = budget.reserveAdvisor();
+  assert.equal(limited.ok, false);
+  assert.match(!limited.ok ? limited.reason : "", /Advisor limit reached/);
+
+  budget.startRun();
+  const cancelled = budget.reserveAdvisor();
+  assert.ok(cancelled.ok);
+  cancelled.reservation.release();
+  assert.ok(budget.reserveAdvisor().ok);
 });
 
 test("consult sends no tools, passes reasoning only for reasoning models, and rejects error and empty answers", async () => {
@@ -246,6 +288,18 @@ test("verifier runs argv without a shell, keeps the output tail, and reports exi
   assert.equal(checkPassed(failed), false);
   const missing = await runCheck("missing", { argv: ["definitely-not-a-command-pi-profiles"] }, options);
   assert.ok(missing.error);
+  const done = await runCheck("done", { argv: [process.execPath, "-e", ""] }, options);
+  assert.ok(checkPassed(done));
+  assert.equal(liveCheckCount(), 0);
+
+  const controller = new AbortController();
+  const running = runCheck("running", { argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"] },
+    { cwd, timeoutMs: 5_000, maxOutputChars: 100, signal: controller.signal, killGraceMs: 200 });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(liveCheckCount(), 1);
+  controller.abort();
+  await running;
+  assert.equal(liveCheckCount(), 0);
 });
 
 test("verifier timeout and cancel kill the whole process group", { skip: process.platform === "win32" }, async (t) => {

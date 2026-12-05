@@ -37,7 +37,8 @@ including calls from codemode scripts.
 
 `delegate_executor` runs one task in an in-process agent on the executor model,
 with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads no
-extensions or skills. This isolates context and capability, not the file
+extensions or skills. Its prompt tells it to read the workspace `AGENTS.md`
+or `CLAUDE.md` first. This isolates context and capability, not the file
 system: the executor edits your workspace. Then the named checks run, and the
 result says what is known:
 
@@ -47,9 +48,9 @@ result says what is known:
   result `failed` whatever the executor reported; no checks means
   `not_independently_verified`.
 
-Turns, time, delegations per prompt, and total delegated time are hard caps,
-and one executor runs at a time. Escape cancels the executor and its checks;
-nothing is rolled back.
+Turns, time, delegations per prompt, and delegated time per prompt are hard
+caps, and one executor runs at a time. Escape cancels the executor and its
+checks; nothing is rolled back. Checks still running when Pi exits are killed.
 
 ## Configuration
 
@@ -74,8 +75,8 @@ Other keys and their defaults: `advisor.maxOutputTokens` (16384), `timeoutMs`
 (600000), `contextChars` (24000); `coordinator.allowedTools`; `executor.timeoutMs`
 (600000); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
 `gitContext` (`off`, or `auto` to attach a short `git status`); and
-`budget.maxDurationMs` (1800000). Invalid values fall back to the default with a
-warning at startup.
+`budget.maxDurationMs` (1800000), the delegated time allowed per prompt. Invalid
+values fall back to the default with a warning at startup.
 
 Checks are argv arrays run without a shell, and the model can only name them by
 id. A project can add or override checks in `.pi/pi-profiles.json` only after you
