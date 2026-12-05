@@ -13,6 +13,9 @@
  * - scripted/cheap: the executor. It writes PI_SCRIPTED_FILE, runs `true` in
  *   bash, then reports done.
  *
+ * PI_SCRIPTED_DELAY_MS delays every scripted/cheap reply, for interactive
+ * checks that need executors to stay running.
+ *
  * Every request is appended as JSON to PI_SCRIPTED_LOG for assertions.
  */
 import { appendFileSync } from "node:fs";
@@ -88,7 +91,9 @@ export default function scriptedProvider(pi: ExtensionAPI): void {
         usage: USAGE, stopReason, timestamp: Date.now(),
       };
       const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => {
+      const delay = target.id === "cheap" ? Number(process.env.PI_SCRIPTED_DELAY_MS ?? 0) : 0;
+      const schedule = (fn: () => void) => (delay > 0 ? setTimeout(fn, delay) : queueMicrotask(fn));
+      schedule(() => {
         stream.push({ type: "start", partial: message });
         stream.push({ type: "done", reason: stopReason as "stop", message });
         stream.end(message);

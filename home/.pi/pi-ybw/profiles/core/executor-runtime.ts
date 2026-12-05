@@ -54,12 +54,14 @@ export interface ExecutorRequest {
   /** Tools for the executor; tests inject fakes. */
   tools: AgentTool<any>[];
   onProgress?: (progress: ExecutorProgress) => void;
+  /** Receives the live agent once, before it starts: the UI reads its messages and steers it. */
+  onAgent?: (agent: Agent) => void;
 }
 
 const WRITE_TOOLS = new Set(["edit", "write"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 
-function describeCall(name: string, args: unknown): string {
+export function describeCall(name: string, args: unknown): string {
   const input = (args ?? {}) as Record<string, unknown>;
   const target = typeof input.path === "string" ? input.path
     : typeof input.command === "string" ? input.command
@@ -138,6 +140,7 @@ export async function runExecutor(request: ExecutorRequest): Promise<ExecutorRun
     },
   });
 
+  request.onAgent?.(agent);
   const progress = () => request.onProgress?.({ turns, toolCalls, last, touchedFiles: touched.size });
   agent.subscribe((event) => {
     if (event.type === "message_end" && event.message.role === "assistant") {

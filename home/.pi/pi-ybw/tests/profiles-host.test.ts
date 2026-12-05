@@ -145,6 +145,22 @@ test("delegate_executor calls in one message run in parallel and share one check
   assert.match(stdout, /A concurrent executor also wrote .*made\.txt/);
 });
 
+test("a background delegation returns at once and its result reaches the coordinator in a later turn", (t) => {
+  const f = fixture(t);
+  const { stdout, requests } = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "delegate_executor",
+    PI_SCRIPTED_ARGS: JSON.stringify({ label: "bg job", task: "create made.txt", verify: ["ok"], background: true }),
+  });
+  assert.equal(readFileSync(join(f.cwd, "made.txt"), "utf8"), "made by executor\n");
+  const main = requests.filter((request) => request.model === "main");
+  // Call, react to "started in the background", then react to the delivered result.
+  assert.equal(main.length, 3);
+  assert.match(main[1]!.last, /started in the background/);
+  assert.match(main[2]!.last, /Background executor #1 \(bg job\) finished/);
+  assert.match(main[2]!.last, /Check ok .*passed/);
+  assert.match(stdout, /main saw:/);
+});
+
 test("a trusted project needs no verification config: its own test script is detected (zero config)", (t) => {
   const f = fixture(t, { orchestrator: { executor: { model: "scripted/cheap" } } }, {
     trust: true,

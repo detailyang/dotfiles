@@ -7,6 +7,8 @@
  */
 import { relative } from "node:path";
 import { createCodingTools, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { resolveCheckCommands, type CheckCommand } from "./core/config.ts";
 import { runExecutor, type ExecutorRun } from "./core/executor-runtime.ts";
@@ -14,9 +16,12 @@ import { formatThinking, resolveRole } from "./core/model.ts";
 import { setupProfile, usageLine } from "./core/host.ts";
 import { checkPassed, gitContext, runCheck, type CheckResult } from "./core/verifier.ts";
 import { WorkspaceGate, type Overlap } from "./core/workspace-gate.ts";
+import { ExecutorRegistry, type ExecutorRecord } from "./core/executor-registry.ts";
+import { FleetList } from "./ui/fleet.ts";
 
 export const DELEGATE = "delegate_executor";
 export const ORCHESTRATOR_SECTION = "pi_orchestrator_profile";
+export const RESULT_MESSAGE = "pi-orchestrator-result";
 
 export interface ExecutionResult {
   status: ExecutorRun["status"] | "failed";
@@ -84,6 +89,13 @@ export function renderResult(result: ExecutionResult, cwd: string): string {
   return lines.join("\n");
 }
 
+/** One line for the fleet list and the result card. */
+export function outcomeLine(result: Pick<ExecutionResult, "status" | "verificationState">): string {
+  if (result.status === "cancelled") return "stopped";
+  if (result.status !== "completed") return result.status.replace(/_/g, " ");
+  return result.verificationState === "not_independently_verified" ? "done, unverified" : result.verificationState;
+}
+
 export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDir?: string } = {}): void {
   const host = setupProfile(pi, "orchestrator", {
     agentDir: options.agentDir,
@@ -99,8 +111,10 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
   const config = host.config;
   const allowed = new Set(config.orchestrator.coordinator.allowedTools);
   const gate = new WorkspaceGate(config.orchestrator.executor.maxParallel);
-  /** Live executors for the widget, keyed by run id. */
-  const live = new Map<number, { label: string; line: string; started: number }>();
+  const registry = new ExecutorRegistry();
+  const fleet = new FleetList(registry);
+  /** Background runs still in flight; the headless wait and shutdown use them. */
+  const background = new Set<Promise<void>>();
   /** Check results are reused until an executor changes the workspace again. */
   let workspaceVersion = 0;
   const checkCache = new Map<string, { version: number; result: CheckResult }>();
@@ -128,28 +142,26 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     if (next.length !== current.length || next.some((name, index) => name !== current[index])) pi.setActiveTools(next);
   }
 
-  function showLive(ctx: ExtensionContext): void {
-    if (!ctx.hasUI) return;
-    if (live.size === 0 && gate.queued === 0) {
-      ctx.ui.setWidget(DELEGATE, undefined);
-      return;
-    }
-    const now = Date.now();
-    const lines = [...live.entries()].map(([id, run]) =>
-      `#${id} ${run.label} · ${Math.round((now - run.started) / 1000)}s · ${run.line}`);
-    if (gate.queued > 0) lines.push(`${gate.queued} queued`);
-    ctx.ui.setWidget(DELEGATE, lines);
-  }
-
-  pi.on("session_start", () => enforceLoadout());
+  pi.on("session_start", (_event, ctx) => {
+    enforceLoadout();
+    if (ctx.hasUI) fleet.attach(ctx.ui);
+  });
   pi.on("session_tree", () => enforceLoadout());
+  pi.on("session_shutdown", () => {
+    registry.stopAll();
+    fleet.dispose();
+  });
 
   pi.on("before_agent_start", (event, ctx) => {
     // Another extension may have re-activated a tool since session start.
     enforceLoadout();
-    gate.reset();
-    // The user may have edited files since the last prompt.
-    checkCache.clear();
+    if (ctx.hasUI) fleet.attach(ctx.ui);
+    // Background executors may still be writing; keep their overlap records and checks.
+    if (registry.active().length === 0) {
+      gate.reset();
+      // The user may have edited files since the last prompt.
+      checkCache.clear();
+    }
     const ids = Object.keys(checkCommands(ctx));
     event.systemPromptOptions.sections ??= {};
     event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = [
@@ -158,6 +170,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       `Verification runs the available checks; omit \`verify\` to run them all, or name the ids you need. Available ids: ${ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming"}.`,
       "Review each result against the code before you report: read the touched files, and treat a status of not_independently_verified or a shell warning as unproven. Delegate a focused fix if a check fails.",
       `Independent tasks that touch separate files run in parallel: call ${DELEGATE} several times in one message (up to ${config.orchestrator.executor.maxParallel} at once; more are queued). Delegate dependent steps one after another, and give later steps the results of earlier ones.`,
+      `Set \`background: true\` only for long work you need not wait for: the call returns at once and the result arrives later as a message. Otherwise the call blocks and returns the result.`,
     ].join("\n");
   });
 
@@ -171,6 +184,158 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     };
   });
 
+  // Print and JSON modes end when the coordinator stops: wait for background
+  // executors and hand their results to one more turn.
+  const pending: Array<{ content: string; details: unknown }> = [];
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (ctx.hasUI || event.outcome !== "completed") return undefined;
+    while (background.size > 0) await Promise.all([...background]);
+    if (pending.length === 0) return undefined;
+    const drafts = pending.splice(0).map((message) => ({ type: "custom_message" as const, customType: RESULT_MESSAGE, display: true, ...message }));
+    return { entries: [...event.entries, ...drafts], continue: true };
+  });
+
+  pi.registerMessageRenderer<{ id: number; label: string; outcome: string; isError: boolean }>(RESULT_MESSAGE, (message, opts, theme) => {
+    const d = message.details;
+    const icon = d?.isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+    const head = `${icon} ${theme.fg("dim", `executor #${d?.id ?? "?"}`)} ${theme.bold(d?.label ?? "")} ${theme.fg("muted", d?.outcome ?? "")}`;
+    const text = typeof message.content === "string" ? message.content : message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+    return new Text(opts.expanded ? `${head}\n${theme.fg("dim", text)}` : head, 0, 0);
+  });
+
+  pi.registerCommand("executors", {
+    description: "Open an executor's live conversation: steer it, stop it, or read its result",
+    handler: async (_args, ctx) => {
+      const records = registry.list();
+      if (records.length === 0) {
+        ctx.ui.notify("No executors in this session yet.", "info");
+        return;
+      }
+      fleet.attach(ctx.ui);
+      const choices = [...records].reverse().map((record) => `#${record.id} ${record.label} — ${record.outcome ?? record.phase}`);
+      const choice = await ctx.ui.select("Executors", choices);
+      const id = choice ? Number(/^#(\d+)/.exec(choice)?.[1]) : NaN;
+      if (Number.isInteger(id)) await fleet.open(id);
+    },
+  });
+
+  type ToolText = { content: { type: "text"; text: string }[]; details: unknown; isError?: boolean; usage?: Usage };
+  const text = (body: string, details: unknown, extra: Record<string, unknown> = {}): ToolText =>
+    ({ content: [{ type: "text" as const, text: body }], details, ...extra });
+
+  /** Run one delegation to completion: queue, executor, checks, result. */
+  async function runDelegation(
+    record: ExecutorRecord, params: { task: string; verify?: string[] }, ctx: ExtensionContext,
+    role: ReturnType<typeof resolveRole>, reservation: { commit(ms?: number): void; release(): void },
+    progress: (line: string) => void,
+  ): Promise<ToolText> {
+    const executor = config.orchestrator.executor;
+    const signal = record.controller.signal;
+    const commands = checkCommands(ctx);
+    // No list means "run the checks this workspace declares": the zero-config path.
+    const requested = params.verify?.length ? [...new Set(params.verify)] : Object.keys(commands);
+    const unknownChecks = requested.filter((id) => !commands[id]);
+    const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})`;
+    progress(gate.running >= gate.maxParallel ? `queued behind ${gate.running} running executors…` : "starting…");
+    const slot = await gate.executor(signal);
+    if (!slot) {
+      reservation.release();
+      registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
+      return text(`${header}: cancelled before it started.`, { cancelled: true });
+    }
+    const timeoutMs = Math.min(executor.timeoutMs, host.budget.remainingMs);
+    const overlapRecord = gate.begin();
+    registry.update(record, { phase: "running", startedAt: overlapRecord.startedAt });
+    let run: ExecutorRun | undefined;
+    try {
+      try {
+        run = await runExecutor({
+          streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+          role, cwd: ctx.cwd, systemPrompt: EXECUTOR_SYSTEM, task: params.task,
+          maxTurns: executor.maxTurns, timeoutMs, signal,
+          tools: createCodingTools(ctx.cwd),
+          onAgent: (agent) => {
+            record.agent = agent;
+            // Streaming text and tool results change the transcript between progress events.
+            agent.subscribe(() => registry.changed());
+          },
+          onProgress: (p) => {
+            registry.update(record, { turns: p.turns, toolCalls: p.toolCalls, touchedFiles: p.touchedFiles, last: p.last });
+            progress(`turn ${p.turns}, ${p.toolCalls} tool calls, ${p.touchedFiles} files written${p.last ? ` — ${p.last}` : ""}`);
+          },
+        });
+      } finally {
+        gate.finish(overlapRecord, run?.touchedFiles ?? [], run?.shellUsed ?? true);
+        workspaceVersion += 1;
+        slot.release();
+      }
+      const runnable = requested.filter((id) => commands[id]);
+      const checks: CheckResult[] = [];
+      if (run.status !== "cancelled" && runnable.length > 0) {
+        registry.update(record, { phase: "checking" });
+        if (gate.running > 0) progress(`waiting for ${gate.running} concurrent executor(s) before checks…`);
+        const quiet = await gate.quiet(signal);
+        if (quiet) {
+          try {
+            for (const id of runnable) {
+              const cached = checkCache.get(id);
+              const check = cached?.version === workspaceVersion ? cached.result : await runCheck(id, commands[id]!, {
+                cwd: ctx.cwd, timeoutMs: config.verification.defaultTimeoutMs,
+                maxOutputChars: config.verification.maxOutputChars, signal,
+              });
+              if (!check.cancelled) checkCache.set(id, { version: workspaceVersion, result: check });
+              checks.push(check);
+              progress(`check ${check.id} ${checkPassed(check) ? "passed" : "failed"}`);
+              if (check.cancelled) break;
+            }
+          } finally {
+            quiet.release();
+          }
+        }
+      }
+      const overlap = gate.overlap(overlapRecord);
+      const outcome = classify(run, checks, unknownChecks, overlap);
+      if (unknownChecks.length > 0) {
+        const known = Object.keys(commands);
+        outcome.unresolvedIssues.push(
+          `This workspace allows: ${known.length ? known.join(", ") : "no check ids"}. ` +
+            `Add argv checks to ${host.configPath}` +
+            (ctx.isProjectTrusted() ? ", or to the project's .pi/pi-profiles.json" : "; project .pi/pi-profiles.json checks load only once the project is trusted") +
+            ".",
+        );
+      }
+      const result: ExecutionResult = {
+        ...outcome,
+        summary: run.summary,
+        touchedFiles: run.touchedFiles,
+        shellUsed: run.shellUsed,
+        checks, unknownChecks,
+        turns: run.turns,
+        durationMs: run.durationMs + checks.reduce((sum, check) => sum + check.durationMs, 0),
+        ...(overlap.concurrent ? { overlap } : {}),
+      };
+      if (config.verification.gitContext === "auto") {
+        const status = gitContext(ctx.cwd);
+        if (status) result.gitContext = status;
+      }
+      reservation.commit(run.durationMs);
+      const failed = result.status !== "completed" || result.verificationState === "failed";
+      registry.update(record, { phase: result.status === "cancelled" ? "stopped" : failed ? "failed" : "done", outcome: outcomeLine(result) });
+      const usage = host.settle(run.ledger, "executor", role.ref);
+      const spent = usageLine(run.ledger);
+      return text(`${header}${spent ? `, ${spent}` : ""}\n${renderResult(result, ctx.cwd)}`,
+        { ...result, id: record.id, model: role.ref, usage: run.ledger.total() },
+        usage ? { usage } : {});
+    } catch (error) {
+      if (run) reservation.commit(run.durationMs);
+      else reservation.release();
+      const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      registry.update(record, { phase: "failed", outcome: `error: ${message}` });
+      return text(`${header} failed: ${message}`, { error: message }, { isError: true, ...(usage ? { usage } : {}) });
+    }
+  }
+
   pi.registerTool({
     name: DELEGATE,
     label: "Delegate to Executor",
@@ -178,16 +343,15 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       "Hand one implementation task to an isolated executor agent on a cheaper model. It has read, bash, edit, and write in this " +
       "workspace, starts with no knowledge of this conversation, and returns a report. Named verification checks then run " +
       "independently of the executor, after every concurrent executor has finished. Several calls in one message run in parallel; " +
-      "give them disjoint files.",
+      "give them disjoint files. With background: true the call returns at once and the result arrives later as a message.",
     promptSnippet: "Delegate an implementation step to an isolated executor and verify it with trusted checks.",
     parameters: Type.Object({
       label: Type.Optional(Type.String({ description: "A few words naming the task, shown while it runs." })),
       task: Type.String({ description: "Self-contained instructions: goal, files, exact change, constraints, and acceptance criteria." }),
       verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor." })),
+      background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
     }),
     async execute(_id, params, signal, onUpdate, ctx: ExtensionContext) {
-      const text = (body: string, details: unknown, extra: Record<string, unknown> = {}) =>
-        ({ content: [{ type: "text" as const, text: body }], details, ...extra });
       const executor = config.orchestrator.executor;
       let role;
       try {
@@ -196,109 +360,38 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       } catch (error) {
         return text(`Executor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
       }
-      const commands = checkCommands(ctx);
-      // No list means "run the checks this workspace declares": the zero-config path.
-      const requested = params.verify?.length ? [...new Set(params.verify)] : Object.keys(commands);
-      const unknownChecks = requested.filter((id) => !commands[id]);
       const reserve = host.budget.reserveExecutor();
       if (!reserve.ok) return text(reserve.reason, { blocked: true });
-
-      const header = `Executor ${role.ref} (${formatThinking(role)})`;
+      if (ctx.hasUI) fleet.attach(ctx.ui);
       const label = params.label?.trim() || params.task.trim().split("\n")[0]!.slice(0, 60);
-      onUpdate?.(text(`${header}: ${gate.running >= gate.maxParallel ? `queued behind ${gate.running} running executors…` : "starting…"}`, {}));
-      const slot = await gate.executor(signal);
-      showLive(ctx);
-      if (!slot) {
-        reserve.reservation.release();
-        return text(`${header}: cancelled before it started.`, { cancelled: true });
-      }
-      const timeoutMs = Math.min(executor.timeoutMs, host.budget.remainingMs);
-      const record = gate.begin();
-      live.set(record.id, { label, line: "starting…", started: record.startedAt });
-      showLive(ctx);
-      let run: ExecutorRun | undefined;
-      try {
+      const record = registry.create({ label, task: params.task, model: role.ref, background: params.background === true });
+
+      if (!record.background) {
+        // Escape on the coordinator stops this executor; the fleet's x stops it alone.
+        const onAbort = () => record.controller.abort();
+        signal?.addEventListener("abort", onAbort, { once: true });
         try {
-          run = await runExecutor({
-            streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
-            role, cwd: ctx.cwd, systemPrompt: EXECUTOR_SYSTEM, task: params.task,
-            maxTurns: executor.maxTurns, timeoutMs, signal,
-            tools: createCodingTools(ctx.cwd),
-            onProgress: (p) => {
-              const line = `turn ${p.turns}, ${p.toolCalls} tool calls, ${p.touchedFiles} files written${p.last ? ` — ${p.last}` : ""}`;
-              live.set(record.id, { label, line, started: record.startedAt });
-              showLive(ctx);
-              onUpdate?.(text(`${header}: ${line}`, {}));
-            },
-          });
+          return await runDelegation(record, params, ctx, role, reserve.reservation,
+            (line) => onUpdate?.(text(`Executor #${record.id} ${label}: ${line}`, {})));
         } finally {
-          gate.finish(record, run?.touchedFiles ?? [], run?.shellUsed ?? true);
-          workspaceVersion += 1;
-          live.delete(record.id);
-          slot.release();
-          showLive(ctx);
+          signal?.removeEventListener("abort", onAbort);
         }
-        const runnable = requested.filter((id) => commands[id]);
-        const checks: CheckResult[] = [];
-        if (run.status !== "cancelled" && runnable.length > 0) {
-          if (gate.running > 0) onUpdate?.(text(`${header}: waiting for ${gate.running} concurrent executor(s) before checks…`, {}));
-          const quiet = await gate.quiet(signal);
-          if (quiet) {
-            try {
-              for (const id of runnable) {
-                const cached = checkCache.get(id);
-                const check = cached?.version === workspaceVersion ? cached.result : await runCheck(id, commands[id]!, {
-                  cwd: ctx.cwd, timeoutMs: config.verification.defaultTimeoutMs,
-                  maxOutputChars: config.verification.maxOutputChars, signal,
-                });
-                if (!check.cancelled) checkCache.set(id, { version: workspaceVersion, result: check });
-                checks.push(check);
-                onUpdate?.(text(`${header}: check ${check.id} ${checkPassed(check) ? "passed" : "failed"}`, {}));
-                if (check.cancelled) break;
-              }
-            } finally {
-              quiet.release();
-            }
-          }
-        }
-        const overlap = gate.overlap(record);
-        const outcome = classify(run, checks, unknownChecks, overlap);
-        if (unknownChecks.length > 0) {
-          const known = Object.keys(commands);
-          outcome.unresolvedIssues.push(
-            `This workspace allows: ${known.length ? known.join(", ") : "no check ids"}. ` +
-              `Add argv checks to ${host.configPath}` +
-              (ctx.isProjectTrusted() ? ", or to the project's .pi/pi-profiles.json" : "; project .pi/pi-profiles.json checks load only once the project is trusted") +
-              ".",
-          );
-        }
-        const result: ExecutionResult = {
-          ...outcome,
-          summary: run.summary,
-          touchedFiles: run.touchedFiles,
-          shellUsed: run.shellUsed,
-          checks, unknownChecks,
-          turns: run.turns,
-          durationMs: run.durationMs + checks.reduce((sum, check) => sum + check.durationMs, 0),
-          ...(overlap.concurrent ? { overlap } : {}),
-        };
-        if (config.verification.gitContext === "auto") {
-          const status = gitContext(ctx.cwd);
-          if (status) result.gitContext = status;
-        }
-        reserve.reservation.commit(run.durationMs);
-        const usage = host.settle(run.ledger, "executor", role.ref);
-        const spent = usageLine(run.ledger);
-        return text(`${header}${spent ? `, ${spent}` : ""}\n${renderResult(result, ctx.cwd)}`,
-          { ...result, model: role.ref, usage: run.ledger.total() },
-          usage ? { usage } : {});
-      } catch (error) {
-        if (run) reserve.reservation.commit(run.durationMs);
-        else reserve.reservation.release();
-        const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
-        const message = error instanceof Error ? error.message : String(error);
-        return text(`${header} failed: ${message}`, { error: message }, { isError: true, ...(usage ? { usage } : {}) });
       }
+
+      const job = runDelegation(record, params, ctx, role, reserve.reservation, () => {}).then((result) => {
+        const body = result.content.map((part) => part.text).join("\n");
+        const message = {
+          content: `Background executor #${record.id} (${label}) finished.\n${body}`,
+          details: { id: record.id, label, outcome: record.outcome ?? record.phase, isError: record.phase !== "done" },
+        };
+        if (!ctx.hasUI) pending.push(message);
+        else pi.sendMessage({ customType: RESULT_MESSAGE, display: true, ...message }, { deliverAs: "followUp", triggerTurn: true });
+      }).finally(() => background.delete(job));
+      background.add(job);
+      return text(
+        `Executor #${record.id} (${label}) started in the background. Its result will arrive as a message; do not wait or poll for it.`,
+        { id: record.id, background: true },
+      );
     },
   });
 }

@@ -20,6 +20,7 @@ its recorded model.
 | Input | Effect |
 | --- | --- |
 | `/profile` | Show the profile, models, limits, and checks. |
+| `/executors` | Pick any executor from this session and open its conversation. |
 
 ## pi-advisor
 
@@ -49,19 +50,52 @@ result says what is known:
   `not_independently_verified`.
 
 Several `delegate_executor` calls in one message run in parallel, up to
-`executor.maxParallel` (default 4); more wait in a queue. A widget above the
-editor lists each running executor with its turn and latest tool call. The
-executors share the workspace, so the coordinator is told to give parallel
-tasks disjoint files, and:
+`executor.maxParallel` (default 4); more wait in a queue. The executors share
+the workspace, so the coordinator is told to give parallel tasks disjoint
+files, and:
 
 - checks wait until every running executor has finished, then run once on the
   combined result; parallel results reuse that run instead of repeating it;
 - a result names files that a concurrent executor also wrote, and says when a
   concurrent executor used the shell.
 
+A call blocks until its result is ready. With `background: true` it returns at
+once and the result arrives later as a message that starts a coordinator turn;
+in `-p` and JSON mode Pi waits for background executors before it exits.
+
 Turns, time, delegations per prompt, and delegated time per prompt are hard
-caps. Escape cancels the executors and their checks; nothing is rolled back.
-Checks still running when Pi exits are killed.
+caps. Escape cancels the blocking executors and their checks; nothing is rolled
+back. Executors still running when Pi exits are stopped.
+
+### Executor list
+
+A list below the editor shows each executor while it runs and for a few seconds
+after it ends:
+
+```
+  2 running                                     ↓ to manage executors
+  main
+  ⠹ #1 add parser tests  turn 3 · edit tests/parse.test.ts   4 tools · 21s
+  ✓ #2 fix README bg  verified                                3 tools · 9s
+```
+
+| Key | Effect |
+| --- | --- |
+| `↓` at an empty prompt | Move into the list. |
+| `↑` / `↓` | Select; `↑` past `main` returns to the prompt. |
+| `Enter` | Open the selected executor's conversation. |
+| `x` twice | Stop the selected executor only. |
+| `Esc` or any other key | Return to the prompt. |
+
+The conversation overlay shows the task, the executor's replies, and each tool
+call with the head of its result, and follows new output until you scroll.
+
+| Key | Effect |
+| --- | --- |
+| `Enter` | Type a message the executor reads before its next model call. |
+| `x` twice | Stop this executor. |
+| `↑↓`, `PgUp/PgDn`, `g`/`G` | Scroll. |
+| `Esc` | Close; the executor keeps running. |
 
 ## Configuration
 
@@ -132,7 +166,8 @@ With no checks, a delegation is reported as `not_independently_verified`.
 - [`advisor.ts`](advisor.ts) and [`orchestrator.ts`](orchestrator.ts) are the
   profile extensions.
 - [`core/`](core) holds config, budget, usage, the advisor and executor runtimes,
-  and the verifier.
+  the executor registry, the workspace gate, and the verifier.
+- [`ui/`](ui) holds the executor list and the conversation overlay.
 
 Tests: `tests/profiles-*.test.ts`. The host test runs the real `pi` CLI offline
 against a scripted provider.
