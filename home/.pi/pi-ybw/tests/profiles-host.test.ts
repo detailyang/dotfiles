@@ -116,6 +116,9 @@ test("delegate_executor runs an isolated executor outside Git and verifies with 
   assert.match(stdout, /Check ok .*passed/);
   assert.match(stdout, /Check bad .*FAILED/);
   assert.match(stdout, /Unknown check id "typo"/);
+  // An unknown id must say what this workspace allows and where to add checks.
+  assert.match(stdout, /This workspace allows: ok, bad/);
+  assert.match(stdout, /pi-profiles\.json/);
 });
 
 test("profiles record a session marker and usage reaches the session (C9, Pi 1.7 path)", (t) => {

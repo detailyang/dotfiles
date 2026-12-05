@@ -185,6 +185,15 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
           cwd: ctx.cwd, timeoutMs: config.verification.defaultTimeoutMs, maxOutputChars: config.verification.maxOutputChars, signal,
         }, (check) => onUpdate?.(text(`${header}: check ${check.id} ${checkPassed(check) ? "passed" : "failed"}`, {})));
         const outcome = classify(run, checks, unknownChecks);
+        if (unknownChecks.length > 0) {
+          const known = Object.keys(commands);
+          outcome.unresolvedIssues.push(
+            `This workspace allows: ${known.length ? known.join(", ") : "no check ids"}. ` +
+              `Add argv checks to ${host.configPath}` +
+              (ctx.isProjectTrusted() ? ", or to the project's .pi/pi-profiles.json" : "; project .pi/pi-profiles.json checks load only once the project is trusted") +
+              ".",
+          );
+        }
         const result: ExecutionResult = {
           ...outcome,
           summary: run.summary,
