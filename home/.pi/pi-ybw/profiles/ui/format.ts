@@ -7,6 +7,22 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord } from "../core/executor-registry.ts";
 
+/**
+ * How a profile names its agents in the shared UI. The orchestrator runs
+ * executors you can steer; the advisor runs one tool-free request.
+ */
+export interface AgentNames {
+  /** Widget heading, e.g. `Executors`. */
+  title: string;
+  /** Singular noun, e.g. `executor`. */
+  noun: string;
+  /** Whether Enter in the viewer sends a steering message. */
+  steer: boolean;
+}
+
+export const EXECUTOR_NAMES: AgentNames = { title: "Executors", noun: "executor", steer: true };
+export const ADVISOR_NAMES: AgentNames = { title: "Advisor", noun: "advisor", steer: false };
+
 /** The subset of Pi's Theme these renderers use. */
 export interface Paint {
   fg(color: string, text: string): string;

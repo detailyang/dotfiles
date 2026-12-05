@@ -18,7 +18,7 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { elapsedMs, rightAlign, type Paint } from "./format.ts";
+import { elapsedMs, EXECUTOR_NAMES, rightAlign, type AgentNames, type Paint } from "./format.ts";
 
 const KEY = "pi-orchestrator-fleet";
 const LINGER_MS = 4_000;
@@ -41,9 +41,11 @@ function fleetTokens(count: number): string {
   return `↓ ${compact} tokens`;
 }
 
-export function fleetLines(rows: ExecutorRecord[], state: FleetState, paint: Paint, width: number, now = Date.now()): string[] {
+export function fleetLines(
+  rows: ExecutorRecord[], state: FleetState, paint: Paint, width: number, now = Date.now(), names: AgentNames = EXECUTOR_NAMES,
+): string[] {
   if (rows.length === 0) return [];
-  const hint = state.active ? "↑↓ select · enter view · esc back" : "esc to interrupt · ↓ to manage executors";
+  const hint = state.active ? "↑↓ select · enter view · esc back" : `esc to interrupt · ↓ to manage ${names.noun}s`;
   const gutter = (index: number) => (state.active && state.selected === index ? `${paint.fg("accent", "❯")} ` : "  ");
   const dot = (front: boolean) => (front ? paint.fg("accent", "●") : paint.fg("dim", "○"));
   const lines = [truncateToWidth(`  ${paint.fg("dim", hint)}`, width), ""];
@@ -80,11 +82,13 @@ export class FleetView {
   readonly state: FleetState = { active: false, selected: 0 };
   private readonly registry: ExecutorRegistry;
   private readonly open: (id: number) => Promise<void>;
+  private readonly names: AgentNames;
 
   /** `open` shows the overlay and resolves when it closes. */
-  constructor(registry: ExecutorRegistry, open: (id: number) => Promise<void>) {
+  constructor(registry: ExecutorRegistry, open: (id: number) => Promise<void>, names: AgentNames = EXECUTOR_NAMES) {
     this.registry = registry;
     this.open = open;
+    this.names = names;
     registry.subscribe(() => this.update());
   }
 
@@ -187,7 +191,7 @@ export class FleetView {
     this.ui.setWidget(KEY, (tui, theme) => {
       this.tui = tui;
       return {
-        render: (width: number) => fleetLines(this.rows(), this.state, theme as Paint, width),
+        render: (width: number) => fleetLines(this.rows(), this.state, theme as Paint, width, Date.now(), this.names),
         invalidate: () => { this.registered = false; this.tui = undefined; },
       };
     }, { placement: "belowEditor" });

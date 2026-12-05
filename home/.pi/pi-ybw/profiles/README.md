@@ -30,6 +30,13 @@ declares no tools, so the advisor only decides and plans. It refuses when the
 advisor model is the session model, and a failure returns an error the agent
 must report rather than a silent empty answer.
 
+It shares pi-orchestrator's UI. While the advisor thinks, it shows only in the
+`● Advisor` tree above the editor, with its answer streaming into the `⎿` line;
+the tool card stays empty. FleetView below the editor lists each consultation;
+`↓` then Enter opens the prompt and the answer as they stream, and `x` twice
+stops it. Once it answers, the transcript keeps one line and the answer's first
+line; expand it for the whole answer.
+
 ## pi-orchestrator
 
 The session model coordinates: it reads, plans, delegates, and reviews. Write

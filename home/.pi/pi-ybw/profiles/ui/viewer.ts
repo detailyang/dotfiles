@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { activity, statusIcon, stats, type Paint } from "./format.ts";
+import { activity, EXECUTOR_NAMES, statusIcon, stats, type AgentNames, type Paint } from "./format.ts";
 
 /** Top border, header, two separators, footer, bottom border. */
 const CHROME = 6;
@@ -64,8 +64,13 @@ export class ExecutorViewer implements Component, Focusable {
   private readonly keys: Keys | undefined;
   private readonly done: () => void;
   private readonly cwd: string;
+  private readonly names: AgentNames;
 
-  constructor(tui: TUI, registry: ExecutorRegistry, record: ExecutorRecord, paint: Paint, keys: Keys | undefined, cwd: string, done: () => void) {
+  constructor(
+    tui: TUI, registry: ExecutorRegistry, record: ExecutorRecord, paint: Paint, keys: Keys | undefined, cwd: string, done: () => void,
+    names: AgentNames = EXECUTOR_NAMES,
+  ) {
+    this.names = names;
     this.tui = tui;
     this.registry = registry;
     this.record = record;
@@ -93,7 +98,7 @@ export class ExecutorViewer implements Component, Focusable {
       this.close();
       return;
     }
-    if (matchesKey(data, "enter") && this.record.phase === "running") this.openComposer();
+    if (matchesKey(data, "enter") && this.names.steer && this.record.phase === "running") this.openComposer();
     else if (matchesKey(data, "x") && isActive(this.record)) {
       if (armed) {
         this.registry.stop(this.record.id);
@@ -131,8 +136,8 @@ export class ExecutorViewer implements Component, Focusable {
       this.composer = undefined;
       if (value.trim()) {
         this.notice = this.registry.steer(this.record.id, value)
-          ? "sent — the executor reads it after its current tool"
-          : "not sent: the executor is no longer running";
+          ? `sent — the ${this.names.noun} reads it after its current tool`
+          : `not sent: the ${this.names.noun} is no longer running`;
       }
       this.tui.requestRender();
     };
@@ -256,7 +261,7 @@ export class ExecutorViewer implements Component, Focusable {
     while (visible.length < height) visible.push("");
 
     const keys: string[] = [];
-    if (record.phase === "running") keys.push("enter steer");
+    if (this.names.steer && record.phase === "running") keys.push("enter steer");
     if (isActive(record)) keys.push(this.stopArmed ? paint.fg("warning", "x again to stop") : "x stop");
     keys.push("ctrl+o expand", "↑↓ scroll", "esc close");
     const more = this.follow ? "" : `  ${paint.fg("accent", `↓ ${max - this.scroll} more`)}`;

@@ -265,3 +265,26 @@ test("the outbox holds results until the coordinator's turn ends, then sends one
   assert.equal(sent[1]!.content, "C done");
   outbox.dispose();
 });
+
+test("the advisor card is empty while it thinks, then one line plus the answer", async () => {
+  const { adviceLines } = await import("../profiles/advisor.ts");
+  assert.deepEqual(adviceLines({ phase: "running", label: "q" }, false, paint), []);
+  const done = { phase: "done" as const, label: "Pratt or descent?", stats: "15 token", durationMs: 4_000, answer: "Use Pratt.\nIt handles precedence." };
+  assert.deepEqual(adviceLines(done, false, paint), ["✓ Advisor  Pratt or descent? · 15 token · 4.0s", "  ⎿  Use Pratt."]);
+  assert.match(adviceLines(done, true, paint).join("\n"), /Use Pratt\.\n  It handles precedence\./);
+  assert.equal(adviceLines({ phase: "failed", label: "q", error: "timed out" }, false, paint)[1], "  ⎿  timed out");
+});
+
+test("advisor rows use their own names and the viewer offers no steering", async () => {
+  const { ADVISOR_NAMES } = await import("../profiles/ui/format.ts");
+  const registry = new ExecutorRegistry();
+  const record = registry.create(spec("Pratt or descent?"));
+  record.session = fakeSession([{ role: "user", content: "q", timestamp: 0 }]).session;
+  registry.update(record, { phase: "running", startedAt: Date.now() });
+  assert.equal(widgetLines([record], paint, 100, Date.now(), ADVISOR_NAMES)[0], "● Advisor");
+  assert.match(fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES)[0]!, /↓ to manage advisors/);
+  const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } } as any, registry, record, paint, undefined, "/", () => {}, ADVISOR_NAMES);
+  assert.doesNotMatch(viewer.render(80).join("\n"), /enter steer/);
+  viewer.handleInput(ENTER);
+  assert.doesNotMatch(viewer.render(80).join("\n"), /steer ›/);
+});

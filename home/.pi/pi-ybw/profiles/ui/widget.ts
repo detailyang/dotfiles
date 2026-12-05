@@ -17,7 +17,7 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { activity, FRAME_MS, statusIcon, stats, type Paint } from "./format.ts";
+import { activity, EXECUTOR_NAMES, FRAME_MS, statusIcon, stats, type AgentNames, type Paint } from "./format.ts";
 
 /**
  * What the widget lists, as pi-subagents' `widgetMode`. `all` is the default:
@@ -26,8 +26,8 @@ import { activity, FRAME_MS, statusIcon, stats, type Paint } from "./format.ts";
  */
 export type WidgetMode = "all" | "background" | "off";
 
-const KEY = "pi-orchestrator-executors";
-const STATUS_KEY = "pi-orchestrator-executors";
+const KEY = "pi-profile-agents";
+const STATUS_KEY = "pi-profile-agents";
 /** Body lines before the rest fold into `+N more`. */
 const MAX_LINES = 12;
 const ERROR_LINGER_TURNS = 2;
@@ -35,7 +35,7 @@ const ERROR_LINGER_TURNS = 2;
 type WidgetUI = Pick<ExtensionUIContext, "setWidget" | "setStatus">;
 
 export function widgetLines(
-  records: ExecutorRecord[], paint: Paint, width: number, now = Date.now(),
+  records: ExecutorRecord[], paint: Paint, width: number, now = Date.now(), names: AgentNames = EXECUTOR_NAMES,
 ): string[] {
   const running = records.filter((record) => record.phase === "running" || record.phase === "checking");
   const queued = records.filter((record) => record.phase === "queued");
@@ -44,7 +44,7 @@ export function widgetLines(
   const active = running.length + queued.length > 0;
   const color = active ? "accent" : "dim";
   const clip = (line: string) => truncateToWidth(line, width);
-  const lines = [clip(`${paint.fg(color, active ? "●" : "○")} ${paint.fg(color, "Executors")}`)];
+  const lines = [clip(`${paint.fg(color, active ? "●" : "○")} ${paint.fg(color, names.title)}`)];
 
   const items: string[][] = [];
   const dot = paint.fg("dim", "·");
@@ -93,10 +93,12 @@ export class ExecutorWidget {
   private readonly age = new Map<number, number>();
   private readonly registry: ExecutorRegistry;
   mode: WidgetMode;
+  private readonly names: AgentNames;
 
-  constructor(registry: ExecutorRegistry, mode: WidgetMode = "all") {
+  constructor(registry: ExecutorRegistry, mode: WidgetMode = "all", names: AgentNames = EXECUTOR_NAMES) {
     this.registry = registry;
     this.mode = mode;
+    this.names = names;
     registry.subscribe(() => this.update());
   }
 
@@ -131,7 +133,7 @@ export class ExecutorWidget {
     const running = records.filter((record) => record.phase === "running" || record.phase === "checking").length;
     const queued = records.filter((record) => record.phase === "queued").length;
     const status = running + queued > 0
-      ? `${[running ? `${running} running` : "", queued ? `${queued} queued` : ""].filter(Boolean).join(", ")} executor${running + queued === 1 ? "" : "s"}`
+      ? `${[running ? `${running} running` : "", queued ? `${queued} queued` : ""].filter(Boolean).join(", ")} ${this.names.noun}${running + queued === 1 ? "" : "s"}`
       : undefined;
     if (status !== this.status) {
       this.ui.setStatus(STATUS_KEY, status);
@@ -154,7 +156,7 @@ export class ExecutorWidget {
     this.ui.setWidget(KEY, (tui, theme) => {
       this.tui = tui;
       return {
-        render: () => widgetLines(this.visible(), theme as Paint, tui.terminal.columns),
+        render: () => widgetLines(this.visible(), theme as Paint, tui.terminal.columns, Date.now(), this.names),
         invalidate: () => { this.registered = false; this.tui = undefined; },
       };
     }, { placement: "aboveEditor" });

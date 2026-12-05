@@ -22,6 +22,7 @@ export function createExtensionHarness(factory: ExtensionFactory) {
     },
     ui: { theme: { fg: (_color: string, text: string) => text, bold: (text: string) => text },
       setStatus() {}, setWidget() {}, confirm: async () => true,
+      onTerminalInput: () => () => {}, getEditorText: () => "",
       notify: (text: string) => notices.push(text) },
   };
   const pi = {
