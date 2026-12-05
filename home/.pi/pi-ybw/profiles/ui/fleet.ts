@@ -59,7 +59,7 @@ export function fleetLines(rows: ExecutorRecord[], state: FleetState, paint: Pai
     const selected = state.active && state.selected === index + 1;
     const label = selected ? paint.fg("text", record.label) : record.label;
     const tag = record.background ? paint.fg("dim", " (bg)") : "";
-    const left = `${gutter(index + 1)}${dot(state.viewing === record.id)} ${label}${tag}  ${paint.fg("muted", `#${record.id}`)}`;
+    const left = `${gutter(index + 1)}${dot(state.viewing === record.id)} ${label}${tag}`;
     const seconds = `${Math.round(elapsedMs(record, now) / 1000)}s`;
     const right = `${seconds} · ${fleetTokens(record.tokens)}`;
     lines.push(rightAlign(left, selected ? paint.fg("text", right) : paint.fg("dim", right), width));

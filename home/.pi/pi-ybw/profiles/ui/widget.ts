@@ -3,14 +3,13 @@
  *
  * ```
  * ● Executors
- * ├─ ⠹ Find TODOs  #1 · ↻3≤30 · 5 tool uses · 12.3s
+ * ├─ ✓ Count LOC · 3 tool uses · 4.0s
+ * ├─ ⠹ Find TODOs · 5 tool uses · 12.3k token · 12.3s
  * │    ⎿  reading 2 files…
- * ├─ ✓ Count LOC  #2 · ↻2≤30 · 3 tool uses · 4.0s verified
  * └─ ◦ 2 queued
  * ```
  *
- * Blocking executors already draw live in their tool card, so by default the
- * widget lists background executors only (`mode: "background"`). A finished
+ * It lists every executor, blocking ones included (see WidgetMode). A finished
  * executor stays for the rest of the turn it finished in; a failed one for two
  * more turns.
  */
@@ -49,14 +48,16 @@ export function widgetLines(
   const lines = [clip(`${paint.fg(color, active ? "●" : "○")} ${paint.fg(color, "Executors")}`)];
 
   const items: string[][] = [];
+  const dot = paint.fg("dim", "·");
+  // pi-subagents' renderFinishedLine: a clean finish needs no word, the rest say why.
   for (const record of finished) {
-    const failed = record.phase !== "done";
-    const outcome = record.outcome ? ` ${paint.fg(failed ? (record.phase === "stopped" ? "dim" : "error") : "dim", record.outcome)}` : "";
-    items.push([`${statusIcon(record, paint, now)} ${paint.fg("dim", record.label)}  ${paint.fg("dim", `#${record.id} · ${stats(record, now)}`)}${outcome}`]);
+    const status = record.phase === "stopped" ? paint.fg("dim", " stopped")
+      : record.phase === "failed" ? paint.fg("error", ` ${record.outcome ?? "failed"}`) : "";
+    items.push([`${statusIcon(record, paint, now)} ${paint.fg("dim", record.label)} ${dot} ${paint.fg("dim", stats(record, now))}${status}`]);
   }
   for (const record of running) {
     items.push([
-      `${statusIcon(record, paint, now)} ${paint.bold(record.label)}  ${paint.fg("muted", `#${record.id}`)} ${paint.fg("dim", "·")} ${paint.fg("dim", stats(record, now))}`,
+      `${statusIcon(record, paint, now)} ${paint.bold(record.label)} ${dot} ${paint.fg("dim", stats(record, now))}`,
       paint.fg("dim", `  ⎿  ${activity(record)}`),
     ]);
   }

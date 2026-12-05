@@ -242,7 +242,7 @@ export class ExecutorViewer implements Component, Focusable {
     const row = (line: string) => `${paint.fg("border", "│")} ${truncateToWidth(line, inner, "…", true)} ${paint.fg("border", "│")}`;
     const record = this.record;
 
-    const header = `${statusIcon(record, paint)} ${paint.bold(record.label)}  ${paint.fg("muted", `#${record.id}`)} ${paint.fg("dim", `· ${stats(record)}`)}`;
+    const header = `${statusIcon(record, paint)} ${paint.bold(record.label)} ${paint.fg("dim", `· ${stats(record)}`)}`;
     const meta = paint.fg("dim", `  ↳ ${record.model}${record.thinking ? ` · ${record.thinking}` : ""}${record.outcome ? ` · ${record.outcome}` : ""}`);
 
     const body = this.contentLines(inner);

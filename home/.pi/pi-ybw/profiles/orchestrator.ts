@@ -131,7 +131,7 @@ export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): stri
   const dot = ` ${paint.fg("dim", "·")} `;
   const statsText = [d.stats, formatMs(d.durationMs)].filter(Boolean).map((part) => paint.fg("dim", part)).join(dot);
   if (d.phase === "queued" || d.phase === "running" || d.phase === "checking") {
-    if (d.background) return [paint.fg("dim", `  ⎿  Running in background (#${d.id}) — ↓ to watch it`)];
+    if (d.background) return [paint.fg("dim", "  ⎿  Running in background — ↓ to watch it")];
     return [`${paint.fg("accent", d.frame ?? "⠋")} ${statsText}`, paint.fg("dim", `  ⎿  ${d.activity}`)];
   }
   const failed = d.phase === "failed";
@@ -303,7 +303,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     const lines = all.flatMap((d) => {
       const failed = d.phase !== "done";
       const icon = failed ? paint.fg("error", "✗") : paint.fg("success", "✓");
-      const head = `${icon} ${paint.bold(d.label)} ${paint.fg("dim", `#${d.id} ${d.outcome ?? d.phase}`)}`;
+      const head = `${icon} ${paint.bold(d.label)} ${paint.fg("dim", d.outcome ?? d.phase)}`;
       const statsLine = `  ${[d.stats, formatMs(d.durationMs)].filter(Boolean).map((part) => paint.fg("dim", part)).join(paint.fg("dim", " · "))}`;
       const report = (d.report ?? "").trim();
       const preview = expanded
@@ -323,10 +323,10 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         ctx.ui.notify("No executors in this session yet.", "info");
         return;
       }
-      const choices = [...records].reverse().map((record) => `#${record.id} ${record.label} — ${record.outcome ?? record.phase}`);
+      const choices = [...records].reverse().map((record) => `${record.label} — ${record.outcome ?? record.phase}`);
       const choice = await ctx.ui.select("Executors", choices);
-      const id = choice ? Number(/^#(\d+)/.exec(choice)?.[1]) : NaN;
-      if (Number.isInteger(id)) await fleet.view(id);
+      const picked = choice === undefined ? undefined : [...records].reverse()[choices.indexOf(choice)];
+      if (picked) await fleet.view(picked.id);
     },
   });
 

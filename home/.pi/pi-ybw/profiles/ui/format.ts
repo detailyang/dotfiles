@@ -1,7 +1,8 @@
 /**
  * Text forms shared by the tool card, the widget, FleetView, and the viewer.
  * They follow pi-subagents' agent-widget.ts so the two read the same:
- * `↻3≤30 · 5 tool uses · 33.8k token · 12.3s` and `⎿  reading 2 files…`.
+ * `5 tool uses · 33.8k token · 12.3s` and `⎿  reading 2 files…`. Rows carry
+ * no executor id or turn count: the label names the executor.
  */
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord } from "../core/executor-registry.ts";
@@ -34,10 +35,9 @@ export function elapsedMs(record: ExecutorRecord, now = Date.now()): number {
   return (record.endedAt ?? now) - (record.startedAt ?? record.queuedAt);
 }
 
-/** `↻3≤30 · 5 tool uses · 33.8k token · 12.3s`; turns and tools only once they exist. */
+/** `5 tool uses · 33.8k token · 12.3s`; tools and tokens only once they exist. */
 export function stats(record: ExecutorRecord, now = Date.now(), withTime = true): string {
   const parts: string[] = [];
-  if (record.turns > 0) parts.push(`↻${record.turns}≤${record.maxTurns}`);
   if (record.toolCalls > 0) parts.push(`${record.toolCalls} tool use${record.toolCalls === 1 ? "" : "s"}`);
   if (record.tokens > 0) parts.push(formatTokens(record.tokens));
   if (withTime) parts.push(formatMs(elapsedMs(record, now)));
