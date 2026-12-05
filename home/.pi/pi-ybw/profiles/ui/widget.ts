@@ -20,6 +20,12 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
 import { activity, FRAME_MS, statusIcon, stats, type Paint } from "./format.ts";
 
+/**
+ * What the widget lists. `all` is the default: a blocking executor also draws
+ * its own tool card, but that card scrolls away, and a widget that disagrees
+ * with FleetView about how many executors exist reads as a lost executor.
+ * `background` hides the blocking ones, which pi-subagents does by default.
+ */
 export type WidgetMode = "all" | "background" | "off";
 
 const KEY = "pi-orchestrator-executors";
@@ -88,7 +94,7 @@ export class ExecutorWidget {
   private readonly registry: ExecutorRegistry;
   mode: WidgetMode;
 
-  constructor(registry: ExecutorRegistry, mode: WidgetMode = "background") {
+  constructor(registry: ExecutorRegistry, mode: WidgetMode = "all") {
     this.registry = registry;
     this.mode = mode;
     registry.subscribe(() => this.update());

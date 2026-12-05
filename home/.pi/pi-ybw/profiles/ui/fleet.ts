@@ -98,8 +98,10 @@ export class FleetView {
   }
 
   rows(now = Date.now()): ExecutorRecord[] {
-    return this.registry.list().filter((record) => record.session !== undefined && (
-      isActive(record) || record.id === this.state.viewing || (record.endedAt !== undefined && now - record.endedAt < LINGER_MS)));
+    // Every executor, queued ones included: this list is the roster, and a
+    // queued executor is exactly the one you want to look at.
+    return this.registry.list().filter((record) =>
+      isActive(record) || record.id === this.state.viewing || (record.endedAt !== undefined && now - record.endedAt < LINGER_MS));
   }
 
   /** The focused component is Pi's editor, not a dialog or overlay. */

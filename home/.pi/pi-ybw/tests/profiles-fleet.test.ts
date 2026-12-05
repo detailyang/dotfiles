@@ -98,20 +98,34 @@ test("the widget draws the pi-subagents tree for background executors", () => {
   for (const width of [20, 40]) for (const line of widgetLines([reading, thinking], paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
 
-test("by default the widget leaves blocking executors to their tool card", () => {
+test("the widget lists every executor by default, like FleetView", () => {
   const registry = new ExecutorRegistry();
   const widget = new ExecutorWidget(registry);
   const blocking = registry.create(spec("blocking"));
   const bg = registry.create(spec("bg", true));
-  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id]);
-  widget.mode = "all";
-  assert.deepEqual(widget.visible().map((record) => record.id), [blocking.id, bg.id]);
-  registry.update(bg, { phase: "done" });
+  assert.deepEqual(widget.visible().map((record) => record.id), [blocking.id, bg.id], "a queued executor is listed");
+  assert.match(widgetLines(widget.visible(), paint, 200).at(-1)!, /◦ 2 queued/);
+  registry.update(blocking, { phase: "running", startedAt: Date.now() });
+  registry.update(bg, { phase: "running", startedAt: Date.now() });
+  const rows = widgetLines(widget.visible(), paint, 200);
+  assert.equal(rows.length, 5, "header plus a stats line and an activity line per executor");
+  assert.match(rows.join("\n"), /├─ \S blocking  #1 · [\s\S]*└─ \S bg  #2 · /);
   widget.mode = "background";
-  assert.equal(widget.visible().length, 1, "a finished row stays until the next turn");
+  assert.deepEqual(widget.visible().map((record) => record.id), [bg.id], "background hides the inline tool card's executor");
+  widget.mode = "all";
+  registry.update(bg, { phase: "done" });
+  assert.equal(widget.visible().length, 2, "a finished row stays until the next turn");
   widget.onTurn();
-  assert.equal(widget.visible().length, 0);
+  assert.equal(widget.visible().length, 1);
   widget.dispose();
+});
+
+test("FleetView lists a queued executor before it has a session", () => {
+  const registry = new ExecutorRegistry();
+  const fleet = new FleetView(registry, async () => {});
+  const queued = registry.create(spec("queued"));
+  assert.deepEqual(fleet.rows().map((record) => record.id), [queued.id]);
+  fleet.dispose();
 });
 
 test("FleetView takes ↓ only at an empty prompt and only while executors exist", () => {
