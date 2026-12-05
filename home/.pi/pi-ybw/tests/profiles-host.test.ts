@@ -123,6 +123,28 @@ test("delegate_executor runs an isolated executor outside Git and verifies with 
   assert.match(stdout, /pi-profiles\.json/);
 });
 
+test("delegate_executor calls in one message run in parallel and share one check run after both finish", (t) => {
+  const counter = "checks.log";
+  const f = fixture(t, {
+    orchestrator: { executor: { model: "scripted/cheap" } },
+    verification: { commands: { ok: [process.execPath, "-e", `require("fs").appendFileSync(${JSON.stringify(counter)}, "x")`] } },
+  });
+  const delegate = (label: string) => ({ tool: "delegate_executor", args: { label, task: `create made.txt (${label})` } });
+  const { stdout, requests } = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_CALLS: JSON.stringify([delegate("one"), delegate("two")]),
+  });
+  const executorStarts = requests.filter((request) => request.model === "cheap" && request.roles.length === 2);
+  assert.equal(executorStarts.length, 2);
+  // Both executors started before either finished: their first requests precede any final report.
+  const cheap = requests.filter((request) => request.model === "cheap").map((request) => request.roles.length);
+  assert.deepEqual(cheap.slice(0, 2), [2, 2]);
+  // The check ran once, after both executors, and both results reuse it.
+  assert.equal(readFileSync(join(f.cwd, counter), "utf8"), "x");
+  assert.equal(stdout.match(/Check ok .*passed/g)?.length, 2);
+  assert.equal(stdout.match(/Ran alongside 1 other executor/g)?.length, 2);
+  assert.match(stdout, /A concurrent executor also wrote .*made\.txt/);
+});
+
 test("a trusted project needs no verification config: its own test script is detected (zero config)", (t) => {
   const f = fixture(t, { orchestrator: { executor: { model: "scripted/cheap" } } }, {
     trust: true,

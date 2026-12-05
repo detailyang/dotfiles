@@ -6,7 +6,9 @@
  * Models:
  * - scripted/main: the session model. Its first reply calls the tool named in
  *   PI_SCRIPTED_TOOL with PI_SCRIPTED_ARGS (JSON), then it echoes the tool
- *   result. Without PI_SCRIPTED_TOOL it replies "main:<tools>|<sections>".
+ *   result. PI_SCRIPTED_CALLS (a JSON array of {tool, args}) sends several
+ *   calls in one message instead. Without either it replies
+ *   "main:<tools>|<sections>".
  * - scripted/strong: the advisor. It replies "advice:" + the question line.
  * - scripted/cheap: the executor. It writes PI_SCRIPTED_FILE, runs `true` in
  *   bash, then reports done.
@@ -70,7 +72,14 @@ export default function scriptedProvider(pi: ExtensionAPI): void {
         else content.push({ type: "text", text: "done: wrote the file and ran true" });
       } else {
         const tool = process.env.PI_SCRIPTED_TOOL;
-        if (tool && toolResults.length === 0) call(tool, JSON.parse(process.env.PI_SCRIPTED_ARGS ?? "{}"));
+        const calls = process.env.PI_SCRIPTED_CALLS;
+        if (calls && toolResults.length === 0) {
+          for (const entry of JSON.parse(calls) as Array<{ tool: string; args: Record<string, string> }>) {
+            content.push({ type: "toolCall", id: `call_${content.length + 1}`, name: entry.tool, arguments: { ...entry.args } });
+          }
+          stopReason = "toolUse";
+        } else if (calls) content.push({ type: "text", text: `main saw: ${toolResults.map((result) => text(result.content)).join("\n---\n")}` });
+        else if (tool && toolResults.length === 0) call(tool, JSON.parse(process.env.PI_SCRIPTED_ARGS ?? "{}"));
         else if (tool) content.push({ type: "text", text: `main saw: ${text(toolResults.at(-1)?.content)}` });
         else content.push({ type: "text", text: `main:${tools.join(",")}|${sections.join(",")}` });
       }

@@ -132,7 +132,7 @@ test("model references match provider/id with slashes in the id, or a unique bar
   assert.equal(resolveRole({ getAll: () => [model("x", false)] }, "advisor", "magpie/x", "high").thinking, "off");
 });
 
-test("budget caps reserve before a call, release refunds the slot, and one executor runs at a time", () => {
+test("budget caps reserve before a call and release refunds the slot", () => {
   const budget = new Budget({ maxCallsPerTurn: 1, maxDelegationsPerTurn: 2, maxDurationMs: 10_000 });
   const first = budget.reserveAdvisor();
   assert.ok(first.ok);
@@ -147,9 +147,10 @@ test("budget caps reserve before a call, release refunds the slot, and one execu
 
   const executor = budget.reserveExecutor();
   assert.ok(executor.ok);
-  const busy = budget.reserveExecutor();
-  assert.equal(busy.ok, false);
-  assert.match(!busy.ok ? busy.reason : "", /still running/);
+  // Concurrency belongs to the workspace gate; the budget only counts.
+  const parallel = budget.reserveExecutor();
+  assert.ok(parallel.ok);
+  parallel.reservation.release();
   executor.reservation.commit(1_000);
   assert.equal(budget.remainingMs, 9_000);
   const second = budget.reserveExecutor();

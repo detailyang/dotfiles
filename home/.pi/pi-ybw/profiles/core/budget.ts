@@ -19,7 +19,6 @@ export class Budget {
   private advisorCalls = 0;
   private delegations = 0;
   private delegatedMs = 0;
-  private executorBusy = false;
   private readonly limits: BudgetLimits;
 
   constructor(limits: BudgetLimits) {
@@ -41,7 +40,7 @@ export class Budget {
   snapshot() {
     return {
       advisorCalls: this.advisorCalls, delegations: this.delegations, delegatedMs: this.delegatedMs,
-      executorBusy: this.executorBusy, limits: this.limits,
+      limits: this.limits,
     };
   }
 
@@ -68,7 +67,6 @@ export class Budget {
   }
 
   reserveExecutor(): Reserve {
-    if (this.executorBusy) return { ok: false, reason: "Another executor is still running. Wait for its result before delegating again." };
     if (this.delegations >= this.limits.maxDelegationsPerTurn) {
       return { ok: false, reason: `Delegation limit reached: ${this.limits.maxDelegationsPerTurn} in this run. Report progress to the user instead.` };
     }
@@ -76,7 +74,6 @@ export class Budget {
       return { ok: false, reason: `Delegated time limit reached: ${Math.round(this.limits.maxDurationMs / 1000)}s in this run. Report progress to the user instead.` };
     }
     this.delegations += 1;
-    this.executorBusy = true;
     let settled = false;
     return {
       ok: true,
@@ -84,13 +81,11 @@ export class Budget {
         commit: (durationMs = 0) => {
           if (settled) return;
           settled = true;
-          this.executorBusy = false;
           this.delegatedMs += durationMs;
         },
         release: () => {
           if (settled) return;
           settled = true;
-          this.executorBusy = false;
           this.delegations -= 1;
         },
       },

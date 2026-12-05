@@ -35,7 +35,7 @@ The session model coordinates: it reads, plans, delegates, and reviews. Write
 tools are hidden, and a `tool_call` guard blocks any tool outside the allowlist,
 including calls from codemode scripts.
 
-`delegate_executor` runs one task in an in-process agent on the executor model,
+`delegate_executor` runs a task in an in-process agent on the executor model,
 with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads no
 extensions or skills. Its prompt tells it to read the workspace `AGENTS.md`
 or `CLAUDE.md` first. This isolates context and capability, not the file
@@ -48,9 +48,20 @@ result says what is known:
   result `failed` whatever the executor reported; no checks means
   `not_independently_verified`.
 
+Several `delegate_executor` calls in one message run in parallel, up to
+`executor.maxParallel` (default 4); more wait in a queue. A widget above the
+editor lists each running executor with its turn and latest tool call. The
+executors share the workspace, so the coordinator is told to give parallel
+tasks disjoint files, and:
+
+- checks wait until every running executor has finished, then run once on the
+  combined result; parallel results reuse that run instead of repeating it;
+- a result names files that a concurrent executor also wrote, and says when a
+  concurrent executor used the shell.
+
 Turns, time, delegations per prompt, and delegated time per prompt are hard
-caps, and one executor runs at a time. Escape cancels the executor and its
-checks; nothing is rolled back. Checks still running when Pi exits are killed.
+caps. Escape cancels the executors and their checks; nothing is rolled back.
+Checks still running when Pi exits are killed.
 
 ## Configuration
 
@@ -62,7 +73,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
   "advisor": { "model": "magpie/group/opus", "thinking": "high", "maxCallsPerTurn": 3 },
   "orchestrator": {
     "coordinator": { "defaultModel": "magpie/group/opus", "thinking": "high" },
-    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 30 }
+    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 30, "maxParallel": 4 }
   },
   "verification": { "commands": {} },
   "budget": { "maxDelegationsPerTurn": 4 }

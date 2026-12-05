@@ -30,7 +30,7 @@ export interface ProfilesConfig {
   };
   orchestrator: {
     coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[] };
-    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number };
+    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; maxParallel: number };
   };
   verification: {
     gitContext: "off" | "auto";
@@ -48,7 +48,7 @@ export function defaultConfig(): ProfilesConfig {
     },
     orchestrator: {
       coordinator: { allowedTools: ["read", "grep", "find", "ls"] },
-      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000 },
+      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, maxParallel: 4 },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
     budget: { maxDelegationsPerTurn: 4, maxDurationMs: 1_800_000 },
@@ -176,6 +176,7 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   e.thinking = read.thinking(executor, "thinking", "orchestrator.executor.") ?? e.thinking;
   e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 500);
   e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
+  e.maxParallel = read.int(executor, "maxParallel", "orchestrator.executor.", e.maxParallel, 1, 16);
 
   const verification = read.section(raw, "verification", "");
   const v = config.verification;
