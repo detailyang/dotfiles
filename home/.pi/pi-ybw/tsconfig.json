@@ -12,5 +12,5 @@
     "target": "ES2022",
     "types": ["node"]
   },
-  "include": ["extensions/**/*.ts", "tests/**/*.ts"]
+  "include": ["extensions/**/*.ts", "profiles/**/*.ts", "tests/**/*.ts"]
 }

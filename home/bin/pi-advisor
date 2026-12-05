@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Start Pi with the advisor execution profile. Plain `pi` never loads it; see
+# ~/.pi/pi-ybw/profiles/README.md.
+set -euo pipefail
+exec node "$HOME/.pi/pi-ybw/profiles/bin/pi-advisor.mjs" "$@"

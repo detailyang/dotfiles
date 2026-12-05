@@ -12,3 +12,5 @@ check "all skill roots have valid discovery metadata and resource links" \
     "python3 -B tests/validate-agent-skills.py"
 check "skill validator rejects malformed entries and broken resources" \
     "python3 -B tests/test-agent-skills.py"
+check "Pi execution profiles load only through their launchers, never by package discovery" \
+    "test -x home/bin/pi-advisor && test -x home/bin/pi-orchestrator && grep -Fq 'profiles/bin/pi-advisor.mjs' home/bin/pi-advisor && grep -Fq 'profiles/bin/pi-orchestrator.mjs' home/bin/pi-orchestrator && bash -n home/bin/pi-advisor && bash -n home/bin/pi-orchestrator && ! test -e home/.pi/pi-ybw/extensions/profiles && python3 -c 'import json,sys; sys.exit(any(\"profiles\" in p for p in json.load(open(\"home/.pi/pi-ybw/package.json\"))[\"pi\"][\"extensions\"]))'"

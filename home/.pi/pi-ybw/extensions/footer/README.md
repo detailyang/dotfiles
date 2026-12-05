@@ -3,7 +3,7 @@
 A one-line footer that fits phone and desktop terminals:
 
 ```text
-dotfiles (main)     Advisor · waiting  opus xhigh · 42%/356k · 87%
+dotfiles (main)     🌐 auto  opus xhigh · 42%/356k · 87%
 dotfiles (main)                                          opus xhigh · 42%
 ```
 

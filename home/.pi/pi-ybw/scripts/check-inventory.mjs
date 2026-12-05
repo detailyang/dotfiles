@@ -75,7 +75,10 @@ const extensionDocs = registered.extensions.flatMap((resource) => {
   });
 });
 
-for (const file of [...[...registered.skills, ...registered.prompts].flatMap(listMarkdownFiles), ...extensionDocs]) {
+// Launcher-only extensions live outside the registered resources on purpose.
+const unregisteredDocs = ["profiles/README.md"].map((file) => path.join(ROOT, file)).filter((file) => existsSync(file));
+
+for (const file of [...[...registered.skills, ...registered.prompts].flatMap(listMarkdownFiles), ...extensionDocs, ...unregisteredDocs]) {
   const text = readFileSync(file, "utf8").replace(CODE_FENCE_RE, "");
   const relativeFile = path.relative(ROOT, file);
 

@@ -1,0 +1,146 @@
+/**
+ * Host contract (design Phase 0): run the real `pi` CLI from this package's
+ * dependencies, offline, against the scripted provider. Each case checks what
+ * the model is actually sent, not what the extension intends.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { buildArgs } from "../profiles/launcher.mjs";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const CLI = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+const PROVIDER = join(ROOT, "tests/helpers/scripted-provider.ts");
+const ADVISOR = join(ROOT, "profiles/advisor.ts");
+const ORCHESTRATOR = join(ROOT, "profiles/orchestrator.ts");
+
+type Request = { model: string; tools: string[]; sections: string[]; reasoning: string | null; last: string; roles: string[] };
+
+function fixture(t: { after(fn: () => void): void }, config: unknown = {
+  advisor: { model: "scripted/strong", thinking: "high" },
+  orchestrator: { executor: { model: "scripted/cheap" } },
+  verification: { commands: { ok: [process.execPath, "-e", "0"], bad: [process.execPath, "-e", "process.exit(2)"] } },
+}) {
+  const root = mkdtempSync(join(tmpdir(), "pi-profiles-host-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "work");
+  mkdirSync(agentDir);
+  mkdirSync(cwd);
+  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
+  const log = join(root, "requests.jsonl");
+  const run = (args: string[], env: Record<string, string> = {}) => {
+    const result = spawnSync(process.execPath, [CLI, "--offline", "-e", PROVIDER, "--model", "scripted/main", ...args], {
+      cwd, encoding: "utf8", timeout: 60_000,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_SCRIPTED_LOG: log, PI_SCRIPTED_FILE: "made.txt", ...env },
+    });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const requests: Request[] = existsSync(log)
+      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+    rmSync(log, { force: true });
+    return { stdout: result.stdout.trim(), requests };
+  };
+  return { root, agentDir, cwd, run };
+}
+
+test("plain pi is untouched: no profile tools, sections, or session marker (C1)", (t) => {
+  const f = fixture(t);
+  const { requests } = f.run(["--no-session", "-p", "hi"]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0]!.tools, ["read", "bash", "edit", "write"]);
+  assert.ok(!requests[0]!.sections.some((name) => name.startsWith("pi_")));
+});
+
+test("pi-advisor keeps the native tools and adds ask_advisor plus its rules (C2, C5)", (t) => {
+  const f = fixture(t);
+  const { requests } = f.run(["-e", ADVISOR, "--no-session", "-p", "hi"]);
+  assert.deepEqual(requests[0]!.tools, ["read", "bash", "edit", "write", "ask_advisor"]);
+  assert.ok(requests[0]!.sections.includes("pi_advisor_profile"));
+});
+
+test("ask_advisor consults the configured model through the host registry, with session context (C3)", (t) => {
+  const f = fixture(t);
+  const { stdout, requests } = f.run(["-e", ADVISOR, "--no-session", "-p", "fix the bug"], {
+    PI_SCRIPTED_TOOL: "ask_advisor", PI_SCRIPTED_ARGS: JSON.stringify({ question: "which fix?", context: "TypeError at a.ts:3" }),
+  });
+  const advisor = requests.find((request) => request.model === "strong")!;
+  assert.deepEqual(advisor.tools, []);
+  assert.equal(advisor.reasoning, "high");
+  assert.match(advisor.last, /### User\nfix the bug/);
+  assert.match(advisor.last, /TypeError at a\.ts:3/);
+  assert.match(stdout, /advice:which fix\?/);
+  // The main session model is never switched.
+  assert.deepEqual(requests.map((request) => request.model), ["main", "strong", "main"]);
+});
+
+test("the advisor refuses when it is the session model, without spending a call", (t) => {
+  const f = fixture(t, { advisor: { model: "scripted/main" } });
+  const { stdout, requests } = f.run(["-e", ADVISOR, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "ask_advisor", PI_SCRIPTED_ARGS: JSON.stringify({ question: "q" }),
+  });
+  assert.match(stdout, /already running/);
+  assert.deepEqual(requests.map((request) => request.model), ["main", "main"]);
+});
+
+test("pi-orchestrator hides write tools from the coordinator and blocks them if called (C6)", (t) => {
+  const f = fixture(t);
+  const listed = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"]);
+  assert.deepEqual(listed.requests[0]!.tools, ["read", "delegate_executor", "grep", "find", "ls"]);
+  assert.ok(listed.requests[0]!.sections.includes("pi_orchestrator_profile"));
+
+  const blocked = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "bash", PI_SCRIPTED_ARGS: JSON.stringify({ command: "touch pwned" }),
+  });
+  assert.doesNotMatch(blocked.stdout, /main saw: $/);
+  assert.equal(existsSync(join(f.cwd, "pwned")), false);
+});
+
+test("delegate_executor runs an isolated executor outside Git and verifies with trusted argv checks (C4)", (t) => {
+  const f = fixture(t);
+  const { stdout, requests } = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", verify: ["ok", "bad", "typo"] }),
+  });
+  assert.equal(readFileSync(join(f.cwd, "made.txt"), "utf8"), "made by executor\n");
+  const executor = requests.filter((request) => request.model === "cheap");
+  assert.equal(executor.length, 3);
+  assert.deepEqual(executor[0]!.tools, ["read", "bash", "edit", "write"]);
+  assert.deepEqual(executor[0]!.roles, ["system", "user"]);
+  assert.match(executor[0]!.last, /^create made\.txt$/);
+  assert.match(stdout, /Status: failed; verification: failed/);
+  assert.match(stdout, /Files written by edit\/write: made\.txt/);
+  assert.match(stdout, /used the shell/);
+  assert.match(stdout, /Check ok .*passed/);
+  assert.match(stdout, /Check bad .*FAILED/);
+  assert.match(stdout, /Unknown check id "typo"/);
+});
+
+test("profiles record a session marker and usage reaches the session (C9, Pi 1.7 path)", (t) => {
+  const f = fixture(t);
+  const sessions = join(f.root, "sessions");
+  f.run(["-e", ADVISOR, "--session-dir", sessions, "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "ask_advisor", PI_SCRIPTED_ARGS: JSON.stringify({ question: "q" }),
+  });
+  const [file] = readdirSync(sessions);
+  const entries = readFileSync(join(sessions, file!), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(entries.some((entry) => entry.type === "custom" && entry.customType === "pi-profile" && entry.data.profile === "advisor"));
+  const usageEntries = entries.filter((entry) => entry.type === "usage");
+  const toolResult = entries.find((entry) => entry.message?.role === "toolResult")?.message;
+  // Exactly one path carries the advisor's usage: appendUsage (1.8+) or the tool result (1.7).
+  assert.equal(usageEntries.length + (toolResult?.usage ? 1 : 0), 1);
+});
+
+test("the launcher argv works with the real CLI parser for each mode (C2, C7)", (t) => {
+  const f = fixture(t, { orchestrator: { coordinator: { defaultModel: "scripted/main" } } });
+  const args = buildArgs("orchestrator", ["--mode", "json", "-p", "hi"], { dir: f.agentDir })
+    .filter((arg, index, all) => !(arg === "--model" || all[index - 1] === "--model"));
+  const result = spawnSync(process.execPath, [CLI, "--offline", "-e", PROVIDER, "--model", "scripted/main", ...args], {
+    cwd: f.cwd, encoding: "utf8", timeout: 60_000, env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /"type":"agent_end"/);
+  assert.ok(readdirSync(join(f.agentDir, "sessions-orchestrator")).length > 0);
+});
