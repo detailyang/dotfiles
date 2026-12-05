@@ -15,29 +15,51 @@ export interface Paint {
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/** `1.7s` under a minute, then `2m05s`. */
 export function elapsed(record: ExecutorRecord, now = Date.now()): string {
-  const from = record.startedAt ?? record.queuedAt;
-  const seconds = Math.max(0, Math.round(((record.endedAt ?? now) - from) / 1000));
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+  const ms = Math.max(0, (record.endedAt ?? now) - (record.startedAt ?? record.queuedAt));
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 export function statusIcon(record: ExecutorRecord, paint: Paint, now = Date.now()): string {
   switch (record.phase) {
-    case "queued": return paint.fg("dim", "○");
+    case "queued": return paint.fg("muted", "◦");
     case "running":
-    case "checking": return paint.fg("accent", SPINNER[Math.floor(now / 100) % SPINNER.length]!);
+    case "checking": return paint.fg("accent", SPINNER[Math.floor(now / 80) % SPINNER.length]!);
     case "done": return paint.fg("success", "✓");
     case "failed": return paint.fg("error", "✗");
-    case "stopped": return paint.fg("warning", "■");
+    case "stopped": return paint.fg("dim", "■");
   }
+}
+
+const TOOL_VERBS: Record<string, string> = {
+  read: "reading", bash: "running command", edit: "editing", write: "writing",
+  grep: "searching", find: "finding files", ls: "listing",
+};
+
+function firstLine(text: string, max = 60): string {
+  const line = text.split("\n").find((candidate) => candidate.trim())?.trim() ?? "";
+  return line.length <= max ? line : `${line.slice(0, max)}…`;
 }
 
 /** What the executor is doing now, or how it ended. */
 export function activity(record: ExecutorRecord): string {
   switch (record.phase) {
     case "queued": return "queued";
-    case "checking": return "running checks";
-    case "running": return record.last ? `turn ${record.turns} · ${record.last}` : "starting";
+    case "checking": return record.note ?? "running checks…";
+    case "running": {
+      if (record.activeTools.size > 0) {
+        const counts = new Map<string, number>();
+        for (const name of record.activeTools.values()) {
+          const verb = TOOL_VERBS[name] ?? name;
+          counts.set(verb, (counts.get(verb) ?? 0) + 1);
+        }
+        return [...counts].map(([verb, n]) => (n > 1 ? `${verb} ${n} ${verb === "searching" ? "patterns" : "files"}` : verb)).join(", ") + "…";
+      }
+      return firstLine(record.responseText) || "thinking…";
+    }
     default: return record.outcome ?? record.phase;
   }
 }
@@ -51,24 +73,65 @@ export function rightAlign(left: string, right: string, width: number): string {
 }
 
 export interface FleetView {
-  /** Index into `rows`; -1 is `main`. */
+  /** Index into `rows`. */
   selected: number;
   /** Arrow keys move the selection instead of reaching the editor. */
   focused: boolean;
 }
 
+/** Most rows the widget draws; the rest fold into one `+N more` line. */
+export const MAX_ROWS = 8;
+
+function stats(record: ExecutorRecord, now: number): string {
+  const parts: string[] = [];
+  if (record.turns > 0) parts.push(`↻${record.turns}`);
+  if (record.toolCalls > 0) parts.push(`${record.toolCalls} tool use${record.toolCalls === 1 ? "" : "s"}`);
+  parts.push(elapsed(record, now));
+  return parts.join(" · ");
+}
+
+/**
+ * The `● Agents` tree above the editor, after pi-subagents: running executors
+ * take two lines (header and `⎿` activity), finished ones one line, queued
+ * ones fold into a count.
+ */
 export function fleetLines(rows: ExecutorRecord[], view: FleetView, width: number, paint: Paint, now = Date.now()): string[] {
   if (rows.length === 0) return [];
-  const running = rows.filter((record) => isActive(record)).length;
-  const hint = view.focused ? "↑↓ select · enter open · x stop · esc back" : "↓ to manage executors";
-  const lines = [rightAlign(paint.fg("dim", `  ${running} running`), paint.fg("dim", hint), width)];
-  const cursor = (index: number) => (view.focused && view.selected === index ? paint.fg("accent", "❯ ") : "  ");
-  lines.push(truncateToWidth(`${cursor(-1)}${view.focused && view.selected === -1 ? paint.bold("main") : paint.fg("dim", "main")}`, width));
-  rows.forEach((record, index) => {
-    const name = view.focused && view.selected === index ? paint.bold(record.label) : record.label;
-    const tag = record.background ? paint.fg("dim", " bg") : "";
-    const left = `${cursor(index)}${statusIcon(record, paint, now)} ${paint.fg("dim", `#${record.id}`)} ${name}${tag}  ${paint.fg("muted", activity(record))}`;
-    lines.push(rightAlign(left, paint.fg("dim", `${record.toolCalls} tools · ${elapsed(record, now)}`), width));
+  const live = rows.some((record) => record.phase !== "queued" && isActive(record));
+  const queued = rows.filter((record) => record.phase === "queued");
+  const shown = rows.filter((record) => record.phase !== "queued");
+  const hint = view.focused ? "↑↓ select · enter open · x stop · esc back" : "↓ manage";
+  const color = live || queued.length ? "accent" : "dim";
+  const lines = [rightAlign(`${paint.fg(color, live || queued.length ? "●" : "○")} ${paint.fg(color, "Executors")}`, paint.fg("dim", hint), width)];
+
+  type Item = { head: string; detail?: string };
+  const items: Item[] = [];
+  for (const record of shown.slice(0, MAX_ROWS)) {
+    const selected = view.focused && rows.indexOf(record) === view.selected;
+    const cursor = selected ? paint.fg("accent", "❯") : " ";
+    const name = paint.bold(selected ? paint.fg("accent", record.label) : record.label);
+    const tag = record.background ? paint.fg("dim", " (bg)") : "";
+    if (isActive(record)) {
+      items.push({
+        head: `${cursor}${statusIcon(record, paint, now)} ${name}${tag}  ${paint.fg("muted", `#${record.id}`)} ${paint.fg("dim", "·")} ${paint.fg("dim", stats(record, now))}`,
+        detail: paint.fg("dim", `⎿  ${activity(record)}`),
+      });
+    } else {
+      const outcome = record.phase === "done" ? paint.fg("dim", activity(record))
+        : paint.fg(record.phase === "failed" ? "error" : "dim", activity(record));
+      items.push({ head: `${cursor}${statusIcon(record, paint, now)} ${name}${tag}  ${paint.fg("muted", `#${record.id}`)} ${outcome} ${paint.fg("dim", `· ${stats(record, now)}`)}` });
+    }
+  }
+  const hidden = shown.length - Math.min(shown.length, MAX_ROWS);
+  if (hidden > 0) items.push({ head: ` ${paint.fg("dim", `+${hidden} more`)}` });
+  if (queued.length > 0) {
+    const selected = view.focused && queued.some((record) => rows.indexOf(record) === view.selected);
+    items.push({ head: `${selected ? paint.fg("accent", "❯") : " "}${paint.fg("muted", "◦")} ${paint.fg("dim", `${queued.length} queued`)}` });
+  }
+  items.forEach((item, index) => {
+    const last = index === items.length - 1;
+    lines.push(truncateToWidth(`${paint.fg("dim", last ? "└─" : "├─")}${item.head}`, width));
+    if (item.detail) lines.push(truncateToWidth(`${paint.fg("dim", last ? "  " : "│ ")}    ${item.detail}`, width));
   });
   return lines;
 }

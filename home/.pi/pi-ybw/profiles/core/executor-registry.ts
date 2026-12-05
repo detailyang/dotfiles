@@ -5,7 +5,7 @@
  * conversation. Each record owns an AbortController, so stopping one executor
  * from the UI leaves its siblings and the coordinator running.
  */
-import type { Agent } from "@earendil-works/pi-agent-core";
+import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 
 export type ExecutorPhase = "queued" | "running" | "checking" | "done" | "failed" | "stopped";
 
@@ -24,6 +24,12 @@ export interface ExecutorRecord {
   touchedFiles: number;
   /** Latest tool call, e.g. `edit src/a.ts`. */
   last?: string;
+  /** Tools running now, by call id; the widget shows them as `reading…`. */
+  readonly activeTools: Map<string, string>;
+  /** Text of the reply being streamed now, for the widget's activity line. */
+  responseText: string;
+  /** Overrides the activity line while checks wait, e.g. `waiting for 2 executors`. */
+  note?: string;
   /** One-line outcome once finished, e.g. `verified` or `failed: check test`. */
   outcome?: string;
   /** The live agent; kept after the run so its transcript stays readable. */
@@ -39,7 +45,7 @@ export class ExecutorRegistry {
   create(init: Pick<ExecutorRecord, "label" | "task" | "model" | "background">): ExecutorRecord {
     const record: ExecutorRecord = {
       ...init, id: this.nextId++, phase: "queued", queuedAt: Date.now(),
-      turns: 0, toolCalls: 0, touchedFiles: 0, controller: new AbortController(),
+      turns: 0, toolCalls: 0, touchedFiles: 0, activeTools: new Map(), responseText: "", controller: new AbortController(),
     };
     this.records.set(record.id, record);
     this.changed();
@@ -59,8 +65,20 @@ export class ExecutorRegistry {
     return this.list().filter((record) => isActive(record));
   }
 
-  update(record: ExecutorRecord, patch: Partial<Omit<ExecutorRecord, "id" | "controller">>): void {
+  /** Follow the executor's live activity: running tools and streamed reply text. */
+  track(record: ExecutorRecord, event: AgentEvent): void {
+    if (event.type === "tool_execution_start") record.activeTools.set(event.toolCallId, event.toolName);
+    else if (event.type === "tool_execution_end") record.activeTools.delete(event.toolCallId);
+    else if (event.type === "message_start" && event.message.role === "assistant") record.responseText = "";
+    else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      record.responseText += event.assistantMessageEvent.delta;
+    }
+    this.changed();
+  }
+
+  update(record: ExecutorRecord, patch: Partial<Omit<ExecutorRecord, "id" | "controller" | "activeTools">>): void {
     Object.assign(record, patch);
+    if (!isActive(record)) record.activeTools.clear();
     if (!isActive(record) && record.endedAt === undefined) record.endedAt = Date.now();
     this.changed();
   }

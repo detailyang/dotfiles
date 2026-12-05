@@ -257,7 +257,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
           onAgent: (agent) => {
             record.agent = agent;
             // Streaming text and tool results change the transcript between progress events.
-            agent.subscribe(() => registry.changed());
+            agent.subscribe((event) => registry.track(record, event));
           },
           onProgress: (p) => {
             registry.update(record, { turns: p.turns, toolCalls: p.toolCalls, touchedFiles: p.touchedFiles, last: p.last });
@@ -272,9 +272,11 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       const runnable = requested.filter((id) => commands[id]);
       const checks: CheckResult[] = [];
       if (run.status !== "cancelled" && runnable.length > 0) {
-        registry.update(record, { phase: "checking" });
-        if (gate.running > 0) progress(`waiting for ${gate.running} concurrent executor(s) before checks…`);
+        const waiting = gate.running > 0 ? "waiting for other executors before checks…" : undefined;
+        registry.update(record, { phase: "checking", note: waiting });
+        if (waiting) progress(waiting);
         const quiet = await gate.quiet(signal);
+        registry.update(record, { note: undefined });
         if (quiet) {
           try {
             for (const id of runnable) {

@@ -1,8 +1,8 @@
 /**
- * The executor list below the editor. `↓` at an empty prompt moves focus into
- * it; `↑`/`↓` select, Enter opens the viewer, `x` twice stops the selected
- * executor, Esc returns to the prompt. Typing at a non-empty prompt is never
- * intercepted.
+ * The `● Executors` tree above the editor. `↓` at an empty prompt moves focus
+ * into it; `↑`/`↓` select, Enter opens the viewer, `x` twice stops the
+ * selected executor, Esc or `↑` past the first row returns to the prompt.
+ * Typing at a non-empty prompt is never intercepted.
  *
  * Rows: every active executor, plus finished ones for a short while, plus the
  * one whose viewer is open.
@@ -15,7 +15,7 @@ import { ExecutorViewer } from "./viewer.ts";
 
 const WIDGET = "pi-orchestrator-fleet";
 const LINGER_MS = 8_000;
-const TICK_MS = 150;
+const TICK_MS = 80;
 
 type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText" | "custom" | "notify">;
 
@@ -26,7 +26,7 @@ export class FleetList {
   private tui: TUI | undefined;
   private registered = false;
   private timer: ReturnType<typeof setInterval> | undefined;
-  private readonly view: FleetView = { selected: -1, focused: false };
+  private readonly view: FleetView = { selected: 0, focused: false };
   private selectedId: number | undefined;
   private viewing: number | undefined;
   private stopArmed: number | undefined;
@@ -56,9 +56,11 @@ export class FleetList {
     this.ui = undefined;
   }
 
+  /** Widget order: started executors oldest first, then the queue. */
   rows(now = Date.now()): ExecutorRecord[] {
-    return this.registry.list().filter((record) =>
+    const visible = this.registry.list().filter((record) =>
       isActive(record) || record.id === this.viewing || (record.endedAt !== undefined && now - record.endedAt < LINGER_MS));
+    return [...visible.filter((record) => record.phase !== "queued"), ...visible.filter((record) => record.phase === "queued")];
   }
 
   /** Open the viewer for an executor; resolves when it closes. */
@@ -81,12 +83,12 @@ export class FleetList {
 
   private syncSelection(rows: ExecutorRecord[]): void {
     const index = this.selectedId === undefined ? -1 : rows.findIndex((record) => record.id === this.selectedId);
-    this.view.selected = index >= 0 ? index : Math.min(this.view.selected, rows.length - 1);
+    this.view.selected = index >= 0 ? index : Math.max(0, Math.min(this.view.selected, rows.length - 1));
     this.selectedId = rows[this.view.selected]?.id;
   }
 
   private move(delta: number, rows: ExecutorRecord[]): void {
-    this.view.selected = Math.max(-1, Math.min(rows.length - 1, this.view.selected + delta));
+    this.view.selected = Math.max(0, Math.min(rows.length - 1, this.view.selected + delta));
     this.selectedId = rows[this.view.selected]?.id;
   }
 
@@ -111,12 +113,11 @@ export class FleetList {
     const selected = rows[this.view.selected];
     if (matchesKey(data, "escape")) this.view.focused = false;
     else if (matchesKey(data, "up")) {
-      if (this.view.selected === -1) this.view.focused = false;
+      if (this.view.selected === 0) this.view.focused = false;
       else this.move(-1, rows);
     } else if (matchesKey(data, "down")) this.move(1, rows);
     else if (matchesKey(data, "enter")) {
       if (selected) void this.open(selected.id);
-      else this.view.focused = false;
     } else if (matchesKey(data, "x") && selected && isActive(selected)) {
       if (armed === selected.id) {
         this.registry.stop(selected.id);
@@ -146,7 +147,11 @@ export class FleetList {
       this.timer = undefined;
       return;
     }
-    this.timer ??= setInterval(() => this.update(), TICK_MS);
+    if (!this.timer) {
+      this.timer = setInterval(() => this.update(), TICK_MS);
+      // A spinner must never keep Pi (or a test) alive.
+      this.timer.unref?.();
+    }
     if (this.registered) {
       this.tui?.requestRender();
       return;
@@ -162,6 +167,6 @@ export class FleetList {
         },
         invalidate: () => {},
       };
-    }, { placement: "belowEditor" });
+    }, { placement: "aboveEditor" });
   }
 }

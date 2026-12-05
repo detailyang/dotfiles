@@ -81,9 +81,9 @@ test("fleet keys select, open, stop with confirmation, and return to the prompt"
   h.registry.update(a, { phase: "running" });
   h.registry.update(b, { phase: "running" });
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^❯ /);
+  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^├─❯/);
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("beta"))!, /^❯ /);
+  assert.match(h.render().find((line: string) => line.includes("beta"))!, /^└─❯/);
   h.key(ENTER);
   assert.deepEqual(h.opened, [b.id]);
 
@@ -94,9 +94,9 @@ test("fleet keys select, open, stop with confirmation, and return to the prompt"
   assert.equal(b.controller.signal.aborted, true);
   assert.equal(a.controller.signal.aborted, false);
 
-  // Up past the first row reaches `main`, and up again returns to the prompt.
-  h.key(UP); h.key(UP);
-  assert.match(h.render()[1]!, /^❯ main/);
+  // Up past the first row returns to the prompt.
+  h.key(UP);
+  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^├─❯/);
   assert.deepEqual(h.key(UP), { consume: true });
   assert.equal(h.key("a"), undefined, "the prompt gets keys again");
   h.key(DOWN);
@@ -111,10 +111,36 @@ test("finished executors linger, then the widget clears", () => {
   assert.equal(h.fleet.rows().length, 1);
   h.registry.update(a, { phase: "done", outcome: "verified" });
   assert.equal(h.fleet.rows().length, 1);
-  assert.match(h.render().join("\n"), /✓ #1 a .*verified/);
+  assert.match(h.render().join("\n"), /○ Executors[\s\S]*└─ ✓ a  #1 verified · /);
   assert.equal(h.fleet.rows(a.endedAt! + 60_000).length, 0);
   h.fleet.dispose();
   assert.equal(h.widget(), undefined);
+});
+
+test("the widget draws the pi-subagents tree: running rows with activity, finished rows, queued count", () => {
+  const registry = new ExecutorRegistry();
+  const reading = registry.create({ label: "Find TODOs", task: "t", model: "m", background: false });
+  const thinking = registry.create({ label: "Count LOC", task: "t", model: "m", background: true });
+  const done = registry.create({ label: "Summarize", task: "t", model: "m", background: false });
+  const waiting = [1, 2, 3].map(() => registry.create({ label: "later", task: "t", model: "m", background: false }));
+  registry.update(reading, { phase: "running", startedAt: 0, turns: 2, toolCalls: 3 });
+  reading.activeTools.set("c1", "read");
+  reading.activeTools.set("c2", "read");
+  registry.update(thinking, { phase: "running", startedAt: 0 });
+  registry.update(done, { phase: "done", startedAt: 0, outcome: "verified" });
+  done.endedAt = 4_000;
+  const rows = [reading, thinking, done, ...waiting];
+  assert.deepEqual(fleetLines(rows, { selected: 0, focused: false }, 200, paint, 1_700).map((line) => line.trimEnd()), [
+    "● Executors" + " ".repeat(181) + "↓ manage",
+    "├─ ⠙ Find TODOs  #1 · ↻2 · 3 tool uses · 1.7s",
+    "│     ⎿  reading 2 files…",
+    "├─ ⠙ Count LOC (bg)  #2 · 1.7s",
+    "│     ⎿  thinking…",
+    "├─ ✓ Summarize  #3 verified · 4.0s",
+    "└─ ◦ 3 queued",
+  ].map((line) => line.trimEnd()));
+  thinking.responseText = "I will start by reading the README.\nThen more.";
+  assert.match(fleetLines(rows, { selected: 0, focused: false }, 200, paint, 1_700).join("\n"), /⎿  I will start by reading the README\./);
 });
 
 test("fleet lines never exceed the width", () => {

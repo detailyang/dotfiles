@@ -69,20 +69,24 @@ back. Executors still running when Pi exits are stopped.
 
 ### Executor list
 
-A list below the editor shows each executor while it runs and for a few seconds
-after it ends:
+While executors run, a tree above the editor shows each one, as pi-subagents
+does. Running executors show what they are doing now; finished ones stay for a
+few seconds with their outcome; queued ones fold into a count:
 
 ```
-  2 running                                     ↓ to manage executors
-  main
-  ⠹ #1 add parser tests  turn 3 · edit tests/parse.test.ts   4 tools · 21s
-  ✓ #2 fix README bg  verified                                3 tools · 9s
+● Executors                                                     ↓ manage
+├─ ⠹ Find TODO/FIXME comments  #1 · ↻3 · 4 tool uses · 12.4s
+│     ⎿  reading 2 files…
+├─ ⠹ Count files and LOC (bg)  #2 · 1.7s
+│     ⎿  thinking…
+├─ ✓ Summarize README  #3 verified · ↻3 · 2 tool uses · 9.0s
+└─ ◦ 2 queued
 ```
 
 | Key | Effect |
 | --- | --- |
 | `↓` at an empty prompt | Move into the list. |
-| `↑` / `↓` | Select; `↑` past `main` returns to the prompt. |
+| `↑` / `↓` | Select; `↑` past the first row returns to the prompt. |
 | `Enter` | Open the selected executor's conversation. |
 | `x` twice | Stop the selected executor only. |
 | `Esc` or any other key | Return to the prompt. |
