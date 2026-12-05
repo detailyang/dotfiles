@@ -64,6 +64,7 @@ test("config keeps valid fields, warns on invalid ones, and only takes argv arra
   assert.deepEqual(config.orchestrator.coordinator.allowedTools, ["read", "grep"]);
   assert.deepEqual(config.verification.commands, { test: { argv: ["npm", "test"] }, typecheck: { argv: ["npx", "tsc"], timeoutMs: 5_000 } });
   assert.equal(warnings.length, 3, warnings.join("\n"));
+  assert.match(parseConfig({ budget: { maxDelegationsPerTurn: 4 } }).warnings.join("\n"), /budget is no longer used/);
 });
 
 test("project checks only merge into the user's checks when the project is trusted", (t) => {
@@ -130,8 +131,8 @@ test("model references match provider/id with slashes in the id, or a unique bar
   assert.equal(resolveRole({ getAll: () => [model("x", false)] }, "advisor", "magpie/x", "high").thinking, "off");
 });
 
-test("budget caps reserve before a call and release refunds the slot", () => {
-  const budget = new Budget({ maxCallsPerTurn: 1, maxDelegationsPerTurn: 2, maxDurationMs: 10_000 });
+test("the advisor cap reserves before a call and release refunds the slot", () => {
+  const budget = new Budget({ maxCallsPerTurn: 1 });
   const first = budget.reserveAdvisor();
   assert.ok(first.ok);
   assert.equal(budget.reserveAdvisor().ok, false);
@@ -142,21 +143,6 @@ test("budget caps reserve before a call and release refunds the slot", () => {
   assert.equal(budget.reserveAdvisor().ok, false);
   budget.startRun();
   assert.ok(budget.reserveAdvisor().ok);
-
-  const executor = budget.reserveExecutor();
-  assert.ok(executor.ok);
-  // Concurrency belongs to the workspace gate; the budget only counts.
-  const parallel = budget.reserveExecutor();
-  assert.ok(parallel.ok);
-  parallel.reservation.release();
-  executor.reservation.commit(1_000);
-  assert.equal(budget.remainingMs, 9_000);
-  const second = budget.reserveExecutor();
-  assert.ok(second.ok);
-  second.reservation.commit(9_000);
-  assert.equal(budget.remainingMs, 0);
-  const overBoth = budget.reserveExecutor();
-  assert.match(!overBoth.ok ? overBoth.reason : "", /Delegation limit|time limit/);
 });
 
 test("usage goes to pi.appendUsage when it exists, else onto the tool result, never both", () => {
@@ -196,7 +182,7 @@ test("only a user cancel refunds an advisor call", async () => {
   }
   assert.equal(refundsAdvisorCall(new Error("x")), false);
 
-  const budget = new Budget({ maxCallsPerTurn: 2, maxDelegationsPerTurn: 1, maxDurationMs: 1_000 });
+  const budget = new Budget({ maxCallsPerTurn: 2 });
   for (let index = 0; index < 2; index += 1) {
     const reserve = budget.reserveAdvisor();
     assert.ok(reserve.ok);
@@ -356,7 +342,7 @@ test("at the turn cap the executor is asked to wrap up, then stopped after the g
 
   const looping = fakeSessions(cwd, [() => toolCall("write", { path: "loop.txt", content: "x" })]);
   const capped = await runSessionExecutor({ sessions: looping.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, graceTurns: 1, timeoutMs: 5_000 });
-  assert.equal(capped.status, "budget_exceeded");
+  assert.equal(capped.status, "limit_reached");
   assert.match(capped.stopReason ?? "", /2-turn limit/);
   assert.equal(looping.calls(), 3);
   assert.deepEqual(capped.touchedFiles, [join(cwd, "loop.txt")]);
@@ -378,7 +364,7 @@ test("executor reports cancel and model errors", async (t) => {
 
   const slow = fakeSessions(cwd, [(signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(message([], "aborted"))))]);
   const timedOut = await runSessionExecutor({ sessions: slow.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 5, timeoutMs: 30 });
-  assert.equal(timedOut.status, "budget_exceeded");
+  assert.equal(timedOut.status, "limit_reached");
   assert.match(timedOut.stopReason ?? "", /time limit/);
 });
 
@@ -442,7 +428,7 @@ test("classification trusts checks over the executor's report", () => {
   assert.equal(bad.status, "failed");
   assert.equal(bad.verificationState, "failed");
   assert.match(bad.unresolvedIssues.join("\n"), /Check t exited with 1/);
-  assert.equal(classify({ status: "budget_exceeded", stopReason: "cap" }, [failed], []).status, "budget_exceeded");
+  assert.equal(classify({ status: "limit_reached", stopReason: "cap" }, [failed], []).status, "limit_reached");
 });
 
 test("each profile marks its session once and warns when a session switches profiles", async (t) => {

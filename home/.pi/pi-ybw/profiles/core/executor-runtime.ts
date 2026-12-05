@@ -17,7 +17,7 @@ import type { ResolvedRole } from "./model.ts";
 import { deadline } from "./deadline.ts";
 import { UsageLedger } from "./usage.ts";
 
-export type ExecutorStatus = "completed" | "failed" | "cancelled" | "budget_exceeded";
+export type ExecutorStatus = "completed" | "failed" | "cancelled" | "limit_reached";
 
 export interface ExecutorRun {
   status: ExecutorStatus;
@@ -128,7 +128,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   let last: string | undefined;
   let stopReason: string | undefined;
   let wrapped = false;
-  let budgetHit = false;
+  let limitHit = false;
 
   const limit = deadline(request.timeoutMs, request.signal);
   const session = await request.sessions.create({
@@ -156,7 +156,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
         wrapped = true;
         void session.steer(WRAP_UP);
       } else if (wrapped && turns >= request.maxTurns + graceTurns) {
-        budgetHit = true;
+        limitHit = true;
         stopReason = `Reached the ${request.maxTurns}-turn limit and did not wrap up within ${graceTurns} more turns.`;
         void session.abort();
       }
@@ -182,9 +182,9 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     { stopReason?: string; errorMessage?: string } | undefined;
 
   let status: ExecutorStatus = "completed";
-  if (budgetHit) status = "budget_exceeded";
+  if (limitHit) status = "limit_reached";
   else if (limit.timedOut) {
-    status = "budget_exceeded";
+    status = "limit_reached";
     stopReason = `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.`;
   } else if (request.signal?.aborted) {
     status = "cancelled";

@@ -337,7 +337,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
   /** Run one delegation to completion: queue, executor, checks, result. */
   async function runDelegation(
     record: ExecutorRecord, params: { task: string; verify?: string[] }, ctx: ExtensionContext,
-    role: ReturnType<typeof resolveRole>, reservation: { commit(ms?: number): void; release(): void },
+    role: ReturnType<typeof resolveRole>,
   ): Promise<ToolText> {
     const executor = config.orchestrator.executor;
     const signal = record.controller.signal;
@@ -348,11 +348,9 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
     const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})`;
     const slot = await gate.executor(signal);
     if (!slot) {
-      reservation.release();
       registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
       return text(`${header}: cancelled before it started.`, cardDetails(record));
     }
-    const timeoutMs = Math.min(executor.timeoutMs, host.budget.remainingMs);
     const overlapRecord = gate.begin();
     registry.update(record, { phase: "running", startedAt: overlapRecord.startedAt });
     let run: ExecutorRun | undefined;
@@ -361,7 +359,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
           role, cwd: ctx.cwd, systemPrompt: EXECUTOR_SYSTEM, task: params.task,
-          maxTurns: executor.maxTurns, timeoutMs, signal,
+          maxTurns: executor.maxTurns, timeoutMs: executor.timeoutMs, signal,
           onSession: (session) => { record.session = session; registry.changed(); },
           onEvent: (event) => registry.track(record, event),
           onProgress: (p) => registry.update(record, { turns: p.turns, toolCalls: p.toolCalls, touchedFiles: p.touchedFiles }),
@@ -419,7 +417,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         const status = gitContext(ctx.cwd);
         if (status) result.gitContext = status;
       }
-      reservation.commit(run.durationMs);
       const failed = result.status !== "completed" || result.verificationState === "failed";
       registry.update(record, { phase: result.status === "cancelled" ? "stopped" : failed ? "failed" : "done", outcome: outcomeLine(result) });
       const usage = host.settle(run.ledger, "executor", role.ref);
@@ -431,8 +428,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       });
       return text(`${header}${spent ? `, ${spent}` : ""}\n${renderResult(result, ctx.cwd)}`, { ...details, result, model: role.ref }, usage ? { usage } : {});
     } catch (error) {
-      if (run) reservation.commit(run.durationMs);
-      else reservation.release();
       const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
       const message = error instanceof Error ? error.message : String(error);
       registry.update(record, { phase: "failed", outcome: `error: ${message}` });
@@ -481,8 +476,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
       } catch (error) {
         return text(`Executor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
       }
-      const reserve = host.budget.reserveExecutor();
-      if (!reserve.ok) return text(reserve.reason, { blocked: true }, { isError: true });
       attach(ctx);
       const label = params.label?.trim() || params.task.trim().split("\n")[0]!.slice(0, 60);
       const record = registry.create({
@@ -500,7 +493,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         const unsubscribe = registry.subscribe(stream);
         stream();
         try {
-          return await runDelegation(record, params, ctx, role, reserve.reservation);
+          return await runDelegation(record, params, ctx, role);
         } finally {
           clearInterval(ticker);
           unsubscribe();
@@ -508,7 +501,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: { agentDi
         }
       }
 
-      const job = runDelegation(record, params, ctx, role, reserve.reservation).then((result) => {
+      const job = runDelegation(record, params, ctx, role).then((result) => {
         const body = result.content.map((part) => part.text).join("\n");
         outbox.add(`Background executor #${record.id} (${label}) finished.\n${body}`, cardDetails(record, {
           ...(result.details as Partial<CardDetails>),

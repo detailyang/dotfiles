@@ -1,5 +1,5 @@
 /**
- * What both profile entries share: config, budget, the startup marker, the
+ * What both profile entries share: config, the advisor cap, the startup marker, the
  * `/profile` command, and usage settlement. Each entry registers its own tool
  * and prompt section on top.
  */
@@ -40,11 +40,7 @@ function markerOf(entries: readonly unknown[]): string | undefined {
 
 export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: ProfileOptions): ProfileHost {
   const { config, warnings, path } = loadConfig(options.agentDir ?? defaultAgentDir());
-  const budget = new Budget({
-    maxCallsPerTurn: config.advisor.maxCallsPerTurn,
-    maxDelegationsPerTurn: config.budget.maxDelegationsPerTurn,
-    maxDurationMs: config.budget.maxDurationMs,
-  });
+  const budget = new Budget({ maxCallsPerTurn: config.advisor.maxCallsPerTurn });
 
   const host: ProfileHost = {
     name, config, configPath: path, budget,

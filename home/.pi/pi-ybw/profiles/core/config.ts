@@ -38,7 +38,6 @@ export interface ProfilesConfig {
     maxOutputChars: number;
     commands: Record<string, CheckCommand>;
   };
-  budget: { maxDelegationsPerTurn: number; maxDurationMs: number };
 }
 
 export function defaultConfig(): ProfilesConfig {
@@ -51,7 +50,6 @@ export function defaultConfig(): ProfilesConfig {
       executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, maxParallel: 4 },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
-    budget: { maxDelegationsPerTurn: 4, maxDurationMs: 1_800_000 },
   };
 }
 
@@ -186,10 +184,8 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   v.maxOutputChars = read.int(verification, "maxOutputChars", "verification.", v.maxOutputChars, 200, 1_000_000);
   v.commands = read.commands(verification.commands, "verification.commands");
 
-  const budget = read.section(raw, "budget", "");
-  const b = config.budget;
-  b.maxDelegationsPerTurn = read.int(budget, "maxDelegationsPerTurn", "budget.", b.maxDelegationsPerTurn, 1, 100);
-  b.maxDurationMs = read.int(budget, "maxDurationMs", "budget.", b.maxDurationMs, 1_000, 86_400_000);
+  // Executors no longer have a run budget; say so instead of silently ignoring it.
+  if (raw.budget !== undefined) read.warn("budget is no longer used: executors are bounded by orchestrator.executor.maxTurns and timeoutMs; remove it");
   return { config, warnings: read.warnings };
 }
 

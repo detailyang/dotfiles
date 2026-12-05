@@ -113,17 +113,20 @@ custom providers, model groups, and OAuth work through Pi's own registry.
     "coordinator": { "defaultModel": "magpie/group/opus", "thinking": "high" },
     "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 30, "maxParallel": 4 }
   },
-  "verification": { "commands": {} },
-  "budget": { "maxDelegationsPerTurn": 4 }
+  "verification": { "commands": {} }
 }
 ```
 
 Other keys and their defaults: `advisor.maxOutputTokens` (16384), `timeoutMs`
 (600000), `contextChars` (24000); `coordinator.allowedTools`; `executor.timeoutMs`
 (600000); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
-`gitContext` (`off`, or `auto` to attach a short `git status`); and
-`budget.maxDurationMs` (1800000), the delegated time allowed per prompt. Invalid
+and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
 values fall back to the default with a warning at startup.
+
+Executors have no per-prompt budget, as in pi-subagents. Each executor is
+bounded on its own: at `maxTurns` it is asked to wrap up and is stopped three
+turns later, and `executor.timeoutMs` stops it outright. `maxParallel` bounds
+how many run at once; the rest wait in a queue.
 
 On Pi 1.8 and later, advisor and executor usage goes to `pi.appendUsage()`; on
 Pi 1.7 the tool result carries it. Either way the session totals count it exactly
@@ -169,7 +172,7 @@ With no checks, a delegation is reported as `not_independently_verified`.
   entry scripts that `~/bin/pi-advisor` and `~/bin/pi-orchestrator` run.
 - [`advisor.ts`](advisor.ts) and [`orchestrator.ts`](orchestrator.ts) are the
   profile extensions.
-- [`core/`](core) holds config, budget, usage, the advisor and executor runtimes,
+- [`core/`](core) holds config, the advisor cap, usage, the advisor and executor runtimes,
   the executor registry, the workspace gate, and the verifier.
 - [`ui/`](ui) holds the executor list and the conversation overlay.
 
