@@ -11,9 +11,28 @@
  * running at the same time also wrote.
  */
 
+import { posix } from "node:path";
+
 export type Lease = { release(): void };
 
-type Waiter = { kind: "executor" | "check"; grant: (lease: Lease) => void };
+type Waiter = { kind: "executor" | "check"; files?: string[]; grant: (lease: Lease) => void };
+
+function normalizeScope(path: string): string {
+  const cleaned = posix.normalize(path.replace(/\\/g, "/").replace(/^@/, "").replace(/^\.\//, "")).replace(/\/+$/, "");
+  return cleaned === "." ? "" : cleaned;
+}
+
+/** True when two file or directory scopes overlap (identical or one is a prefix of the other). */
+export function scopesOverlap(a: readonly string[], b: readonly string[]): boolean {
+  for (const rawA of a) {
+    const na = normalizeScope(rawA);
+    for (const rawB of b) {
+      const nb = normalizeScope(rawB);
+      if (!na || !nb || na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`)) return true;
+    }
+  }
+  return false;
+}
 
 export interface RunRecord {
   id: number;
@@ -35,6 +54,8 @@ export interface Overlap {
 export class WorkspaceGate {
   private executors = 0;
   private checking = false;
+  private readonly activeScopes = new Map<number, string[]>();
+  private nextScopeId = 1;
   private readonly queue: Waiter[] = [];
   private readonly runs: RunRecord[] = [];
   private nextId = 1;
@@ -52,9 +73,10 @@ export class WorkspaceGate {
     return this.queue.filter((waiter) => waiter.kind === "executor").length;
   }
 
-  /** Wait for an executor slot. Resolves undefined if the signal aborts first. */
-  executor(signal?: AbortSignal): Promise<Lease | undefined> {
-    return this.wait("executor", signal);
+  /** Wait for an executor slot. If `files` are declared, waits while an active executor holds an overlapping scope. */
+  executor(signal?: AbortSignal, files?: readonly string[]): Promise<Lease | undefined> {
+    const clean = files?.map((f) => f.trim()).filter(Boolean);
+    return this.wait("executor", signal, clean?.length ? clean : undefined);
   }
 
   /** Wait until no executor runs, then hold the workspace for checks. */
@@ -91,11 +113,12 @@ export class WorkspaceGate {
     }
   }
 
-  private wait(kind: Waiter["kind"], signal?: AbortSignal): Promise<Lease | undefined> {
+  private wait(kind: Waiter["kind"], signal?: AbortSignal, files?: string[]): Promise<Lease | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       const waiter: Waiter = {
         kind,
+        ...(files ? { files } : {}),
         grant: (lease) => {
           signal?.removeEventListener("abort", onAbort);
           resolve(lease);
@@ -114,29 +137,49 @@ export class WorkspaceGate {
     });
   }
 
+  private conflictsActive(files: readonly string[]): boolean {
+    for (const active of this.activeScopes.values()) {
+      if (scopesOverlap(active, files)) return true;
+    }
+    return false;
+  }
+
   private pump(): void {
-    while (this.queue.length > 0) {
-      const head = this.queue[0]!;
-      if (head.kind === "executor") {
-        if (this.checking || this.executors >= this.maxParallel) return;
-        this.executors += 1;
-      } else {
-        if (this.checking || this.executors > 0) return;
+    let index = 0;
+    while (index < this.queue.length) {
+      const waiter = this.queue[index]!;
+      if (waiter.kind === "check") {
+        // A waiting check acts as a barrier for executors queued after it.
+        if (index > 0 || this.checking || this.executors > 0) return;
         this.checking = true;
+        this.queue.shift();
+        waiter.grant(this.lease("check"));
+        return;
       }
-      this.queue.shift();
-      head.grant(this.lease(head.kind));
+      if (this.checking || this.executors >= this.maxParallel) return;
+      if (waiter.files && this.conflictsActive(waiter.files)) {
+        // Let a later disjoint executor run while this one waits for its file scope.
+        index += 1;
+        continue;
+      }
+      this.executors += 1;
+      const scopeId = waiter.files ? this.nextScopeId++ : undefined;
+      if (scopeId !== undefined && waiter.files) this.activeScopes.set(scopeId, waiter.files);
+      this.queue.splice(index, 1);
+      waiter.grant(this.lease("executor", scopeId));
     }
   }
 
-  private lease(kind: Waiter["kind"]): Lease {
+  private lease(kind: Waiter["kind"], scopeId?: number): Lease {
     let released = false;
     return {
       release: () => {
         if (released) return;
         released = true;
-        if (kind === "executor") this.executors -= 1;
-        else this.checking = false;
+        if (kind === "executor") {
+          this.executors -= 1;
+          if (scopeId !== undefined) this.activeScopes.delete(scopeId);
+        } else this.checking = false;
         this.pump();
       },
     };

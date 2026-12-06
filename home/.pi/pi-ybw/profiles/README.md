@@ -9,7 +9,7 @@ there is no mode switch.
 | --- | --- | --- | --- |
 | `pi` | your default | Pi's tools | Pi's default |
 | `pi-advisor` | your default, never changed | Pi's tools + `ask_advisor` | `~/.pi/agent/sessions-advisor` |
-| `pi-orchestrator` | coordinator model for new sessions | `read`, `grep`, `find`, `ls` + `delegate_executor` | `~/.pi/agent/sessions-orchestrator` |
+| `pi-orchestrator` | coordinator model for new sessions | `read`, `grep`, `find`, `ls` + `delegate_executor`, `manage_executors` | `~/.pi/agent/sessions-orchestrator` |
 
 All other arguments pass through, so `-p`, `--mode json|rpc`, `-c`, and `-r`
 work as in `pi`. An explicit `--session-dir` or `--no-session` replaces the
@@ -21,15 +21,22 @@ its recorded model.
 | --- | --- |
 | `/profile` | Show the profile, models, limits, checks, and prompt files. |
 | `/profile prompts` | Print the prompts as the models receive them, variables filled in. |
-| `/executors` | Open an executor's conversation: this session's, or an earlier one read-only. |
+| `/profile reload` | Reload `~/.pi/agent/pi-profiles.json` in place without restarting Pi. |
+| `/advisor <question>` | (`pi-advisor`) Consult the advisor directly without going through the executor model. |
+| `/executors` | (`pi-orchestrator`) Open an executor's conversation: this session's, or an earlier one read-only. |
+| `/tasks` | (`pi-orchestrator`) Show the shared task board and task dependencies. |
 
 ## pi-advisor
 
 `ask_advisor` sends one request to the advisor model: a char-budgeted summary of
-the session, the evidence the agent passes, and the question. The request
-declares no tools, so the advisor only decides and plans. It refuses when the
-advisor model is the session model, and a failure returns an error the agent
-must report rather than a silent empty answer.
+the session (preserving completed earlier advisor consultations), the evidence
+the agent passes, and the question. The request declares no tools, so the
+advisor only decides and plans. It refuses when the advisor model is the session
+model, automatically retries transient provider errors (`429`/overloaded/`5xx`),
+shrinks context once on `context_too_long`, flags truncated (`length`) outputs,
+and nudges the executor once if it hits consecutive tool failures without
+consulting the advisor. A failure returns an error the agent must report rather
+than a silent empty answer.
 
 It shares pi-orchestrator's UI. While the advisor thinks, it shows only in the
 `● Advisor` tree above the editor, with its answer streaming into the `⎿` line;
@@ -219,9 +226,10 @@ custom providers, model groups, and OAuth work through Pi's own registry.
 }
 ```
 
-Other keys and their defaults: `advisor.maxOutputTokens` (16384), `timeoutMs`
-(600000), `contextChars` (24000); `coordinator.allowedTools`; `executor.timeoutMs`
-(600000), `executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
+Other keys and their defaults: `advisor.maxOutputTokens` (16384), `advisor.maxCallsPerSession` (0 = unlimited),
+`advisor.maxRetries` (2), `advisor.nudgeAfterFailures` (2), `timeoutMs` (600000), `contextChars` (24000);
+`coordinator.allowedTools`; `executor.timeoutMs` (600000), `executor.idleTimeoutMs` (180000),
+`executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
 and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
 values fall back to the default with a warning at startup.
 

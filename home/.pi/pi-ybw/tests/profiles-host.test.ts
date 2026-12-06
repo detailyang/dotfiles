@@ -96,7 +96,7 @@ test("the advisor refuses when it is the session model, without spending a call"
 test("pi-orchestrator hides write tools from the coordinator and blocks them if called (C6)", (t) => {
   const f = fixture(t);
   const listed = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"]);
-  assert.deepEqual(listed.requests[0]!.tools, ["read", "delegate_executor", "grep", "find", "ls"]);
+  assert.deepEqual(listed.requests[0]!.tools, ["read", "manage_executors", "delegate_executor", "grep", "find", "ls"]);
   assert.ok(listed.requests[0]!.sections.includes("pi_orchestrator_profile"));
 
   const blocked = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {

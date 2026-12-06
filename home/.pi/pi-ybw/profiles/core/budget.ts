@@ -7,6 +7,8 @@
 
 export interface BudgetLimits {
   maxCallsPerTurn: number;
+  /** Optional session-wide advisor cap; 0 or omitted means unlimited. */
+  maxCallsPerSession?: number;
 }
 
 export type Reservation = {
@@ -20,26 +22,37 @@ export type Reserve = { ok: true; reservation: Reservation } | { ok: false; reas
 
 export class Budget {
   private advisorCalls = 0;
-  private readonly limits: BudgetLimits;
+  private sessionAdvisorCalls = 0;
+  private limits: BudgetLimits;
 
   constructor(limits: BudgetLimits) {
-    this.limits = limits;
+    this.limits = { ...limits };
   }
 
-  /** A new user prompt: the advisor cap starts over. */
+  /** Update caps in place after `/profile reload`. */
+  updateLimits(limits: BudgetLimits): void {
+    this.limits = { ...limits };
+  }
+
+  /** A new user prompt: the per-turn advisor cap starts over. */
   startRun(): void {
     this.advisorCalls = 0;
   }
 
   snapshot() {
-    return { advisorCalls: this.advisorCalls, limits: this.limits };
+    return { advisorCalls: this.advisorCalls, sessionAdvisorCalls: this.sessionAdvisorCalls, limits: this.limits };
   }
 
   reserveAdvisor(): Reserve {
     if (this.advisorCalls >= this.limits.maxCallsPerTurn) {
       return { ok: false, reason: `Advisor limit reached: ${this.limits.maxCallsPerTurn} calls in this run. Continue without the advisor.` };
     }
+    const sessionCap = this.limits.maxCallsPerSession ?? 0;
+    if (sessionCap > 0 && this.sessionAdvisorCalls >= sessionCap) {
+      return { ok: false, reason: `Advisor session limit reached: ${sessionCap} calls in this session. Continue without the advisor.` };
+    }
     this.advisorCalls += 1;
+    this.sessionAdvisorCalls += 1;
     let settled = false;
     return {
       ok: true,
@@ -51,7 +64,8 @@ export class Budget {
         release: () => {
           if (settled) return;
           settled = true;
-          this.advisorCalls -= 1;
+          this.advisorCalls = Math.max(0, this.advisorCalls - 1);
+          this.sessionAdvisorCalls = Math.max(0, this.sessionAdvisorCalls - 1);
         },
       },
     };

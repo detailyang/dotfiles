@@ -25,12 +25,15 @@ export interface ProfilesConfig {
     thinking: ThinkingLevel;
     maxOutputTokens: number;
     maxCallsPerTurn: number;
+    maxCallsPerSession: number;
+    maxRetries: number;
+    nudgeAfterFailures: number;
     timeoutMs: number;
     contextChars: number;
   };
   orchestrator: {
     coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[] };
-    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; maxParallel: number; persistSession: boolean };
+    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; idleTimeoutMs: number; maxParallel: number; persistSession: boolean };
   };
   verification: {
     gitContext: "off" | "auto";
@@ -43,11 +46,11 @@ export interface ProfilesConfig {
 export function defaultConfig(): ProfilesConfig {
   return {
     advisor: {
-      thinking: "high", maxOutputTokens: 16_384, maxCallsPerTurn: 3, timeoutMs: 600_000, contextChars: 24_000,
+      thinking: "high", maxOutputTokens: 16_384, maxCallsPerTurn: 3, maxCallsPerSession: 0, maxRetries: 2, nudgeAfterFailures: 2, timeoutMs: 600_000, contextChars: 24_000,
     },
     orchestrator: {
       coordinator: { allowedTools: ["read", "grep", "find", "ls"] },
-      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, maxParallel: 4, persistSession: true },
+      executor: { thinking: "medium", maxTurns: 30, timeoutMs: 600_000, idleTimeoutMs: 180_000, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
   };
@@ -161,6 +164,9 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   a.thinking = read.thinking(advisor, "thinking", "advisor.") ?? a.thinking;
   a.maxOutputTokens = read.int(advisor, "maxOutputTokens", "advisor.", a.maxOutputTokens, 256, 1_000_000);
   a.maxCallsPerTurn = read.int(advisor, "maxCallsPerTurn", "advisor.", a.maxCallsPerTurn, 1, 100);
+  a.maxCallsPerSession = read.int(advisor, "maxCallsPerSession", "advisor.", a.maxCallsPerSession, 0, 1_000);
+  a.maxRetries = read.int(advisor, "maxRetries", "advisor.", a.maxRetries, 0, 5);
+  a.nudgeAfterFailures = read.int(advisor, "nudgeAfterFailures", "advisor.", a.nudgeAfterFailures, 0, 20);
   a.timeoutMs = read.int(advisor, "timeoutMs", "advisor.", a.timeoutMs, 1_000, 86_400_000);
   a.contextChars = read.int(advisor, "contextChars", "advisor.", a.contextChars, 0, 1_000_000);
 
@@ -182,6 +188,7 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   e.thinking = read.thinking(executor, "thinking", "orchestrator.executor.") ?? e.thinking;
   e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 500);
   e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
+  e.idleTimeoutMs = read.int(executor, "idleTimeoutMs", "orchestrator.executor.", e.idleTimeoutMs, 0, 86_400_000);
   e.maxParallel = read.int(executor, "maxParallel", "orchestrator.executor.", e.maxParallel, 1, 16);
   e.persistSession = read.bool(executor, "persistSession", "orchestrator.executor.", e.persistSession);
 

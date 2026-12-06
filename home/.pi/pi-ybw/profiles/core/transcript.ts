@@ -9,6 +9,7 @@ import { extractTextContent } from "../../extensions/shared/transcript.ts";
 type LooseMessage = {
   role?: string;
   content?: unknown;
+  toolCallId?: string;
   toolName?: string;
   isError?: boolean;
   command?: string;
@@ -16,6 +17,13 @@ type LooseMessage = {
   exitCode?: number;
 };
 export type LooseEntry = { type: string; message?: unknown; summary?: string };
+
+export interface RenderTranscriptOptions {
+  /** Completely omit all calls and results for this tool name. */
+  skipTool?: string;
+  /** Omit only unresolved (in-flight) calls for this tool name, preserving completed prior consultations. */
+  skipPendingTool?: string;
+}
 
 function truncate(text: string, max: number): string {
   const trimmed = text.trim();
@@ -30,14 +38,27 @@ export function clip(text: string, max: number): string {
   return `${trimmed.slice(0, head)}\n… (${trimmed.length - max} chars omitted) …\n${trimmed.slice(-(max - head))}`;
 }
 
-function toolCalls(content: unknown): Array<{ name: string; arguments: unknown }> {
+function toolCalls(content: unknown): Array<{ id?: string; name: string; arguments: unknown }> {
   if (!Array.isArray(content)) return [];
-  return content.filter((part): part is { type: "toolCall"; name: string; arguments: unknown } =>
+  return content.filter((part): part is { type: "toolCall"; id?: string; name: string; arguments: unknown } =>
     part?.type === "toolCall" && typeof part.name === "string");
 }
 
-export function renderTranscript(entries: readonly LooseEntry[], maxChars: number, skipTool?: string): string {
+export function renderTranscript(
+  entries: readonly LooseEntry[],
+  maxChars: number,
+  skipOrOptions?: string | RenderTranscriptOptions,
+): string {
   if (maxChars <= 0) return "";
+  const opts: RenderTranscriptOptions = typeof skipOrOptions === "string" ? { skipTool: skipOrOptions } : (skipOrOptions ?? {});
+  const completedCallIds = new Set<string>();
+  if (opts.skipPendingTool) {
+    for (const entry of entries) {
+      if (entry.type !== "message" || !entry.message) continue;
+      const msg = entry.message as LooseMessage;
+      if (msg.role === "toolResult" && typeof msg.toolCallId === "string") completedCallIds.add(msg.toolCallId);
+    }
+  }
   const blocks: Array<{ text: string; pin: boolean }> = [];
   let pinnedUser = false;
   for (const entry of entries) {
@@ -53,12 +74,17 @@ export function renderTranscript(entries: readonly LooseEntry[], maxChars: numbe
       pinnedUser = true;
     } else if (message.role === "assistant") {
       const calls = toolCalls(message.content)
-        .filter((call) => call.name !== skipTool)
+        .filter((call) => {
+          if (opts.skipTool && call.name === opts.skipTool) return false;
+          if (opts.skipPendingTool && call.name === opts.skipPendingTool && (!call.id || !completedCallIds.has(call.id))) return false;
+          return true;
+        })
         .map((call) => `→ ${call.name} ${truncate(JSON.stringify(call.arguments ?? {}), 300)}`);
       const parts = [text && truncate(text, 2_000), ...calls].filter(Boolean);
       if (parts.length > 0) blocks.push({ text: `### Agent\n${parts.join("\n")}`, pin: false });
-    } else if (message.role === "toolResult" && message.toolName !== skipTool) {
-      blocks.push({ text: `← ${message.toolName}${message.isError ? " (error)" : ""}: ${clip(text, 800)}`, pin: false });
+    } else if (message.role === "toolResult" && message.toolName !== opts.skipTool) {
+      const cap = opts.skipPendingTool && message.toolName === opts.skipPendingTool ? 2_000 : 800;
+      blocks.push({ text: `← ${message.toolName}${message.isError ? " (error)" : ""}: ${clip(text, cap)}`, pin: false });
     } else if (message.role === "bashExecution" && message.command) {
       blocks.push({ text: `$ ${message.command} (exit ${message.exitCode ?? "?"})\n${clip(message.output ?? "", 800)}`, pin: false });
     }

@@ -10,12 +10,13 @@
  * path, and any `bash` call sets `shellUsed`, because a shell can change files
  * (`sed -i`, generators, `rm`) that no probe sees.
  */
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ResolvedRole } from "./model.ts";
 import { deadline } from "./deadline.ts";
 import { UsageLedger } from "./usage.ts";
+import { scopesOverlap } from "./workspace-gate.ts";
 
 export type ExecutorStatus = "completed" | "failed" | "cancelled" | "limit_reached";
 
@@ -24,6 +25,8 @@ export interface ExecutorRun {
   /** The executor's final report, or why it stopped. */
   summary: string;
   touchedFiles: string[];
+  /** Files written outside `declaredFiles`, when a write scope was provided. */
+  outOfScopeFiles?: string[];
   shellUsed: boolean;
   turns: number;
   toolCalls: number;
@@ -107,6 +110,10 @@ export interface SessionExecutorRequest {
   /** Turns after the wrap-up message before the run is stopped. */
   graceTurns?: number;
   timeoutMs: number;
+  /** Abort if the executor emits no events for this many ms (0 = disabled). */
+  idleTimeoutMs?: number;
+  /** Optional declared file/directory write scope; writes outside it are flagged. */
+  declaredFiles?: readonly string[];
   signal?: AbortSignal;
   tools?: string[];
   persistSession?: boolean;
@@ -138,14 +145,60 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   let stopReason: string | undefined;
   let wrapped = false;
   let limitHit = false;
+  let stalled = false;
 
   const limit = deadline(request.timeoutMs, request.signal);
+  if (limit.signal.aborted) {
+    limit.dispose();
+    return {
+      status: limit.timedOut ? "limit_reached" : "cancelled",
+      summary: limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
+      touchedFiles: [],
+      shellUsed: false,
+      turns: 0,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+      stopReason: limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
+      ledger,
+    };
+  }
   const session = await request.sessions.create({
     cwd: request.cwd, role: request.role, systemPrompt: request.systemPrompt, tools: request.tools ?? ["read", "bash", "edit", "write"],
     persistSession: request.persistSession, resumeSessionFile: request.resumeSessionFile,
   });
+  if (limit.signal.aborted) {
+    session.dispose();
+    limit.dispose();
+    const reason = limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.";
+    return {
+      status: limit.timedOut ? "limit_reached" : "cancelled",
+      summary: reason,
+      touchedFiles: [],
+      shellUsed: false,
+      turns: 0,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+      stopReason: reason,
+      ledger,
+    };
+  }
+
+  const idleMs = request.idleTimeoutMs && request.idleTimeoutMs > 0 ? Math.min(request.idleTimeoutMs, request.timeoutMs) : 0;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (!idleMs) return;
+    idleTimer = setTimeout(() => {
+      stalled = true;
+      stopReason = `Executor stalled with no activity for ${Math.round(idleMs / 1000)}s.`;
+      void session.abort();
+    }, idleMs);
+    idleTimer.unref?.();
+  };
+
   const progress = () => request.onProgress?.({ turns, toolCalls, last, touchedFiles: touched.size });
   const unsubscribe = session.subscribe((event) => {
+    armIdle();
     if (event.type === "message_end" && event.message.role === "assistant") {
       turns += 1;
       ledger.add(event.message as never);
@@ -177,11 +230,13 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
 
   const onAbort = () => { void session.abort(); };
   limit.signal.addEventListener("abort", onAbort, { once: true });
+  armIdle();
   try {
     if (!limit.signal.aborted) await session.prompt(request.task);
   } catch (error) {
     stopReason ??= error instanceof Error ? error.message : String(error);
   } finally {
+    if (idleTimer) clearTimeout(idleTimer);
     limit.signal.removeEventListener("abort", onAbort);
     limit.dispose();
     unsubscribe();
@@ -192,7 +247,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     { stopReason?: string; errorMessage?: string } | undefined;
 
   let status: ExecutorStatus = "completed";
-  if (limitHit) status = "limit_reached";
+  if (limitHit || stalled) status = "limit_reached";
   else if (limit.timedOut) {
     status = "limit_reached";
     stopReason = `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.`;
@@ -205,11 +260,18 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   }
   if (wrapped && status === "completed") stopReason = `Wrapped up at the ${request.maxTurns}-turn limit.`;
 
+  const touchedList = [...touched].sort();
+  const declared = request.declaredFiles?.map((f) => f.trim()).filter(Boolean);
+  const outOfScopeFiles = declared?.length
+    ? touchedList.filter((abs) => !scopesOverlap([relative(request.cwd, abs) || abs], declared))
+    : undefined;
+
   const text = lastText(messages);
   return {
     status,
     summary: text || stopReason || "(the executor wrote no report)",
-    touchedFiles: [...touched].sort(),
+    touchedFiles: touchedList,
+    ...(outOfScopeFiles?.length ? { outOfScopeFiles } : {}),
     shellUsed,
     turns,
     toolCalls,

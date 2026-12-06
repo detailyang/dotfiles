@@ -24,14 +24,17 @@ import { checkPassed, gitContext, runCheck, type CheckResult } from "./core/veri
 import { WorkspaceGate, type Overlap } from "./core/workspace-gate.ts";
 import { ExecutorRegistry, isActive, type ExecutorRecord } from "./core/executor-registry.ts";
 import { Outbox } from "./core/outbox.ts";
+import { TASK_ENTRY_TYPE, TaskBoard, type TaskStatus } from "./core/task-board.ts";
 import { activity, formatMs, spinner, stats, type Paint } from "./ui/format.ts";
 import { FleetView } from "./ui/fleet.ts";
 import { ExecutorViewer } from "./ui/viewer.ts";
 import { ExecutorWidget } from "./ui/widget.ts";
 
 export const DELEGATE = "delegate_executor";
+export const MANAGE_EXECUTORS = "manage_executors";
 export const ORCHESTRATOR_SECTION = "pi_orchestrator_profile";
 export const RESULT_MESSAGE = "pi-orchestrator-result";
+const READONLY_TOOLS = ["read", "grep", "find", "ls"];
 /** A finished live record is dropped this long after it ends, as pi-subagents does. */
 export const EVICT_AFTER_MS = 10 * 60_000;
 const EVICT_TICK_MS = 60_000;
@@ -41,6 +44,8 @@ export interface ExecutionResult {
   verificationState: "verified" | "failed" | "not_independently_verified";
   summary: string;
   touchedFiles: string[];
+  outOfScopeFiles?: string[];
+  mode?: "edit" | "readonly";
   shellUsed: boolean;
   checks: CheckResult[];
   unknownChecks: string[];
@@ -78,6 +83,9 @@ export function renderResult(result: ExecutionResult, cwd: string): string {
     `Turns: ${result.turns}, ${Math.round(result.durationMs / 1000)}s`,
     `Files written by edit/write: ${result.touchedFiles.length ? result.touchedFiles.map((file) => relative(cwd, file) || file).join(", ") : "none"}`,
   ];
+  if (result.outOfScopeFiles?.length) {
+    lines.push(`Warning: wrote outside declared files scope: ${result.outOfScopeFiles.map((file) => relative(cwd, file) || file).join(", ")}`);
+  }
   if (result.shellUsed) lines.push("The executor used the shell, so it may have changed files not listed above. Inspect before trusting the list.");
   if (result.overlap?.concurrent) {
     lines.push(`Ran alongside ${result.overlap.concurrent} other executor(s); checks ran after all of them finished, on their combined changes.` +
@@ -168,26 +176,33 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     promptsDir: options.promptsDir,
     roles: ["orchestrator", "executor"],
     vars: (role, ctx) => promptVars(role, ctx),
+    onReload: (next) => {
+      allowed = new Set(next.orchestrator.coordinator.allowedTools);
+      gate.maxParallel = next.orchestrator.executor.maxParallel;
+      commandsCache = undefined;
+      enforceLoadout();
+    },
     describe: (ctx) => {
       const e = host.config.orchestrator.executor;
       return [
         `Coordinator tools: ${readOnly(ctx).join(", ")}`,
-        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s, ${e.maxParallel} in parallel`,
+        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s (idle ${Math.round(e.idleTimeoutMs / 1000)}s), ${e.maxParallel} in parallel`,
         `Checks: ${Object.keys(checkCommands(ctx)).join(", ") || "(none configured)"}`,
       ];
     },
   });
-  const config = host.config;
+  const cfg = () => host.config;
   const prompts = host.prompts;
-  const allowed = new Set(config.orchestrator.coordinator.allowedTools);
-  const gate = new WorkspaceGate(config.orchestrator.executor.maxParallel);
+  let allowed = new Set(cfg().orchestrator.coordinator.allowedTools);
+  const gate = new WorkspaceGate(cfg().orchestrator.executor.maxParallel);
   const registry = new ExecutorRegistry();
+  const tasks = new TaskBoard();
   const widget = new ExecutorWidget(registry);
   let viewerCwd = process.cwd();
   let ui: ExtensionContext["ui"] | undefined;
   const fleet = new FleetView(registry, (id) => openViewer(id));
-  /** Background runs still in flight; the headless wait uses them. */
-  const background = new Set<Promise<void>>();
+  /** Background runs still in flight, keyed by executor id. */
+  const background = new Map<number, Promise<void>>();
   /** Check results are reused until an executor changes the workspace again. */
   let workspaceVersion = 0;
   const checkCache = new Map<string, { version: number; result: CheckResult }>();
@@ -197,8 +212,18 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   let history: ExecutorRecordEntry[] = [];
   let evictTimer: ReturnType<typeof setInterval> | undefined;
 
+  function persistTasks(): void {
+    try {
+      pi.appendEntry(TASK_ENTRY_TYPE, { tasks: tasks.snapshot() });
+    } catch {
+      // Ignore if session is not writable.
+    }
+  }
+
   function rehydrate(ctx: ExtensionContext): void {
-    history = readRecordEntries(ctx.sessionManager.getBranch() as readonly unknown[]);
+    const branch = ctx.sessionManager.getBranch() as readonly unknown[];
+    history = readRecordEntries(branch);
+    tasks.rehydrate(branch);
   }
 
   function evict(): void {
@@ -242,7 +267,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   function checkCommands(ctx: ExtensionContext): Record<string, CheckCommand> {
     const trusted = ctx.isProjectTrusted();
     if (commandsCache?.cwd === ctx.cwd && commandsCache.trusted === trusted) return commandsCache.commands;
-    const { commands, warnings } = resolveCheckCommands(config, ctx.cwd, trusted);
+    const { commands, warnings } = resolveCheckCommands(cfg(), ctx.cwd, trusted);
     for (const warning of warnings) ctx.ui.notify(`pi-orchestrator: ${warning}`, "warning");
     commandsCache = { cwd: ctx.cwd, trusted, commands };
     return commands;
@@ -251,20 +276,20 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   /** `{{var}}` values: the coordinator's section sees the checks, the executor its own model. */
   function promptVars(role: AgentRole, ctx: ExtensionContext): PromptVars {
     const ids = Object.keys(checkCommands(ctx));
-    const executorModel = config.orchestrator.executor.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+    const executorModel = cfg().orchestrator.executor.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
     const coordinatorModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
     return {
       checks: ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming",
-      maxParallel: config.orchestrator.executor.maxParallel,
+      maxParallel: cfg().orchestrator.executor.maxParallel,
       workspace: ctx.cwd,
       model: role === "executor" ? executorModel : coordinatorModel,
     };
   }
 
-  /** Allowed tools that exist, plus the delegate tool, in registry order. */
+  /** Allowed tools that exist, plus coordinator orchestration tools, in registry order. */
   function readOnly(_ctx?: ExtensionContext): string[] {
     const names = pi.getAllTools().map((tool) => tool.name);
-    return [...names.filter((name) => allowed.has(name)), DELEGATE];
+    return [...names.filter((name) => allowed.has(name)), DELEGATE, MANAGE_EXECUTORS];
   }
 
   function enforceLoadout(): void {
@@ -328,7 +353,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   // Defense in depth: the loadout hides write tools, but another extension or
   // a codemode script could still reach one.
   pi.on("tool_call", (event) => {
-    if (event.toolName === DELEGATE || allowed.has(event.toolName)) return undefined;
+    if (event.toolName === DELEGATE || event.toolName === MANAGE_EXECUTORS || allowed.has(event.toolName)) return undefined;
     return {
       block: true,
       reason: `pi-orchestrator: the coordinator is read-only, so ${event.toolName} is blocked. Delegate the change with ${DELEGATE}.`,
@@ -339,7 +364,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   // executors and hand their results to one more turn.
   pi.on("agent_before_settle", async (event, ctx) => {
     if (ctx.hasUI || event.outcome !== "completed") return undefined;
-    while (background.size > 0) await Promise.all([...background]);
+    while (background.size > 0) await Promise.all([...background.values()]);
     const message = outbox.take();
     if (!message) return undefined;
     return {
@@ -387,7 +412,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       id: 0, label: entry.label, task: entry.task, model: entry.model, thinking: entry.thinking, background: false,
       phase: entry.status === "cancelled" ? "stopped" : entry.status === "completed" && entry.verification !== "failed" ? "done" : "failed",
       queuedAt: entry.startedAt, startedAt: entry.startedAt, endedAt: entry.endedAt ?? entry.startedAt,
-      turns: entry.turns, maxTurns: config.orchestrator.executor.maxTurns, toolCalls: entry.toolCalls, tokens: entry.tokens,
+      turns: entry.turns, maxTurns: cfg().orchestrator.executor.maxTurns, toolCalls: entry.toolCalls, tokens: entry.tokens,
       touchedFiles: entry.files?.length ?? 0, activeTools: new Map(), responseText: "", outcome: entry.outcome,
       session, sessionFile: entry.sessionFile, sessionId: entry.sessionId, recorded: true, historical: true,
       controller: new AbortController(),
@@ -436,9 +461,41 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
   });
 
+  pi.registerCommand("tasks", {
+    description: "Show the shared pi-orchestrator task board",
+    handler: async (_args, ctx) => {
+      rehydrate(ctx);
+      ctx.ui.notify(tasks.format(), "info");
+    },
+  });
+
   type ToolText = { content: { type: "text"; text: string }[]; details: unknown; isError?: boolean; usage?: Usage };
   const text = (body: string, details: unknown, extra: Record<string, unknown> = {}): ToolText =>
     ({ content: [{ type: "text" as const, text: body }], details, ...extra });
+
+  type DelegateParams = {
+    task: string;
+    verify?: string[];
+    mode?: "edit" | "readonly";
+    files?: string[];
+    maxTurns?: number;
+    taskId?: string;
+  };
+
+  /** Append declared write scope and resolved verification commands to the executor system prompt only when present. */
+  function buildExecutorSystemPrompt(base: string, mode: "edit" | "readonly", files: readonly string[] | undefined, runnable: readonly string[], commands: Record<string, CheckCommand>): string {
+    const extras: string[] = [];
+    if (mode === "readonly") {
+      extras.push("Mode: READ-ONLY investigation. You only have read/search tools; do not attempt to modify files. Report findings with exact file paths and line numbers.");
+    } else if (files?.length) {
+      extras.push(`Declared write scope (stay strictly within these paths unless impossible; report if another file is required): ${files.join(", ")}`);
+    }
+    if (mode !== "readonly" && runnable.length > 0) {
+      const list = runnable.map((id) => `- ${id}: ${commands[id]!.argv.join(" ")}`).join("\n");
+      extras.push(`Verification checks that will run independently after you finish (run them yourself first if possible):\n${list}`);
+    }
+    return extras.length ? `${base}\n\n${extras.join("\n\n")}` : base;
+  }
 
   /** Run one delegation to completion: queue, executor, checks, result. */
   /** Record a finished run in the coordinator's session; once per run, only if it started a session. */
@@ -463,36 +520,52 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   }
 
   async function runDelegation(
-    record: ExecutorRecord, params: { task: string; verify?: string[] }, ctx: ExtensionContext,
+    record: ExecutorRecord, params: DelegateParams, ctx: ExtensionContext,
     role: ReturnType<typeof resolveRole>, resume?: ExecutorRecordEntry,
   ): Promise<ToolText> {
+    const config = cfg();
     const executor = config.orchestrator.executor;
+    const mode: "edit" | "readonly" = params.mode === "readonly" ? "readonly" : "edit";
+    const declaredFiles = params.files?.map((f) => f.trim()).filter(Boolean);
+    const maxTurns = params.maxTurns ? Math.max(1, Math.min(executor.maxTurns, Math.floor(params.maxTurns))) : executor.maxTurns;
     const signal = record.controller.signal;
     const commands = checkCommands(ctx);
-    // No list means "run the checks this workspace declares": the zero-config path.
-    const requested = params.verify?.length ? [...new Set(params.verify)] : Object.keys(commands);
+    // Omitting `verify` runs all workspace checks in edit mode; explicit `verify: []` or readonly mode skips checks.
+    const requested = mode === "readonly"
+      ? []
+      : params.verify !== undefined ? [...new Set(params.verify)] : Object.keys(commands);
     const unknownChecks = requested.filter((id) => !commands[id]);
+    const runnable = requested.filter((id) => commands[id]);
     const resumed = resume ? `, resumed: ${resume.sessionId}` : "";
-    const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})${resumed}`;
+    const modeTag = mode === "readonly" ? ", readonly" : "";
+    const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)}${modeTag})${resumed}`;
     const prompt = prompts.require("executor", promptVars("executor", ctx));
     if ("error" in prompt) {
       registry.update(record, { phase: "failed", outcome: prompt.error });
       return text(`${header}: did not run: ${prompt.error}`, cardDetails(record), { isError: true });
     }
-    const slot = await gate.executor(signal);
+    const slot = await gate.executor(signal, mode === "readonly" ? undefined : declaredFiles);
     if (!slot) {
       registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
       return text(`${header}: cancelled before it started.`, cardDetails(record));
     }
-    const overlapRecord = gate.begin();
-    registry.update(record, { phase: "running", startedAt: overlapRecord.startedAt });
+    const overlapRecord = mode === "readonly" ? undefined : gate.begin();
+    registry.update(record, { phase: "running", startedAt: overlapRecord?.startedAt ?? Date.now(), maxTurns });
+    if (params.taskId && tasks.get(params.taskId)) {
+      tasks.update(params.taskId, { status: "in_progress", owner: `#${record.id} ${record.label}` });
+      persistTasks();
+    }
+    const systemPrompt = buildExecutorSystemPrompt(prompt.body, mode, declaredFiles, runnable, commands);
     let run: ExecutorRun | undefined;
     try {
       try {
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
-          role, cwd: ctx.cwd, systemPrompt: prompt.body, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
-          maxTurns: executor.maxTurns, timeoutMs: executor.timeoutMs, signal,
+          role, cwd: ctx.cwd, systemPrompt, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
+          maxTurns, timeoutMs: executor.timeoutMs, idleTimeoutMs: executor.idleTimeoutMs,
+          declaredFiles: mode === "readonly" ? undefined : declaredFiles,
+          tools: mode === "readonly" ? READONLY_TOOLS : undefined,
+          signal,
           persistSession: executor.persistSession, resumeSessionFile: resume?.sessionFile,
           onSession: (session) => {
             record.session = session;
@@ -504,17 +577,21 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
           onProgress: (p) => registry.update(record, { turns: p.turns, toolCalls: p.toolCalls, touchedFiles: p.touchedFiles }),
         });
       } finally {
-        gate.finish(overlapRecord, run?.touchedFiles ?? [], run?.shellUsed ?? true);
-        workspaceVersion += 1;
+        if (overlapRecord) {
+          gate.finish(overlapRecord, run?.touchedFiles ?? [], run ? run.shellUsed : false);
+          if (run && (run.touchedFiles.length > 0 || run.shellUsed)) workspaceVersion += 1;
+        }
         slot.release();
       }
-      const runnable = requested.filter((id) => commands[id]);
       const checks: CheckResult[] = [];
+      let checkCancelled = false;
       if (run.status !== "cancelled" && runnable.length > 0) {
         registry.update(record, { phase: "checking", note: gate.running > 0 ? "waiting for other executors before checks…" : undefined });
         const quiet = await gate.quiet(signal);
         registry.update(record, { note: undefined });
-        if (quiet) {
+        if (!quiet) {
+          checkCancelled = true;
+        } else {
           try {
             for (const id of runnable) {
               const cached = checkCache.get(id);
@@ -524,15 +601,25 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
               });
               if (!check.cancelled) checkCache.set(id, { version: workspaceVersion, result: check });
               checks.push(check);
-              if (check.cancelled) break;
+              if (check.cancelled) {
+                checkCancelled = true;
+                break;
+              }
             }
           } finally {
             quiet.release();
           }
         }
       }
-      const overlap = gate.overlap(overlapRecord);
+      if (checkCancelled && run.status === "completed") {
+        run = { ...run, status: "cancelled", stopReason: "Cancelled by the user during verification." };
+      }
+      const overlap = overlapRecord ? gate.overlap(overlapRecord) : undefined;
       const outcome = classify(run, checks, unknownChecks, overlap);
+      if (run.outOfScopeFiles?.length) {
+        const rel = run.outOfScopeFiles.map((file) => relative(ctx.cwd, file) || file).join(", ");
+        outcome.unresolvedIssues.push(`Executor wrote outside its declared files scope: ${rel}.`);
+      }
       if (unknownChecks.length > 0) {
         const known = Object.keys(commands);
         outcome.unresolvedIssues.push(
@@ -546,18 +633,32 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         ...outcome,
         summary: run.summary,
         touchedFiles: run.touchedFiles,
+        ...(run.outOfScopeFiles?.length ? { outOfScopeFiles: run.outOfScopeFiles } : {}),
+        mode,
         shellUsed: run.shellUsed,
         checks, unknownChecks,
         turns: run.turns,
         durationMs: run.durationMs + checks.reduce((sum, check) => sum + check.durationMs, 0),
-        ...(overlap.concurrent ? { overlap } : {}),
+        ...(overlap?.concurrent ? { overlap } : {}),
       };
-      if (config.verification.gitContext === "auto") {
+      if (mode !== "readonly" && config.verification.gitContext === "auto") {
         const status = gitContext(ctx.cwd);
         if (status) result.gitContext = status;
       }
       const failed = result.status !== "completed" || result.verificationState === "failed";
       registry.update(record, { phase: result.status === "cancelled" ? "stopped" : failed ? "failed" : "done", outcome: outcomeLine(result) });
+      let taskNote = "";
+      if (params.taskId && tasks.get(params.taskId)) {
+        const updated = tasks.update(params.taskId, {
+          status: failed ? "failed" : "completed",
+          owner: record.sessionId ?? `#${record.id}`,
+          note: outcomeLine(result),
+        });
+        persistTasks();
+        if (updated.unblocked.length > 0) {
+          taskNote = `\nUnblocked tasks: ${updated.unblocked.map((t) => `[${t.id}] ${t.title}`).join(", ")}\n`;
+        }
+      }
       const usage = host.settle(run.ledger, "executor", role.ref);
       const spent = usageLine(run.ledger);
       const files = run.touchedFiles.map((file) => relative(ctx.cwd, file) || file);
@@ -567,12 +668,16 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         files, report: run.summary,
       });
       const transcript = transcriptLine(record);
-      return text(`${header}${spent ? `, ${spent}` : ""}\n${transcript}${renderResult(result, ctx.cwd)}`,
+      return text(`${header}${spent ? `, ${spent}` : ""}\n${transcript}${taskNote}${renderResult(result, ctx.cwd)}`,
         { ...details, result, model: role.ref, sessionId: record.sessionId, sessionFile: record.sessionFile }, usage ? { usage } : {});
     } catch (error) {
       const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
       const message = error instanceof Error ? error.message : String(error);
       registry.update(record, { phase: "failed", outcome: `error: ${message}` });
+      if (params.taskId && tasks.get(params.taskId)) {
+        tasks.update(params.taskId, { status: "failed", note: message });
+        persistTasks();
+      }
       if (run) appendRecord(record, run, undefined, run.touchedFiles.map((file) => relative(ctx.cwd, file) || file));
       return text(`${header} failed: ${message}`, cardDetails(record, { report: message }), { isError: true, ...(usage ? { usage } : {}) });
     }
@@ -611,13 +716,149 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
 
   /** Register (or re-register, after an agent.md edit) the delegate tool with its text from the file. */
   function registerDelegate(ctx?: ExtensionContext): void {
-    const fields = prompts.load("executor", ctx ? promptVars("executor", ctx) : { maxParallel: config.orchestrator.executor.maxParallel }).frontmatter;
+    const fields = prompts.load("executor", ctx ? promptVars("executor", ctx) : { maxParallel: cfg().orchestrator.executor.maxParallel }).frontmatter;
     const description = fields.description ?? DELEGATE;
     const next = JSON.stringify([description, fields.snippet]);
     if (next === toolText) return;
     toolText = next;
     pi.registerTool(delegateTool(description, fields.snippet));
   }
+
+  /** Resolve a target reference (`#id`, `id`, or `sessionId` prefix) to a live executor record. */
+  function findLiveExecutor(target: string): ExecutorRecord | string {
+    const raw = target.trim().replace(/^#/, "");
+    if (!raw) return "Specify an executor target (numeric id or resume handle prefix).";
+    if (/^\d+$/.test(raw)) {
+      const byId = registry.get(Number(raw));
+      return byId ?? `No live executor with id #${raw}.`;
+    }
+    const matches = registry.list().filter((r) => r.sessionId && (r.sessionId === raw || r.sessionId.startsWith(raw)));
+    if (matches.length === 1) return matches[0]!;
+    if (matches.length > 1) return `Target "${target}" matches several live executors (${matches.map((m) => `#${m.id}`).join(", ")}).`;
+    return `No live executor matching "${target}".`;
+  }
+
+  const manageTool = () => defineTool({
+    name: MANAGE_EXECUTORS,
+    label: "Manage Executors & Tasks",
+    description:
+      "Inspect, steer, stop, or wait on running/background executors, and manage the shared task board with dependencies.",
+    promptSnippet: "Inspect, steer, stop, or wait on executors, and track shared tasks with dependencies.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("status"),
+        Type.Literal("steer"),
+        Type.Literal("stop"),
+        Type.Literal("wait"),
+        Type.Literal("task_create"),
+        Type.Literal("task_update"),
+        Type.Literal("task_list"),
+      ], { description: "Control action to perform." }),
+      target: Type.Optional(Type.String({ description: "Executor id (e.g. '1' or '#1') or resume handle prefix for steer/stop/wait." })),
+      message: Type.Optional(Type.String({ description: "Steering instruction for action='steer'." })),
+      taskId: Type.Optional(Type.String({ description: "Task id for task_create (optional) or task_update (required)." })),
+      title: Type.Optional(Type.String({ description: "Task title for task_create." })),
+      status: Type.Optional(Type.Union([
+        Type.Literal("pending"),
+        Type.Literal("in_progress"),
+        Type.Literal("completed"),
+        Type.Literal("failed"),
+      ], { description: "New task status for task_update." })),
+      dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite task ids for task_create." })),
+      files: Type.Optional(Type.Array(Type.String(), { description: "Owned file/directory paths for a task." })),
+      owner: Type.Optional(Type.String({ description: "Assigned executor or role label for a task." })),
+      note: Type.Optional(Type.String({ description: "Short progress or outcome note for a task." })),
+    }),
+
+    async execute(_id, params, signal, _onUpdate, ctx: ExtensionContext) {
+      rehydrate(ctx);
+      if (params.action === "status") {
+        const live = registry.list();
+        const now = Date.now();
+        const execLines = live.length === 0
+          ? ["No live executors in this session."]
+          : live.map((r) => {
+            const handle = r.sessionId ? ` · handle ${r.sessionId}` : "";
+            const bg = r.background ? " (bg)" : "";
+            return `- #${r.id} [${r.phase}] ${r.label}${bg} · ${stats(r, now)}${r.outcome ? ` · ${r.outcome}` : ""}${handle}`;
+          });
+        const board = tasks.list().length > 0 ? `\n\nTask board:\n${tasks.format()}` : "";
+        return text(`${execLines.join("\n")}${board}`, { count: live.length });
+      }
+      if (params.action === "steer") {
+        if (!params.target || !params.message?.trim()) {
+          return text("steer requires both `target` and a non-empty `message`.", { error: "invalid_args" }, { isError: true });
+        }
+        const found = findLiveExecutor(params.target);
+        if (typeof found === "string") return text(found, { error: found }, { isError: true });
+        const ok = registry.steer(found.id, params.message);
+        if (!ok) return text(`Executor #${found.id} (${found.label}) is not running (phase: ${found.phase}); cannot steer.`, { error: "not_running" }, { isError: true });
+        return text(`Steered executor #${found.id} (${found.label}). It will read the message before its next model call.`, { id: found.id });
+      }
+      if (params.action === "stop") {
+        if (!params.target) return text("stop requires `target`.", { error: "invalid_args" }, { isError: true });
+        const found = findLiveExecutor(params.target);
+        if (typeof found === "string") return text(found, { error: found }, { isError: true });
+        const ok = registry.stop(found.id);
+        if (!ok) return text(`Executor #${found.id} (${found.label}) is already ${found.phase}.`, { id: found.id });
+        return text(`Stopping executor #${found.id} (${found.label}).`, { id: found.id });
+      }
+      if (params.action === "wait") {
+        const targets: Promise<void>[] = [];
+        if (params.target) {
+          const found = findLiveExecutor(params.target);
+          if (typeof found === "string") return text(found, { error: found }, { isError: true });
+          const job = background.get(found.id);
+          if (job) targets.push(job);
+        } else {
+          targets.push(...background.values());
+        }
+        if (targets.length === 0) return text("No matching background executors are currently running.", { waited: 0 });
+        await new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", onAbort, { once: true });
+          void Promise.allSettled(targets).then(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+        if (signal?.aborted) return text("Stopped waiting for background executors (cancelled).", { cancelled: true });
+        const summary = registry.list().map((r) => `- #${r.id} [${r.phase}] ${r.label}${r.outcome ? `: ${r.outcome}` : ""}`).join("\n");
+        return text(`Background executors settled:\n${summary}`, { waited: targets.length });
+      }
+      if (params.action === "task_create") {
+        if (!params.title?.trim()) return text("task_create requires a non-empty `title`.", { error: "invalid_args" }, { isError: true });
+        try {
+          const item = tasks.create({
+            id: params.taskId, title: params.title, dependsOn: params.dependsOn,
+            owner: params.owner, files: params.files, note: params.note,
+          });
+          persistTasks();
+          return text(`Created task [${item.id}] ${item.title} (${tasks.effectiveStatus(item)}).\n\n${tasks.format()}`, { task: item });
+        } catch (error) {
+          return text((error as Error).message, { error: (error as Error).message }, { isError: true });
+        }
+      }
+      if (params.action === "task_update") {
+        if (!params.taskId?.trim()) return text("task_update requires `taskId`.", { error: "invalid_args" }, { isError: true });
+        try {
+          const { item, unblocked } = tasks.update(params.taskId, {
+            status: params.status as TaskStatus | undefined,
+            owner: params.owner, files: params.files, note: params.note,
+          });
+          persistTasks();
+          const extra = unblocked.length > 0 ? `\nUnblocked: ${unblocked.map((t) => `[${t.id}] ${t.title}`).join(", ")}` : "";
+          return text(`Updated task [${item.id}] -> ${tasks.effectiveStatus(item)}.${extra}\n\n${tasks.format()}`, { task: item, unblocked });
+        } catch (error) {
+          return text((error as Error).message, { error: (error as Error).message }, { isError: true });
+        }
+      }
+      const ready = tasks.ready();
+      const readyLine = ready.length > 0 ? `\n\nReady to delegate: ${ready.map((t) => `[${t.id}] ${t.title}`).join(", ")}` : "";
+      return text(`${tasks.format()}${readyLine}`, { count: tasks.list().length });
+    },
+  });
 
   const delegateTool = (description: string, snippet: string | undefined) => defineTool({
     name: DELEGATE,
@@ -627,7 +868,16 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     parameters: Type.Object({
       label: Type.Optional(Type.String({ description: "3-6 words naming the task, shown while it runs, e.g. \"Add parser tests\"." })),
       task: Type.String({ description: "Self-contained instructions: goal, files, exact change, constraints, and acceptance criteria." }),
-      verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor." })),
+      mode: Type.Optional(Type.Union([Type.Literal("edit"), Type.Literal("readonly")], {
+        description: "edit (default: read/bash/edit/write + checks) or readonly (read/grep/find/ls only, no checks, conflict-free parallel research).",
+      })),
+      files: Type.Optional(Type.Array(Type.String(), {
+        description: "Owned file or directory paths for this executor. Parallel edit executors with overlapping scopes are serialized automatically.",
+      })),
+      verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor. Pass [] to skip checks." })),
+      model: Type.Optional(Type.String({ description: "Optional model override (provider/modelId) for this executor." })),
+      maxTurns: Type.Optional(Type.Number({ description: "Optional turn limit override (clamped to configured executor.maxTurns)." })),
+      taskId: Type.Optional(Type.String({ description: "Optional task board id (e.g. 'T1') to mark in_progress and completed/failed automatically." })),
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
       resume: Type.Optional(Type.String({
         description: "Continue an earlier executor's conversation: its `resume handle:` id (or a unique prefix). `task` is then the follow-up instruction.",
@@ -654,11 +904,11 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
 
     async execute(_id, params, signal, onUpdate, ctx: ExtensionContext) {
-      const executor = config.orchestrator.executor;
+      const executor = cfg().orchestrator.executor;
       let role;
       try {
         const fallback = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-        role = resolveRole(ctx.modelRegistry, "executor", executor.model, executor.thinking, fallback);
+        role = resolveRole(ctx.modelRegistry, "executor", params.model?.trim() || executor.model, executor.thinking, fallback);
       } catch (error) {
         return text(`Executor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
       }
@@ -699,8 +949,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         outbox.add(`Background executor #${record.id} (${label}) finished.\n${body}`, cardDetails(record, {
           ...(result.details as Partial<CardDetails>),
         }));
-      }).finally(() => background.delete(job));
-      background.add(job);
+      }).finally(() => background.delete(record.id));
+      background.set(record.id, job);
       return text(
         `Executor #${record.id} (${label}) started in the background. Its result will arrive as a message; do not wait or poll for it.`,
         cardDetails(record),
@@ -708,5 +958,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
   });
 
+  pi.registerTool(manageTool());
   registerDelegate();
 }

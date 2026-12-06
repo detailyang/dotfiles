@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import advisorProfile, { ADVISOR_NUDGE_MESSAGE, ASK_ADVISOR } from "../profiles/advisor.ts";
+import orchestratorProfile, { DELEGATE, MANAGE_EXECUTORS } from "../profiles/orchestrator.ts";
+import { consult } from "../profiles/core/advisor-runtime.ts";
+import { Budget } from "../profiles/core/budget.ts";
+import { runSessionExecutor, type ExecutorSession, type SessionFactory, type SessionRequest } from "../profiles/core/executor-runtime.ts";
+import { HOLD_MS, Outbox } from "../profiles/core/outbox.ts";
+import { TaskBoard, TASK_ENTRY_TYPE } from "../profiles/core/task-board.ts";
+import { renderTranscript } from "../profiles/core/transcript.ts";
+import { scopesOverlap, WorkspaceGate } from "../profiles/core/workspace-gate.ts";
+import { createExtensionHarness } from "./helpers/extension.ts";
+import { installPrompts } from "./helpers/profile-prompts.ts";
+
+const USAGE = {
+  input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+  cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+};
+
+const model = (id: string, reasoning = true) => ({
+  id, name: id, provider: "magpie", api: "openai-completions", baseUrl: "", reasoning, input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 8_000,
+}) as never;
+
+function msg(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop", errorMessage?: string): AssistantMessage {
+  return { role: "assistant", content, api: "x", provider: "magpie", model: "m", usage: USAGE, stopReason, timestamp: Date.now(), ...(errorMessage ? { errorMessage } : {}) };
+}
+
+function scripted(script: Array<(options: any) => AssistantMessage | Promise<AssistantMessage>>) {
+  const calls: any[] = [];
+  const fn = (_model: unknown, context: unknown, options: any) => {
+    calls.push({ context, options });
+    const stream = createAssistantMessageEventStream();
+    const step = script[Math.min(calls.length - 1, script.length - 1)]!;
+    void Promise.resolve(step(options)).then((result) => {
+      stream.push({ type: "start", partial: result });
+      if (result.stopReason === "error" || result.stopReason === "aborted") stream.push({ type: "error", reason: result.stopReason, error: result });
+      else stream.push({ type: "done", reason: result.stopReason as "stop", message: result });
+      stream.end(result);
+    });
+    return stream;
+  };
+  return { fn, calls };
+}
+
+const tempDir = (t: { after(fn: () => void): void }) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-profiles-rel-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+test("consult retries transient 429/overloaded errors with status updates and flags length truncation", async () => {
+  const role = { model: model("strong"), thinking: "high" as const, ref: "magpie/strong" };
+  const statuses: Array<string | undefined> = [];
+  const flaky = scripted([
+    () => msg([], "error", "HTTP 429 rate limit exceeded"),
+    () => msg([], "error", "529 server overloaded"),
+    () => msg([{ type: "text", text: "partial plan" }], "length"),
+  ]);
+  const res = await consult({
+    streamSimple: flaky.fn as never,
+    role,
+    systemPrompt: "s",
+    prompt: "p",
+    maxOutputTokens: 4096,
+    timeoutMs: 5_000,
+    maxRetries: 2,
+    retryBaseMs: 10,
+    onStatus: (s) => statuses.push(s),
+  });
+  assert.equal(res.text, "partial plan");
+  assert.equal(res.truncated, true);
+  assert.equal(res.attempts, 3);
+  assert.equal(res.ledger.total().totalTokens, 45);
+  assert.ok(statuses.some((s) => s && /retrying advisor \(2\/3\)/.test(s)));
+  assert.ok(statuses.some((s) => s && /retrying advisor \(3\/3\)/.test(s)));
+});
+
+test("advisor auto-shrinks context on context_too_long, preserves prior advice in transcript, and supports /advisor + nudge", async (t) => {
+  const agentDir = tempDir(t);
+  installPrompts(agentDir);
+  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+    advisor: { model: "magpie/strong", thinking: "high", contextChars: 12_000, maxRetries: 0, nudgeAfterFailures: 2 },
+  }));
+  const sentPrompts: string[] = [];
+  const stream = scripted([
+    () => msg([], "error", "prompt_too_long: maximum context length exceeded"),
+    () => msg([{ type: "text", text: "Use approach B." }]),
+    () => msg([{ type: "text", text: "Direct answer." }]),
+  ]);
+  const harness = createExtensionHarness(((pi: any) => advisorProfile(pi, { agentDir })) as never);
+  harness.ctx.modelRegistry.getAll = () => [model("main"), model("strong")];
+  harness.ctx.modelRegistry.streamSimple = (m: any, c: any, o: any) => {
+    sentPrompts.push(c.messages[0].content);
+    return stream.fn(m, c, o);
+  };
+  harness.ctx.model = model("main");
+  harness.ctx.sessionManager.getBranch = () => [
+    { type: "message", message: { role: "user", content: "Build feature X" } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "prev1", name: ASK_ADVISOR, arguments: { question: "old q" } }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "prev1", toolName: ASK_ADVISOR, content: [{ type: "text", text: "Earlier advisor answer: try A" }] } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "inflight", name: ASK_ADVISOR, arguments: { question: "new q" } }] } },
+  ];
+
+  await harness.emit("session_start", { reason: "startup" });
+  await harness.emit("before_agent_start", { systemPromptOptions: {} });
+
+  // Two consecutive tool failures trigger one nudge message.
+  await harness.emit("tool_execution_end", { toolName: "bash", isError: true });
+  await harness.emit("tool_execution_end", { toolName: "bash", isError: true });
+  await harness.emit("tool_execution_end", { toolName: "bash", isError: true });
+  const nudges = harness.sent.filter((m) => m.message.customType === ADVISOR_NUDGE_MESSAGE);
+  assert.equal(nudges.length, 1);
+
+  // ask_advisor recovers from context_too_long by shrinking context and keeps completed prior advice.
+  const res = await harness.tools.get(ASK_ADVISOR).execute("c1", { question: "new q", context: "x".repeat(10_000) }, undefined, undefined, harness.ctx);
+  assert.equal(res.isError, undefined);
+  assert.match(res.content[0].text, /Use approach B\./);
+  assert.equal(sentPrompts.length, 2);
+  assert.ok(sentPrompts[1]!.length < sentPrompts[0]!.length);
+  assert.match(sentPrompts[0]!, /Earlier advisor answer: try A/);
+  assert.doesNotMatch(sentPrompts[0]!, /"question":"new q"/);
+
+  // Direct /advisor command works without charging the per-turn tool budget.
+  await harness.command("advisor", "Quick architecture check?");
+  assert.match(harness.notices.at(-1)!, /Direct answer\./);
+});
+
+test("renderTranscript with skipPendingTool keeps completed consultations and omits in-flight call", () => {
+  const rendered = renderTranscript([
+    { type: "message", message: { role: "user", content: "task" } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "done1", name: ASK_ADVISOR, arguments: { question: "q1" } }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "done1", toolName: ASK_ADVISOR, content: [{ type: "text", text: "ans1" }] } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "pending1", name: ASK_ADVISOR, arguments: { question: "q2" } }] } },
+  ], 10_000, { skipPendingTool: ASK_ADVISOR });
+  assert.match(rendered, /q1/);
+  assert.match(rendered, /ans1/);
+  assert.doesNotMatch(rendered, /q2/);
+});
+
+test("Budget enforces optional maxCallsPerSession across turns", () => {
+  const budget = new Budget({ maxCallsPerTurn: 2, maxCallsPerSession: 2 });
+  const a = budget.reserveAdvisor();
+  assert.ok(a.ok);
+  a.reservation.commit();
+  budget.startRun();
+  const b = budget.reserveAdvisor();
+  assert.ok(b.ok);
+  b.reservation.commit();
+  budget.startRun();
+  const c = budget.reserveAdvisor();
+  assert.equal(c.ok, false);
+  assert.match(!c.ok ? c.reason : "", /session limit reached/);
+});
+
+test("WorkspaceGate serializes overlapping declared file scopes while allowing disjoint scopes in parallel", async () => {
+  assert.equal(scopesOverlap(["src/a.ts"], ["src/b.ts"]), false);
+  assert.equal(scopesOverlap(["src/auth/"], ["src/auth/jwt.ts"]), true);
+
+  const gate = new WorkspaceGate(3);
+  const first = await gate.executor(undefined, ["src/auth/"]);
+  assert.ok(first);
+
+  let overlappingGranted = false;
+  const overlappingPromise = gate.executor(undefined, ["src/auth/login.ts"]).then((lease) => {
+    overlappingGranted = true;
+    return lease;
+  });
+  const disjoint = await gate.executor(undefined, ["src/ui/button.ts"]);
+  assert.ok(disjoint, "disjoint scope starts immediately alongside first");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(overlappingGranted, false, "overlapping scope waits while src/auth/ is active");
+
+  first.release();
+  const overlapping = await overlappingPromise;
+  assert.ok(overlapping);
+  assert.equal(overlappingGranted, true);
+  disjoint.release();
+  overlapping.release();
+});
+
+test("Outbox preserves messages if coordinator turns busy during hold or send throws", async () => {
+  let busy = false;
+  let shouldThrow = true;
+  const delivered: string[] = [];
+  const outbox = new Outbox<number>((m) => {
+    if (shouldThrow) throw new Error("transient send failure");
+    delivered.push(m.content);
+  }, () => busy);
+
+  outbox.add("bg-1", 1);
+  busy = true;
+  await new Promise((r) => setTimeout(r, HOLD_MS + 30));
+  assert.equal(delivered.length, 0, "does not flush when coordinator became busy");
+  assert.equal(outbox.size, 1);
+
+  outbox.onTurnEnd("stop");
+  assert.equal(delivered.length, 0);
+  assert.equal(outbox.size, 1, "re-queues item when send throws");
+
+  shouldThrow = false;
+  outbox.onTurnEnd("stop");
+  assert.deepEqual(delivered, ["bg-1"]);
+  assert.equal(outbox.size, 0);
+  outbox.dispose();
+});
+
+test("runSessionExecutor aborts stalled executors via idleTimeoutMs and detects out-of-scope edits", async () => {
+  let aborted = false;
+  const stallFactory: SessionFactory = {
+    async create() {
+      const listeners = new Set<(e: any) => void>();
+      return {
+        messages: [],
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        async prompt() {
+          await new Promise<void>((resolve) => {
+            const check = setInterval(() => { if (aborted) { clearInterval(check); resolve(); } }, 5);
+          });
+        },
+        async steer() {},
+        async abort() { aborted = true; },
+        dispose() {},
+      } as ExecutorSession;
+    },
+  };
+  const stalled = await runSessionExecutor({
+    sessions: stallFactory,
+    role: { model: model("cheap", false), thinking: "off", ref: "magpie/cheap" },
+    cwd: "/w",
+    systemPrompt: "s",
+    task: "hang",
+    maxTurns: 5,
+    timeoutMs: 5_000,
+    idleTimeoutMs: 40,
+  });
+  assert.equal(stalled.status, "limit_reached");
+  assert.match(stalled.stopReason ?? "", /stalled with no activity/);
+
+  const scopeFactory: SessionFactory = {
+    async create() {
+      const listeners = new Set<(e: any) => void>();
+      const messages: any[] = [];
+      return {
+        messages,
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        async prompt() {
+          for (const l of listeners) l({ type: "tool_execution_start", toolCallId: "1", toolName: "edit", args: { path: "src/other.ts" } });
+          for (const l of listeners) l({ type: "tool_execution_end", toolCallId: "1", toolName: "edit", result: "", isError: false });
+          const reply = msg([{ type: "text", text: "done" }]);
+          messages.push(reply);
+          for (const l of listeners) l({ type: "message_end", message: reply });
+          for (const l of listeners) l({ type: "turn_end", message: reply, toolResults: [] });
+        },
+        async steer() {},
+        async abort() {},
+        dispose() {},
+      } as ExecutorSession;
+    },
+  };
+  const scoped = await runSessionExecutor({
+    sessions: scopeFactory,
+    role: { model: model("cheap", false), thinking: "off", ref: "magpie/cheap" },
+    cwd: "/w",
+    systemPrompt: "s",
+    task: "edit a",
+    maxTurns: 5,
+    timeoutMs: 5_000,
+    declaredFiles: ["src/a.ts"],
+  });
+  assert.deepEqual(scoped.outOfScopeFiles, ["/w/src/other.ts"]);
+});
+
+test("TaskBoard tracks dependencies, auto-unblocks downstream tasks, and rehydrates from session branch", () => {
+  const board = new TaskBoard();
+  const t1 = board.create({ title: "Design API", files: ["src/api.ts"] });
+  const t2 = board.create({ title: "Write tests", dependsOn: [t1.id] });
+  assert.equal(board.effectiveStatus(t1), "pending");
+  assert.equal(board.effectiveStatus(t2), "blocked");
+  assert.deepEqual(board.ready().map((t) => t.id), ["T1"]);
+
+  const { unblocked } = board.update(t1.id, { status: "completed", note: "verified" });
+  assert.deepEqual(unblocked.map((t) => t.id), ["T2"]);
+  assert.equal(board.effectiveStatus(board.get(t2.id)!), "pending");
+
+  const restored = new TaskBoard();
+  restored.rehydrate([{ type: "custom", customType: TASK_ENTRY_TYPE, data: { tasks: board.snapshot() } }]);
+  assert.equal(restored.list().length, 2);
+  assert.equal(restored.get("T1")?.status, "completed");
+});
+
+test("pi-orchestrator supports readonly mode, verify:[], manage_executors task board, and /profile reload", async (t) => {
+  const agentDir = tempDir(t);
+  installPrompts(agentDir);
+  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+    orchestrator: { executor: { model: "magpie/cheap", maxParallel: 2 } },
+    verification: { commands: { ok: [process.execPath, "-e", "process.exit(0)"] } },
+  }));
+  const requests: SessionRequest[] = [];
+  const factory: SessionFactory = {
+    async create(req) {
+      requests.push(req);
+      const listeners = new Set<(e: any) => void>();
+      const messages: any[] = [];
+      return {
+        messages,
+        sessionId: `sess-${requests.length}`,
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        async prompt(text) {
+          messages.push({ role: "user", content: text, timestamp: 0 });
+          const reply = msg([{ type: "text", text: `ok: ${text}` }]);
+          messages.push(reply);
+          for (const l of listeners) l({ type: "message_end", message: reply });
+          for (const l of listeners) l({ type: "turn_end", message: reply, toolResults: [] });
+        },
+        async steer() {},
+        async abort() {},
+        dispose() {},
+      } as ExecutorSession;
+    },
+  };
+  const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir, sessions: () => factory })) as never);
+  harness.ctx.modelRegistry.getAll = () => [model("cheap", false), model("strong")];
+  harness.ctx.model = model("strong");
+  await harness.emit("session_start", { reason: "startup" });
+
+  // Create dependent tasks via manage_executors.
+  const manage = harness.tools.get(MANAGE_EXECUTORS);
+  const delegate = harness.tools.get(DELEGATE);
+  await manage.execute("m1", { action: "task_create", title: "Explore codebase" }, undefined, undefined, harness.ctx);
+  await manage.execute("m2", { action: "task_create", title: "Implement fix", dependsOn: ["T1"] }, undefined, undefined, harness.ctx);
+
+  // Run T1 in readonly mode: read-only tools, no checks, auto-unblocks T2.
+  const ro = await delegate.execute("d1", { task: "find foo", mode: "readonly", taskId: "T1" }, undefined, undefined, harness.ctx);
+  assert.deepEqual(requests[0]!.tools, ["read", "grep", "find", "ls"]);
+  assert.match(ro.content[0].text, /Unblocked tasks: \[T2\] Implement fix/);
+  assert.doesNotMatch(ro.content[0].text, /Check ok/);
+
+  // Explicit verify: [] in edit mode skips checks cleanly.
+  const skip = await delegate.execute("d2", { task: "quick edit", verify: [] }, undefined, undefined, harness.ctx);
+  assert.doesNotMatch(skip.content[0].text, /Check ok/);
+
+  // /tasks shows the board.
+  await harness.command("tasks");
+  assert.match(harness.notices.at(-1)!, /✓ \[T1\] Explore codebase/);
+  assert.match(harness.notices.at(-1)!, /○ \[T2\] Implement fix \(pending\)/);
+
+  // /profile reload picks up edited config.
+  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+    orchestrator: { executor: { model: "magpie/strong", maxParallel: 3 } },
+  }));
+  await harness.command("profile", "reload");
+  assert.match(harness.notices.at(-1)!, /Reloaded .*pi-profiles\.json/);
+  assert.match(harness.notices.at(-1)!, /magpie\/strong/);
+  assert.match(harness.notices.at(-1)!, /3 in parallel/);
+});

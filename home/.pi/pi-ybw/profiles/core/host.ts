@@ -21,6 +21,8 @@ export interface ProfileHost {
   budget: Budget;
   /** The profile's agent.md prompts. */
   prompts: PromptStore;
+  /** Reload pi-profiles.json in place and return any validation warnings. */
+  reloadConfig(): string[];
   /** Record usage with Pi; returns the usage a tool result must carry on Pi < 1.8. */
   settle(ledger: UsageLedger, kind: string, note?: string): Usage | undefined;
 }
@@ -35,6 +37,8 @@ type ProfileOptions = {
   vars: (role: AgentRole, ctx: ExtensionContext) => PromptVars;
   /** The prompt files; default `<agent dir>/profiles`. */
   promptsDir?: string;
+  /** Called after `/profile reload` replaces `host.config`. */
+  onReload?: (config: ProfilesConfig) => void;
 };
 
 function markerOf(entries: readonly unknown[]): string | undefined {
@@ -49,14 +53,29 @@ function markerOf(entries: readonly unknown[]): string | undefined {
 
 export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: ProfileOptions): ProfileHost {
   const agentDir = options.agentDir ?? defaultAgentDir();
-  const { config, warnings, path } = loadConfig(agentDir);
-  const budget = new Budget({ maxCallsPerTurn: config.advisor.maxCallsPerTurn });
+  const loaded = loadConfig(agentDir);
+  const warnings = loaded.warnings;
+  const path = loaded.path;
+  const budget = new Budget({
+    maxCallsPerTurn: loaded.config.advisor.maxCallsPerTurn,
+    maxCallsPerSession: loaded.config.advisor.maxCallsPerSession,
+  });
   const prompts = new PromptStore(options.promptsDir ?? profilesDir(agentDir));
   /** Each prompt-file problem is reported once per process, not on every new session. */
   const warned = new Set<string>();
 
   const host: ProfileHost = {
-    name, config, configPath: path, budget, prompts,
+    name, config: loaded.config, configPath: path, budget, prompts,
+    reloadConfig: () => {
+      const next = loadConfig(agentDir);
+      host.config = next.config;
+      budget.updateLimits({
+        maxCallsPerTurn: next.config.advisor.maxCallsPerTurn,
+        maxCallsPerSession: next.config.advisor.maxCallsPerSession,
+      });
+      options.onReload?.(next.config);
+      return next.warnings;
+    },
     settle: (ledger, kind, note) => settleUsage(pi, ledger, kind, note),
   };
 
@@ -79,10 +98,20 @@ export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: Profi
   pi.on("before_agent_start", () => { budget.startRun(); });
 
   pi.registerCommand("profile", {
-    description: `Show the pi-${name} profile, its models, limits, config, and prompt files; "/profile prompts" shows the prompts`,
+    description: `Show the pi-${name} profile, its models, limits, config, and prompt files; "/profile prompts" shows prompts, "/profile reload" reloads config`,
     handler: async (args, ctx) => {
-      if (args.trim() === "prompts") {
+      const sub = args.trim();
+      if (sub === "prompts") {
         ctx.ui.notify(prompts.describe(options.roles, (role) => options.vars(role, ctx)), "info");
+        return;
+      }
+      if (sub === "reload") {
+        const reloadWarnings = host.reloadConfig();
+        for (const warning of reloadWarnings) ctx.ui.notify(`pi-${name}: ${warning}`, "warning");
+        ctx.ui.notify([
+          `Reloaded ${path}.`,
+          ...options.describe(ctx),
+        ].join("\n"), "info");
         return;
       }
       ctx.ui.notify([

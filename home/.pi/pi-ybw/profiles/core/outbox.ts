@@ -70,15 +70,23 @@ export class Outbox<D> {
     if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
+      // If the coordinator became busy during the hold window, wait for onTurnEnd.
+      if (this.busy()) return;
       this.flush();
     }, HOLD_MS);
     this.timer.unref?.();
   }
 
   private flush(): void {
+    const items = this.items;
+    if (items.length === 0) return;
     const message = this.take();
     if (!message) return;
-    // A send from a timer can outlive the session it was meant for.
-    try { this.send(message); } catch { /* stale context */ }
+    try {
+      this.send(message);
+    } catch {
+      // Restore undelivered results if the session is still alive so nothing is silently dropped.
+      if (!this.disposed) this.items = [...items, ...this.items];
+    }
   }
 }

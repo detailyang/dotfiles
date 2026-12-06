@@ -23,6 +23,9 @@ import { ExecutorWidget } from "./ui/widget.ts";
 
 export const ASK_ADVISOR = "ask_advisor";
 export const ADVISOR_SECTION = "pi_advisor_profile";
+export const ADVISOR_NUDGE_MESSAGE = "pi-advisor-nudge";
+const EVICT_AFTER_MS = 10 * 60_000;
+const EVICT_TICK_MS = 60_000;
 
 type Details = {
   model?: string; thinking?: string; durationMs?: number; usage?: unknown; blocked?: boolean; error?: string;
@@ -104,19 +107,22 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     vars: (_role, ctx) => promptVars(ctx),
     describe: () => {
       const advisor = host.config.advisor;
+      const snap = host.budget.snapshot();
+      const sessionLimit = advisor.maxCallsPerSession > 0 ? `, session ${snap.sessionAdvisorCalls}/${advisor.maxCallsPerSession}` : "";
       return [
-        `Advisor: ${advisor.model ?? "(not set)"}, thinking ${advisor.thinking}`,
-        `Calls per turn: ${host.budget.snapshot().advisorCalls}/${advisor.maxCallsPerTurn}`,
+        `Advisor: ${advisor.model ?? "(not set)"}, thinking ${advisor.thinking}, retries ${advisor.maxRetries}`,
+        `Calls per turn: ${snap.advisorCalls}/${advisor.maxCallsPerTurn}${sessionLimit}`,
       ];
     },
   });
-  const config = host.config.advisor;
+  const cfg = () => host.config.advisor;
   const prompts = host.prompts;
 
   function promptVars(ctx?: ExtensionContext): PromptVars {
+    const advisor = cfg();
     return {
-      maxCallsPerTurn: config.maxCallsPerTurn,
-      ...(config.model ? { model: config.model } : {}),
+      maxCallsPerTurn: advisor.maxCallsPerTurn,
+      ...(advisor.model ? { model: advisor.model } : {}),
       ...(ctx ? { workspace: ctx.cwd } : {}),
     };
   }
@@ -135,6 +141,11 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
   const widget = new ExecutorWidget(registry, "all", ADVISOR_NAMES);
   let ui: ExtensionContext["ui"] | undefined;
   let viewerCwd = process.cwd();
+  let evictTimer: ReturnType<typeof setInterval> | undefined;
+  let consecutiveToolErrors = 0;
+  let advisorCalledThisRun = false;
+  let nudgeSentThisRun = false;
+
   const fleet = new FleetView(registry, async (id) => {
     const record = registry.get(id);
     if (!record || !ui) return;
@@ -145,6 +156,14 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     });
   }, ADVISOR_NAMES);
 
+  function startEviction(): void {
+    if (evictTimer) return;
+    evictTimer = setInterval(() => {
+      registry.evictFinished(EVICT_AFTER_MS, Date.now(), (record) => record.id === fleet.state.viewing);
+    }, EVICT_TICK_MS);
+    evictTimer.unref?.();
+  }
+
   function attach(ctx: ExtensionContext): void {
     if (!ctx.hasUI) return;
     ui = ctx.ui;
@@ -153,18 +172,66 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     fleet.attach(ctx.ui);
   }
 
+  function canNudgeAdvisor(ctx: ExtensionContext): boolean {
+    const advisor = cfg();
+    if (!advisor.model || advisor.nudgeAfterFailures <= 0) return false;
+    try {
+      const role = resolveRole(ctx.modelRegistry, "advisor", advisor.model, advisor.thinking);
+      return modelKey(ctx.model) !== role.ref;
+    } catch {
+      return false;
+    }
+  }
+
   pi.on("session_start", (_event, ctx) => {
     registerAdvisor(ctx);
     attach(ctx);
+    startEviction();
   });
   pi.on("turn_end", () => widget.onTurn());
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (event.toolName === ASK_ADVISOR) {
+      advisorCalledThisRun = true;
+      consecutiveToolErrors = 0;
+      return;
+    }
+    if (event.isError) consecutiveToolErrors += 1;
+    else consecutiveToolErrors = 0;
+
+    const threshold = cfg().nudgeAfterFailures;
+    if (
+      threshold > 0
+      && consecutiveToolErrors >= threshold
+      && !advisorCalledThisRun
+      && !nudgeSentThisRun
+      && canNudgeAdvisor(ctx)
+      && typeof pi.sendMessage === "function"
+    ) {
+      nudgeSentThisRun = true;
+      try {
+        pi.sendMessage({
+          customType: ADVISOR_NUDGE_MESSAGE,
+          display: false,
+          content: `You have hit ${consecutiveToolErrors} consecutive tool failures without consulting the advisor. ` +
+            "Consider calling ask_advisor with the exact errors and relevant code excerpts before trying another fix.",
+        }, { deliverAs: "steer", triggerTurn: false });
+      } catch {
+        // Ignore if runtime rejects steering mid-tool.
+      }
+    }
+  });
   pi.on("session_shutdown", () => {
+    if (evictTimer) clearInterval(evictTimer);
+    evictTimer = undefined;
     registry.dispose();
     widget.dispose();
     fleet.dispose();
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    consecutiveToolErrors = 0;
+    advisorCalledThisRun = false;
+    nudgeSentThisRun = false;
     attach(ctx);
     // An edited agent.md takes effect on this turn.
     registerAdvisor(ctx);
@@ -175,6 +242,146 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     event.systemPromptOptions.sections ??= {};
     if (section) event.systemPromptOptions.sections[ADVISOR_SECTION] = section;
     else delete event.systemPromptOptions.sections[ADVISOR_SECTION];
+  });
+
+  /** Shared consultation runner used by both the `ask_advisor` tool and the `/advisor` command. */
+  async function runConsultation(
+    questionInput: string,
+    contextInput: string | undefined,
+    signal: AbortSignal | undefined,
+    ctx: ExtensionContext,
+    chargeBudget: boolean,
+  ) {
+    const advisor = cfg();
+    let role;
+    try {
+      role = resolveRole(ctx.modelRegistry, "advisor", advisor.model, advisor.thinking);
+    } catch (error) {
+      return result(`Advisor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
+    }
+    if (modelKey(ctx.model) === role.ref) {
+      return result(
+        `The advisor model (${role.ref}) is the model you are already running, so a consultation would add nothing. ` +
+          "Decide yourself, and tell the user if you are unsure.",
+        { model: role.ref, blocked: true },
+      );
+    }
+    const instructions = prompts.require("advisor", promptVars(ctx));
+    if ("error" in instructions) return result(`Advisor unavailable: ${instructions.error}`, { error: instructions.error }, { isError: true });
+    const reserve = chargeBudget ? host.budget.reserveAdvisor() : undefined;
+    if (reserve && !reserve.ok) return result(reserve.reason, { blocked: true });
+
+    const branch = ctx.sessionManager.getBranch() as never;
+    let charBudget = advisor.contextChars;
+    let transcript = renderTranscript(branch, charBudget, { skipPendingTool: ASK_ADVISOR });
+    let prompt = buildPrompt(questionInput, contextInput, transcript, charBudget);
+    const question = questionInput.trim();
+    const label = question.split("\n")[0]!.length > 60 ? `${question.split("\n")[0]!.slice(0, 59)}…` : question.split("\n")[0]!;
+    attach(ctx);
+    const record = registry.create({ label, task: prompt, model: role.ref, thinking: formatThinking(role), background: false, maxTurns: 1 });
+    const session = consultation(prompt);
+    const reply = liveAnswer(role.ref);
+    session.messages.push(reply as never);
+    record.session = session;
+    registry.update(record, { phase: "running", startedAt: Date.now() });
+    // Escape on the main session and `x x` in the viewer both stop it.
+    const onAbort = () => record.controller.abort();
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    const details: Details = { model: role.ref, thinking: formatThinking(role), label };
+    const finish = (phase: ExecutorRecord["phase"], ledger: UsageLedger, extra: Partial<Details>): Details => {
+      record.tokens = ledger.total().totalTokens;
+      registry.update(record, { phase, turns: 1, note: undefined });
+      return { ...details, ...extra, phase, stats: stats(record, Date.now(), false), durationMs: (record.endedAt ?? Date.now()) - (record.startedAt ?? 0), usage: ledger.total() };
+    };
+    const totalLedger = new UsageLedger();
+    const mergeLedger = (other: UsageLedger) => {
+      for (const entry of other.entries()) totalLedger.add({ provider: entry.provider, model: entry.model, usage: entry.usage });
+    };
+    try {
+      let answer;
+      try {
+        answer = await consult({
+          streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+          role, systemPrompt: instructions.body, prompt,
+          maxOutputTokens: advisor.maxOutputTokens, timeoutMs: advisor.timeoutMs,
+          maxRetries: advisor.maxRetries, signal: record.controller.signal,
+          onStatus: (note) => registry.update(record, { note }),
+          onText: (text) => {
+            record.responseText = text;
+            reply.content = [{ type: "text", text }];
+            registry.changed();
+          },
+        });
+      } catch (firstError) {
+        // Auto-shrink context once if the advisor hit its context window.
+        if (firstError instanceof ProfileCallError && firstError.reason === "context_too_long" && charBudget >= 4_000 && !record.controller.signal.aborted) {
+          mergeLedger(firstError.ledger);
+          charBudget = Math.floor(charBudget / 2);
+          transcript = renderTranscript(branch, charBudget, { skipPendingTool: ASK_ADVISOR });
+          prompt = buildPrompt(questionInput, contextInput, transcript, charBudget);
+          registry.update(record, { note: "prompt too long; retrying with compact context…" });
+          answer = await consult({
+            streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+            role, systemPrompt: instructions.body, prompt,
+            maxOutputTokens: advisor.maxOutputTokens, timeoutMs: advisor.timeoutMs,
+            maxRetries: 0, signal: record.controller.signal,
+            onText: (text) => {
+              record.responseText = text;
+              reply.content = [{ type: "text", text }];
+              registry.changed();
+            },
+          });
+        } else {
+          throw firstError;
+        }
+      }
+      mergeLedger(answer.ledger);
+      if (reserve?.ok) reserve.reservation.commit();
+      const bodyText = answer.truncated
+        ? `${answer.text}\n\n[Note: Advisor output hit maxOutputTokens and may be truncated; ask a focused follow-up if anything is missing.]`
+        : answer.text;
+      reply.content = [{ type: "text", text: bodyText }];
+      const usage = host.settle(totalLedger, "advisor", role.ref);
+      const spent = usageLine(totalLedger);
+      return result(
+        `Advisor (${role.ref}${spent ? `, ${spent}` : ""}):\n\n${bodyText}`,
+        finish("done", totalLedger, { answer: bodyText }),
+        usage ? { usage } : {},
+      );
+    } catch (error) {
+      if (error instanceof ProfileCallError) mergeLedger(error.ledger);
+      const cancelled = refundsAdvisorCall(error);
+      if (reserve?.ok) {
+        if (cancelled) reserve.reservation.release();
+        else reserve.reservation.commit();
+      }
+      const usage = host.settle(totalLedger, "advisor", role.ref);
+      const message = error instanceof Error ? error.message : String(error);
+      reply.stopReason = cancelled ? "aborted" : "error";
+      reply.errorMessage = message;
+      return result(
+        `${message} Continue without the advisor, and tell the user it was not consulted.`,
+        finish(cancelled ? "stopped" : "failed", totalLedger, { error: message }),
+        { isError: true, ...(usage ? { usage } : {}) },
+      );
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  pi.registerCommand("advisor", {
+    description: "Consult the advisor model directly with a question: /advisor <question>",
+    handler: async (args, ctx) => {
+      const question = args.trim();
+      if (!question) {
+        ctx.ui.notify("Usage: /advisor <question>", "info");
+        return;
+      }
+      const res = await runConsultation(question, undefined, undefined, ctx, false);
+      const body = res.content[0]?.type === "text" ? res.content[0].text : "";
+      ctx.ui.notify(body, res.isError ? "warning" : "info");
+    },
   });
 
   const advisorTool = (description: string, snippet: string | undefined) => defineTool({
@@ -205,84 +412,9 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     },
 
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionContext) {
-      let role;
-      try {
-        role = resolveRole(ctx.modelRegistry, "advisor", config.model, config.thinking);
-      } catch (error) {
-        return result(`Advisor unavailable: ${(error as Error).message}`, { error: (error as Error).message }, { isError: true });
-      }
-      if (modelKey(ctx.model) === role.ref) {
-        return result(
-          `The advisor model (${role.ref}) is the model you are already running, so a consultation would add nothing. ` +
-            "Decide yourself, and tell the user if you are unsure.",
-          { model: role.ref, blocked: true },
-        );
-      }
-      const instructions = prompts.require("advisor", promptVars(ctx));
-      if ("error" in instructions) return result(`Advisor unavailable: ${instructions.error}`, { error: instructions.error }, { isError: true });
-      const reserve = host.budget.reserveAdvisor();
-      if (!reserve.ok) return result(reserve.reason, { blocked: true });
-
-      const transcript = renderTranscript(ctx.sessionManager.getBranch() as never, config.contextChars, ASK_ADVISOR);
-      const prompt = buildPrompt(params.question, params.context, transcript, config.contextChars);
-      const question = params.question.trim();
-      const label = question.split("\n")[0]!.length > 60 ? `${question.split("\n")[0]!.slice(0, 59)}…` : question.split("\n")[0]!;
-      attach(ctx);
-      const record = registry.create({ label, task: prompt, model: role.ref, thinking: formatThinking(role), background: false, maxTurns: 1 });
-      const session = consultation(prompt);
-      const reply = liveAnswer(role.ref);
-      session.messages.push(reply as never);
-      record.session = session;
-      registry.update(record, { phase: "running", startedAt: Date.now() });
-      // Escape on the main session and `x x` in the viewer both stop it.
-      const onAbort = () => record.controller.abort();
-      if (signal?.aborted) onAbort();
-      else signal?.addEventListener("abort", onAbort, { once: true });
-      const details: Details = { model: role.ref, thinking: formatThinking(role), label };
-      const finish = (phase: ExecutorRecord["phase"], ledger: UsageLedger, extra: Partial<Details>): Details => {
-        record.tokens = ledger.total().totalTokens;
-        registry.update(record, { phase, turns: 1 });
-        return { ...details, ...extra, phase, stats: stats(record, Date.now(), false), durationMs: (record.endedAt ?? Date.now()) - (record.startedAt ?? 0), usage: ledger.total() };
-      };
-      let ledger = new UsageLedger();
-      try {
-        const answer = await consult({
-          streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
-          role, systemPrompt: instructions.body, prompt,
-          maxOutputTokens: config.maxOutputTokens, timeoutMs: config.timeoutMs, signal: record.controller.signal,
-          onText: (text) => {
-            record.responseText = text;
-            reply.content = [{ type: "text", text }];
-            registry.changed();
-          },
-        });
-        ledger = answer.ledger;
-        reserve.reservation.commit();
-        reply.content = [{ type: "text", text: answer.text }];
-        const usage = host.settle(ledger, "advisor", role.ref);
-        const spent = usageLine(ledger);
-        return result(
-          `Advisor (${role.ref}${spent ? `, ${spent}` : ""}):\n\n${answer.text}`,
-          finish("done", ledger, { answer: answer.text }),
-          usage ? { usage } : {},
-        );
-      } catch (error) {
-        if (error instanceof ProfileCallError) ledger = error.ledger;
-        const cancelled = refundsAdvisorCall(error);
-        if (cancelled) reserve.reservation.release();
-        else reserve.reservation.commit();
-        const usage = host.settle(ledger, "advisor", role.ref);
-        const message = error instanceof Error ? error.message : String(error);
-        reply.stopReason = cancelled ? "aborted" : "error";
-        reply.errorMessage = message;
-        return result(
-          `${message} Continue without the advisor, and tell the user it was not consulted.`,
-          finish(cancelled ? "stopped" : "failed", ledger, { error: message }),
-          { isError: true, ...(usage ? { usage } : {}) },
-        );
-      } finally {
-        signal?.removeEventListener("abort", onAbort);
-      }
+      advisorCalledThisRun = true;
+      consecutiveToolErrors = 0;
+      return runConsultation(params.question, params.context, signal, ctx, true);
     },
   });
 

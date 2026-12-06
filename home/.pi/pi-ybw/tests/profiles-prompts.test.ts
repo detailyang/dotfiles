@@ -43,7 +43,7 @@ test("the shipped files hold every prompt: bodies, descriptions, snippets, wrap-
   assert.deepEqual(store.problems(["orchestrator", "executor", "advisor"]), []);
   const executor = store.load("executor");
   assert.match(executor.body, /^You are an executor working for a coordinator\./);
-  assert.match(executor.frontmatter.description!, /^Hand one implementation task to an isolated executor/);
+  assert.match(executor.frontmatter.description!, /^Hand one implementation or research task to an isolated executor/);
   assert.match(executor.frontmatter.description!, /arrives later as a message\.$/);
   assert.equal(executor.frontmatter.snippet, "Delegate an implementation step to an isolated executor and verify it with trusted checks.");
   assert.match(executor.frontmatter.wrapUp!, /^You have reached your turn limit\./);
