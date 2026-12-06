@@ -72,8 +72,8 @@ function fakeFactory(options: { persist?: boolean } = {}) {
 function orchestrator(t: { after(fn: () => void): void }, config: unknown = {}, factoryOptions: { persist?: boolean } = {}) {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-persist-"));
   t.after(() => rmSync(agentDir, { recursive: true, force: true }));
-  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
   installPrompts(agentDir);
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify(config));
   const fake = fakeFactory(factoryOptions);
   const opened: string[] = [];
   return import("../profiles/orchestrator.ts").then(({ default: profile }) => {

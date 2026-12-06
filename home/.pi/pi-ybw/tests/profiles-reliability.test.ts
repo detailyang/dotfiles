@@ -83,7 +83,7 @@ test("consult retries transient 429/overloaded errors with status updates and fl
 test("advisor auto-shrinks context on context_too_long, preserves prior advice in transcript, and supports /advisor + nudge", async (t) => {
   const agentDir = tempDir(t);
   installPrompts(agentDir);
-  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify({
     advisor: { model: "magpie/strong", thinking: "high", contextChars: 12_000, maxRetries: 0, nudgeAfterFailures: 2 },
   }));
   const sentPrompts: string[] = [];
@@ -296,7 +296,7 @@ test("TaskBoard tracks dependencies, auto-unblocks downstream tasks, and rehydra
 test("pi-orchestrator supports readonly mode, verify:[], manage_executors task board, and /profile reload", async (t) => {
   const agentDir = tempDir(t);
   installPrompts(agentDir);
-  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify({
     orchestrator: { executor: { model: "magpie/cheap", maxParallel: 2 } },
     verification: { commands: { ok: [process.execPath, "-e", "process.exit(0)"] } },
   }));
@@ -350,11 +350,11 @@ test("pi-orchestrator supports readonly mode, verify:[], manage_executors task b
   assert.match(harness.notices.at(-1)!, /○ \[T2\] Implement fix \(pending\)/);
 
   // /profile reload picks up edited config.
-  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify({
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify({
     orchestrator: { executor: { model: "magpie/strong", maxParallel: 3 } },
   }));
   await harness.command("profile", "reload");
-  assert.match(harness.notices.at(-1)!, /Reloaded .*pi-profiles\.json/);
+  assert.match(harness.notices.at(-1)!, /Reloaded .*profiles\/config\.json/);
   assert.match(harness.notices.at(-1)!, /magpie\/strong/);
   assert.match(harness.notices.at(-1)!, /3 in parallel/);
 });

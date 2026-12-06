@@ -3,7 +3,7 @@
  * warnings, hot reload, and the refusal when a role's body is missing.
  */
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,7 +34,8 @@ function edit(path: string, content: string): void {
 function configDir(t: { after(fn: () => void): void }, config: unknown = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "pi-prompts-config-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify(config));
+  mkdirSync(join(dir, "profiles"), { recursive: true });
+  writeFileSync(join(dir, "profiles", "config.json"), JSON.stringify(config));
   return dir;
 }
 

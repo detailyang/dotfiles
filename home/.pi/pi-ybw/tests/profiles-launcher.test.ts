@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,9 +49,12 @@ test("the launcher reads only the coordinator from config and survives a broken 
   const dir = mkdtempSync(join(tmpdir(), "pi-profiles-launcher-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.deepEqual(readCoordinator(dir), {});
-  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify({ orchestrator: { coordinator: { defaultModel: " m ", thinking: "high" } } }));
+  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify({ orchestrator: { coordinator: { defaultModel: " legacy ", thinking: "low" } } }));
+  assert.deepEqual(readCoordinator(dir), { model: "legacy", thinking: "low" });
+  mkdirSync(join(dir, "profiles"), { recursive: true });
+  writeFileSync(join(dir, "profiles", "config.json"), JSON.stringify({ orchestrator: { coordinator: { defaultModel: " m ", thinking: "high" } } }));
   assert.deepEqual(readCoordinator(dir), { model: "m", thinking: "high" });
-  writeFileSync(join(dir, "pi-profiles.json"), "{");
+  writeFileSync(join(dir, "profiles", "config.json"), "{");
   assert.deepEqual(readCoordinator(dir), {});
 });
 

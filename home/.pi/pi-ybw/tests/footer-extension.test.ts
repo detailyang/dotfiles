@@ -117,8 +117,10 @@ test("embeds profile icon, compact thinking, and location/badge in editor border
     fgCalls.length = 0;
     const lines = editor.render(100);
     assert.equal(visibleWidth(lines[0]!), 100);
-    assert.match(lines[0]!, new RegExp(`── ⋮ Working ─+ ${icon} deepseek X · 1%\\/356k ──`));
+    assert.match(lines[0]!, new RegExp(`── ⋮ Working ─+ ${icon} deepseek\\[X\\] · 1%\\/356k ──`));
     assert.ok(fgCalls.some(([c, text]) => c === color && text === icon), `expected ${icon} with ${color}`);
+    assert.ok(fgCalls.some(([c, text]) => c === "dim" && text === "["), "expected [ with dim/separator color");
+    assert.ok(fgCalls.some(([c, text]) => c === "dim" && text === "]"), "expected ] with dim/separator color");
   }
 
   // 2) Single-letter thinking abbreviations (m/L/M/H/X) and off omission, using Pi's thinking border color
@@ -138,7 +140,7 @@ test("embeds profile icon, compact thinking, and location/badge in editor border
     const top = editor.render(100)[0]!;
     assert.equal(visibleWidth(top), 100);
     if (abbr) {
-      assert.match(top, new RegExp(`❖ deepseek ${abbr} · 1%\\/356k ──`));
+      assert.match(top, new RegExp(`❖ deepseek\\[${abbr}\\] · 1%\\/356k ──`));
       assert.ok(thinkingCalls.includes(level), `expected getThinkingBorderColor(${level})`);
     } else {
       assert.match(top, /❖ deepseek · 1%\/356k ──/);
@@ -164,7 +166,7 @@ test("embeds profile icon, compact thinking, and location/badge in editor border
   const mobile = editor.render(64);
   assert.equal(visibleWidth(mobile[0]!), 64);
   assert.match(mobile[0]!, /⋮ Working/);
-  assert.match(mobile[0]!, /✦ deepseek X/);
+  assert.match(mobile[0]!, /✦ deepseek\[X\]/);
   assert.equal(visibleWidth(mobile.at(-1)!), 64);
   assert.match(mobile.at(-1)!, /^── 1\/3 calls ─+ dotfiles \(master\) ──$/);
 

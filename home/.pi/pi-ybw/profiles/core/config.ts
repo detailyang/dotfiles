@@ -1,5 +1,5 @@
 /**
- * Profile configuration: ~/.pi/agent/pi-profiles.json, plus verification
+ * Profile configuration: ~/.pi/agent/profiles/config.json, plus verification
  * commands from <cwd>/.pi/pi-profiles.json when the project is trusted.
  *
  * This module has no runtime Pi imports: the launcher runs it with plain Node
@@ -11,7 +11,9 @@ import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { detectChecks } from "./detect.ts";
 
-export const CONFIG_FILE = "pi-profiles.json";
+export const CONFIG_FILE = "profiles/config.json";
+export const LEGACY_CONFIG_FILE = "pi-profiles.json";
+export const PROJECT_CONFIG_FILE = "pi-profiles.json";
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const CHECK_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 
@@ -222,10 +224,12 @@ export function defaultAgentDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export function loadConfig(agentDir: string): { config: ProfilesConfig; warnings: string[]; path: string } {
-  const path = join(agentDir, CONFIG_FILE);
-  const { raw, error } = readJson(path);
-  if (error) return { config: defaultConfig(), warnings: [error], path };
-  return { ...parseConfig(raw, path), path };
+  const primary = join(agentDir, "profiles", "config.json");
+  const legacy = join(agentDir, LEGACY_CONFIG_FILE);
+  const active = existsSync(primary) ? primary : existsSync(legacy) ? legacy : primary;
+  const { raw, error } = readJson(active);
+  if (error) return { config: defaultConfig(), warnings: [error], path: primary };
+  return { ...parseConfig(raw, active), path: primary };
 }
 
 /**
@@ -239,7 +243,7 @@ export function resolveCheckCommands(
 ): { commands: Record<string, CheckCommand>; warnings: string[] } {
   const commands: Record<string, CheckCommand> = trusted ? detectChecks(cwd) : {};
   Object.assign(commands, config.verification.commands);
-  const path = join(cwd, ".pi", CONFIG_FILE);
+  const path = join(cwd, ".pi", PROJECT_CONFIG_FILE);
   if (!trusted || !existsSync(path)) return { commands, warnings: [] };
   const { raw, error } = readJson(path);
   if (error) return { commands, warnings: [error] };

@@ -35,8 +35,8 @@ function fixture(t: { after(fn: () => void): void }, config: unknown = {
   const cwd = join(root, "work");
   mkdirSync(agentDir);
   mkdirSync(cwd);
-  writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
   installPrompts(agentDir);
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify(config));
   for (const [name, content] of Object.entries(extra.files ?? {})) writeFileSync(join(cwd, name), content);
   if (extra.trust) writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(cwd)]: true }));
   const log = join(root, "requests.jsonl");

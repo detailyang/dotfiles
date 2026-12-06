@@ -26,7 +26,7 @@ export function resolveRole(
   registry: RoleRegistry, role: string, ref: ModelRef | undefined, thinking: ThinkingLevel, fallback?: ModelRef,
 ): ResolvedRole {
   const wanted = ref ?? fallback;
-  if (!wanted) throw new Error(`No ${role} model configured. Set it in ~/.pi/agent/pi-profiles.json.`);
+  if (!wanted) throw new Error(`No ${role} model configured. Set it in ~/.pi/agent/profiles/config.json.`);
   const model = findModel(registry.getAll(), wanted);
   if (!model) throw new Error(`The ${role} model "${wanted}" is not in Pi's model registry. Check pi --list-models.`);
   if (registry.hasConfiguredAuth && !registry.hasConfiguredAuth(model)) {

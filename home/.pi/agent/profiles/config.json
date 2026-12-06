@@ -1,0 +1,31 @@
+{
+  "advisor": {
+    "model": "magpie/group/opus-jameslee",
+    "thinking": "high",
+    "maxOutputTokens": 4096,
+    "maxCallsPerTurn": 3,
+    "timeoutMs": 180000,
+    "contextChars": 6000
+  },
+  "orchestrator": {
+    "coordinator": {
+      "defaultModel": "magpie/group/opus-jameslee",
+      "thinking": "high",
+      "allowedTools": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ]
+    },
+    "executor": {
+      "model": "magpie/group/deepseek",
+      "thinking": "xhigh",
+      "maxTurns": 30,
+      "timeoutMs": 300000
+    }
+  },
+  "verification": {
+    "maxOutputChars": 6000
+  }
+}

@@ -20,7 +20,7 @@ export interface ProfileHost {
   budget: Budget;
   /** The profile's agent.md prompts. */
   prompts: PromptStore;
-  /** Reload pi-profiles.json in place and return any validation warnings. */
+  /** Reload profiles/config.json in place and return any validation warnings. */
   reloadConfig(): string[];
   /** Record usage with Pi; returns the usage a tool result must carry on Pi < 1.8. */
   settle(ledger: UsageLedger, kind: string, note?: string): Usage | undefined;

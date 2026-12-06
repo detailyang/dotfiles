@@ -21,7 +21,7 @@ its recorded model.
 | --- | --- |
 | `/profile` | Show the profile, models, limits, checks, and prompt files. |
 | `/profile prompts` | Print the prompts as the models receive them, variables filled in. |
-| `/profile reload` | Reload `~/.pi/agent/pi-profiles.json` in place without restarting Pi. |
+| `/profile reload` | Reload `~/.pi/agent/profiles/config.json` in place without restarting Pi. |
 | `/advisor <question>` | (`pi-advisor`) Consult the advisor directly without going through the executor model. |
 | `/executors` | (`pi-orchestrator`) Open an executor's conversation: this session's, or an earlier one read-only. |
 | `/tasks` | (`pi-orchestrator`) Show the shared task board and task dependencies. |
@@ -209,7 +209,7 @@ The repository is the source: edit `home/.pi/agent/profiles/`, commit, and run
 
 ## Configuration
 
-`~/.pi/agent/pi-profiles.json`. Models use the names from `pi --list-models`, so
+`~/.pi/agent/profiles/config.json`. Models use the names from `pi --list-models`, so
 custom providers, model groups, and OAuth work through Pi's own registry.
 
 ```json
@@ -261,7 +261,7 @@ is "delegate the change" with no check names at all; naming ids narrows it.
 Explicit configuration overrides detection and adds what it misses; both places
 are optional:
 
-- `~/.pi/agent/pi-profiles.json` for checks that work in every project.
+- `~/.pi/agent/profiles/config.json` for checks that work in every project.
 - `<project>/.pi/pi-profiles.json` for that project. Project ids override user
   ids, and load only after you trust the project.
 

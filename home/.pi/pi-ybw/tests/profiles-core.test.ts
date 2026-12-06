@@ -7,7 +7,7 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { consult, ProfileCallError } from "../profiles/core/advisor-runtime.ts";
 import { Budget } from "../profiles/core/budget.ts";
-import { findModel, parseConfig, resolveCheckCommands } from "../profiles/core/config.ts";
+import { findModel, loadConfig, parseConfig, resolveCheckCommands } from "../profiles/core/config.ts";
 import { detectChecks } from "../profiles/core/detect.ts";
 import { runSessionExecutor, type SessionFactory } from "../profiles/core/executor-runtime.ts";
 import { resolveRole } from "../profiles/core/model.ts";
@@ -461,7 +461,8 @@ test("each profile marks its session once and warns when a session switches prof
 
 test("/profile reports the fixed profile, its models, and the config path", async (t) => {
   const dir = tempDir(t);
-  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify({ advisor: { model: "magpie/group/opus", thinking: "high", maxCallsPerTurn: 2 } }));
+  mkdirSync(join(dir, "profiles"), { recursive: true });
+  writeFileSync(join(dir, "profiles", "config.json"), JSON.stringify({ advisor: { model: "magpie/group/opus", thinking: "high", maxCallsPerTurn: 2 } }));
   const { createExtensionHarness } = await import("./helpers/extension.ts");
   const { default: advisorProfile } = await import("../profiles/advisor.ts");
   const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
@@ -470,15 +471,25 @@ test("/profile reports the fixed profile, its models, and the config path", asyn
   assert.match(report, /Profile: pi-advisor \(fixed at startup\)/);
   assert.match(report, /Advisor: magpie\/group\/opus, thinking high/);
   assert.match(report, /Calls per turn: 0\/2/);
-  assert.match(report, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(report, new RegExp(join(dir, "profiles", "config.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
 test("an unusable config warns at startup instead of failing the session", async (t) => {
   const dir = tempDir(t);
-  writeFileSync(join(dir, "pi-profiles.json"), "{ not json");
+  mkdirSync(join(dir, "profiles"), { recursive: true });
+  writeFileSync(join(dir, "profiles", "config.json"), "{ not json");
   const { createExtensionHarness } = await import("./helpers/extension.ts");
   const { default: advisorProfile } = await import("../profiles/advisor.ts");
   const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
   await harness.emit("session_start", { reason: "startup" });
-  assert.match(harness.notices.join("\n"), /pi-profiles\.json.*using defaults/);
+  assert.match(harness.notices.join("\n"), /profiles\/config\.json.*using defaults/);
+});
+
+test("loadConfig falls back to legacy pi-profiles.json when profiles/config.json is absent", (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, "pi-profiles.json"), JSON.stringify({ advisor: { model: "magpie/legacy", thinking: "medium" } }));
+  const loaded = loadConfig(dir);
+  assert.equal(loaded.config.advisor.model, "magpie/legacy");
+  assert.equal(loaded.config.advisor.thinking, "medium");
+  assert.equal(loaded.path, join(dir, "profiles", "config.json"));
 });

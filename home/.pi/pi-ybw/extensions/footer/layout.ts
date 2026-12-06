@@ -206,7 +206,9 @@ function composeBorderRight(info: FooterInfo, level: number): Token[] {
       ["model", on("fullModel") ? clip(info.model, MODEL_FULL) : clip(shortModel(info.model), MODEL_SHORT)],
     ];
     const thinking = shortThinking(info.thinking);
-    if (thinking && on("thinking")) model.push([null, " "], ["thinking", thinking]);
+    if (thinking && on("thinking")) {
+      model.push(["separator", "["], ["thinking", thinking], ["separator", "]"]);
+    }
     groups.push(model);
   }
   if (info.context) {

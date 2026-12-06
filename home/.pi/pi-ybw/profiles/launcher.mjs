@@ -56,7 +56,9 @@ export function scanArgs(args) {
 
 /** Read only what the launcher needs; the extension validates the full file. */
 export function readCoordinator(dir) {
-  const path = join(dir, "pi-profiles.json");
+  const primary = join(dir, "profiles", "config.json");
+  const legacy = join(dir, "pi-profiles.json");
+  const path = existsSync(primary) ? primary : existsSync(legacy) ? legacy : primary;
   if (!existsSync(path)) return {};
   try {
     const coordinator = JSON.parse(readFileSync(path, "utf8"))?.orchestrator?.coordinator ?? {};
