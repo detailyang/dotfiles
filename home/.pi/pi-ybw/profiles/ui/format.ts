@@ -29,14 +29,6 @@ export interface Paint {
   bold(text: string): string;
 }
 
-export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-/** Spinner and widget refresh period. */
-export const FRAME_MS = 80;
-
-export function spinner(now = Date.now()): string {
-  return SPINNER[Math.floor(now / FRAME_MS) % SPINNER.length]!;
-}
-
 export function formatMs(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
 }
@@ -86,12 +78,12 @@ export function activity(record: ExecutorRecord): string {
   return firstLine(record.responseText) || "thinking…";
 }
 
-/** `✓`, `✗`, `■`, or the spinner. */
-export function statusIcon(record: ExecutorRecord, paint: Paint, now = Date.now()): string {
+/** `●`, `✓`, `✗`, `■`, or `◦`. */
+export function statusIcon(record: ExecutorRecord, paint: Paint): string {
   switch (record.phase) {
     case "queued": return paint.fg("muted", "◦");
     case "running":
-    case "checking": return paint.fg("accent", spinner(now));
+    case "checking": return paint.fg("accent", "●");
     case "done": return paint.fg("success", "✓");
     case "failed": return paint.fg("error", "✗");
     case "stopped": return paint.fg("dim", "■");

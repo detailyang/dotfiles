@@ -25,7 +25,7 @@ import { WorkspaceGate, type Overlap } from "./core/workspace-gate.ts";
 import { ExecutorRegistry, isActive, type ExecutorRecord } from "./core/executor-registry.ts";
 import { Outbox } from "./core/outbox.ts";
 import { TASK_ENTRY_TYPE, TaskBoard, type TaskStatus } from "./core/task-board.ts";
-import { activity, formatMs, spinner, stats, type Paint } from "./ui/format.ts";
+import { activity, formatMs, stats, type Paint } from "./ui/format.ts";
 import { FleetView } from "./ui/fleet.ts";
 import { ExecutorViewer } from "./ui/viewer.ts";
 import { ExecutorWidget } from "./ui/widget.ts";
@@ -118,7 +118,6 @@ export interface CardDetails {
   stats: string;
   activity: string;
   outcome?: string;
-  frame?: string;
   durationMs: number;
   checks?: Array<{ id: string; passed: boolean }>;
   files?: string[];
@@ -130,7 +129,7 @@ export function cardDetails(record: ExecutorRecord, extra: Partial<CardDetails> 
   return {
     id: record.id, label: record.label, phase: record.phase, background: record.background,
     stats: stats(record, now, false), activity: activity(record), outcome: record.outcome,
-    frame: spinner(now), durationMs: (record.endedAt ?? now) - (record.startedAt ?? record.queuedAt), ...extra,
+    durationMs: (record.endedAt ?? now) - (record.startedAt ?? record.queuedAt), ...extra,
   };
 }
 
@@ -931,14 +930,12 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         if (signal?.aborted) onAbort();
         else signal?.addEventListener("abort", onAbort, { once: true });
         const stream = () => onUpdate?.(text(`${record.toolCalls} tool uses…`, cardDetails(record)));
-        const ticker = setInterval(stream, 80);
-        ticker.unref?.();
+        // The card draws nothing mid-run, so only real executor events refresh it.
         const unsubscribe = registry.subscribe(stream);
         stream();
         try {
           return await runDelegation(record, params, ctx, role, resume);
         } finally {
-          clearInterval(ticker);
           unsubscribe();
           signal?.removeEventListener("abort", onAbort);
         }

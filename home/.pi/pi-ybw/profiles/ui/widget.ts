@@ -4,7 +4,7 @@
  * ```
  * ● Executors
  * ├─ ✓ Count LOC · 3 tool uses · 4.0s
- * ├─ ⠹ Find TODOs · 5 tool uses · 12.3k token · 12.3s
+ * ├─ ● Find TODOs · 5 tool uses · 12.3k token · 12.3s
  * │    ⎿  reading 2 files…
  * └─ ◦ 2 queued
  * ```
@@ -17,7 +17,7 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { activity, EXECUTOR_NAMES, FRAME_MS, statusIcon, stats, type AgentNames, type Paint } from "./format.ts";
+import { activity, EXECUTOR_NAMES, statusIcon, stats, type AgentNames, type Paint } from "./format.ts";
 
 /**
  * What the widget lists, as pi-subagents' `widgetMode`. `all` is the default:
@@ -30,6 +30,11 @@ const KEY = "pi-profile-agents";
 const STATUS_KEY = "pi-profile-agents";
 /** Body lines before the rest fold into `+N more`. */
 const MAX_LINES = 12;
+/**
+ * Widget redraw period. It only advances the elapsed clock on live rows;
+ * nothing animates, so a tenth of a second of lag is fine.
+ */
+const TICK_MS = 250;
 const ERROR_LINGER_TURNS = 2;
 
 type WidgetUI = Pick<ExtensionUIContext, "setWidget" | "setStatus">;
@@ -52,11 +57,11 @@ export function widgetLines(
   for (const record of finished) {
     const status = record.phase === "stopped" ? paint.fg("dim", " stopped")
       : record.phase === "failed" ? paint.fg("error", ` ${record.outcome ?? "failed"}`) : "";
-    items.push([`${statusIcon(record, paint, now)} ${paint.fg("dim", record.label)} ${dot} ${paint.fg("dim", stats(record, now))}${status}`]);
+    items.push([`${statusIcon(record, paint)} ${paint.fg("dim", record.label)} ${dot} ${paint.fg("dim", stats(record, now))}${status}`]);
   }
   for (const record of running) {
     items.push([
-      `${statusIcon(record, paint, now)} ${paint.bold(record.label)} ${dot} ${paint.fg("dim", stats(record, now))}`,
+      `${statusIcon(record, paint)} ${paint.bold(record.label)} ${dot} ${paint.fg("dim", stats(record, now))}`,
       paint.fg("dim", `  ⎿  ${activity(record)}`),
     ]);
   }
@@ -172,7 +177,8 @@ export class ExecutorWidget {
 
   private startTimer(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => this.tui?.requestRender(), FRAME_MS);
+    // Redraws only to move the elapsed clock; nothing here animates.
+    this.timer = setInterval(() => this.tui?.requestRender(), TICK_MS);
     this.timer.unref?.();
   }
 

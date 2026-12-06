@@ -86,13 +86,10 @@ Executors still running when Pi exits are stopped.
 ### Live surfaces
 
 A blocking delegation draws one card in the transcript, the way any tool call
-does, and it updates while the executor works:
+does, once the executor has finished:
 
 ```
- ▸ Executor  Add parser tests
- ⠸ 4 tool uses · 41.2k token · 63.1s
-   ⎿  editing parser.test.ts…
- ✓ 6 tool uses · 68.4k token · 91.0s
+ ✓ Executor  Add parser tests · 6 tool uses · 68.4k token · 91.0s
    ⎿  Verified · checks test ✓
 ```
 
@@ -106,7 +103,7 @@ on purpose: their card is already in the transcript.
 ```
 ● Executors
 ├─ ✓ Summarize README · 2 tool uses · 9.0s
-└─ ⠹ Count files and LOC (bg) · 1.7s
+└─ ● Count files and LOC (bg) · 1.7s
       ⎿  thinking…
 ```
 
