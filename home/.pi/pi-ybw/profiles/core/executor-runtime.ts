@@ -100,6 +100,8 @@ export interface SessionExecutorRequest {
   role: ResolvedRole;
   cwd: string;
   systemPrompt: string;
+  /** Steered in at the turn cap; without it the executor is simply stopped after the grace turns. */
+  wrapUp?: string;
   task: string;
   maxTurns: number;
   /** Turns after the wrap-up message before the run is stopped. */
@@ -115,15 +117,13 @@ export interface SessionExecutorRequest {
   onEvent?: (event: AgentSessionEvent) => void;
 }
 
-export const WRAP_UP = "You have reached your turn limit. Stop starting new work: finish the current step and give your final report now.";
-
 /**
  * Run the executor in a full Pi session, so the viewer can render its
  * transcript with Pi's own tool components. The session loads no extensions,
  * skills, prompt templates, or context files: the task carries the context.
  *
- * At the turn cap the executor is asked to wrap up; after `graceTurns` more it
- * is stopped. Writes are tracked from tool events, without Git.
+ * At the turn cap the executor is asked to wrap up (`wrapUp`, from its
+ * agent.md); after `graceTurns` more it is stopped. Writes are tracked from tool events, without Git.
  */
 export async function runSessionExecutor(request: SessionExecutorRequest): Promise<ExecutorRun> {
   const started = Date.now();
@@ -164,7 +164,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     } else if (event.type === "turn_end") {
       if (!wrapped && turns >= request.maxTurns) {
         wrapped = true;
-        void session.steer(WRAP_UP);
+        if (request.wrapUp) void session.steer(request.wrapUp);
       } else if (wrapped && turns >= request.maxTurns + graceTurns) {
         limitHit = true;
         stopReason = `Reached the ${request.maxTurns}-turn limit and did not wrap up within ${graceTurns} more turns.`;

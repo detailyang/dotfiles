@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,10 @@ const PROVIDER = join(ROOT, "tests/helpers/scripted-provider.ts");
 const ADVISOR = join(ROOT, "profiles/advisor.ts");
 const ORCHESTRATOR = join(ROOT, "profiles/orchestrator.ts");
 
-type Request = { model: string; tools: string[]; sections: string[]; reasoning: string | null; last: string; roles: string[] };
+type Request = {
+  model: string; tools: string[]; sections: string[]; reasoning: string | null; last: string; roles: string[];
+  system: string; sectionText: Record<string, string>; descriptions: Record<string, string>;
+};
 
 function fixture(t: { after(fn: () => void): void }, config: unknown = {
   advisor: { model: "scripted/strong", thinking: "high" },
@@ -217,6 +220,50 @@ test("an executor's conversation is saved, recorded, and resumable from a later 
   const executor = second.requests.filter((request) => request.model === "cheap");
   assert.ok(executor[0]!.roles.length > 2, "the resumed executor sees its earlier conversation");
   assert.match(executor[0]!.last, /now verify it/);
+});
+
+/**
+ * A copy of the profiles with edited agent.md files: the extensions find their
+ * prompts next to their own modules, so the real CLI reads these edits.
+ */
+function editedProfiles(root: string, edits: Record<string, string>): { advisor: string; orchestrator: string } {
+  const copy = join(root, "pkg");
+  cpSync(join(ROOT, "profiles"), join(copy, "profiles"), { recursive: true });
+  cpSync(join(ROOT, "extensions/shared"), join(copy, "extensions/shared"), { recursive: true });
+  symlinkSync(join(ROOT, "node_modules"), join(copy, "node_modules"));
+  for (const [role, content] of Object.entries(edits)) writeFileSync(join(copy, "profiles/agents", role, "agent.md"), content);
+  return { advisor: join(copy, "profiles/advisor.ts"), orchestrator: join(copy, "profiles/orchestrator.ts") };
+}
+
+test("edited agent.md files reach the model: executor body, coordinator section, tool descriptions", (t) => {
+  const f = fixture(t);
+  const copy = editedProfiles(f.root, {
+    executor: "---\ndescription: EDITED delegate description.\nsnippet: EDITED snippet.\n---\nEDITED executor body for {{model}}.\n",
+    orchestrator: "---\nname: orchestrator\n---\nEDITED coordinator section; checks: {{checks}}.\n",
+    advisor: "---\ndescription: EDITED advisor description, {{maxCallsPerTurn}} per turn.\nsection: EDITED advisor section.\n---\nEDITED advisor body.\n",
+  });
+  const orchestrated = f.run(["-e", copy.orchestrator, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", verify: ["ok"] }),
+  });
+  const coordinator = orchestrated.requests.find((request) => request.model === "main")!;
+  assert.match(coordinator.sectionText.pi_orchestrator_profile!, /^<pi_orchestrator_profile>\nEDITED coordinator section; checks: ok, bad\.\n<\//);
+  assert.equal(coordinator.descriptions.delegate_executor, "EDITED delegate description.");
+  const executor = orchestrated.requests.find((request) => request.model === "cheap")!;
+  // Pi sends a custom system prompt as the `preamble` section.
+  const executorPrompt = executor.system + Object.values(executor.sectionText).join("\n");
+  assert.match(executorPrompt, /EDITED executor body for scripted\/cheap\./);
+  assert.doesNotMatch(executorPrompt, /You are an executor working for a coordinator/);
+
+  const advised = f.run(["-e", copy.advisor, "--no-session", "-p", "hi"], {
+    PI_SCRIPTED_TOOL: "ask_advisor", PI_SCRIPTED_ARGS: JSON.stringify({ question: "q" }),
+  });
+  const main = advised.requests.find((request) => request.model === "main")!;
+  assert.match(main.sectionText.pi_advisor_profile!, /^<pi_advisor_profile>\nEDITED advisor section\.\n<\//);
+  assert.equal(main.descriptions.ask_advisor, "EDITED advisor description, 3 per turn.");
+  const advisor = advised.requests.find((request) => request.model === "strong")!;
+  const advisorPrompt = advisor.system + Object.values(advisor.sectionText).join("\n");
+  assert.match(advisorPrompt, /EDITED advisor body\./);
+  assert.doesNotMatch(advisorPrompt, /You are the advisor to a coding agent/);
 });
 
 test("the launcher argv works with the real CLI parser for each mode (C2, C7)", (t) => {

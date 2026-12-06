@@ -16,7 +16,8 @@
  * PI_SCRIPTED_DELAY_MS delays every scripted/cheap and scripted/strong reply,
  * for interactive checks that need executors or the advisor to stay running.
  *
- * Every request is appended as JSON to PI_SCRIPTED_LOG for assertions.
+ * Every request is appended as JSON to PI_SCRIPTED_LOG for assertions: the
+ * system text, its sections, and each tool's description included.
  */
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -55,6 +56,9 @@ export default function scriptedProvider(pi: ExtensionAPI): void {
       if (log) {
         appendFileSync(log, `${JSON.stringify({
           model: target.id, tools, sections, reasoning: options?.reasoning ?? null,
+          system: text((system as { content?: unknown } | undefined)?.content),
+          sectionText: (system as { sections?: Record<string, string> } | undefined)?.sections ?? {},
+          descriptions: Object.fromEntries(getCurrentTools(context.messages as never).map((tool) => [tool.name, tool.description])),
           last: text(messages.at(-1)?.content).slice(0, 4_000), roles: messages.map((m) => m.role),
         })}\n`);
       }

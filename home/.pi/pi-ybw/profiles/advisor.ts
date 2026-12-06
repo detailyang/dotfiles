@@ -5,12 +5,13 @@
  * Loaded only by the `pi-advisor` launcher with `-e`; plain `pi` never sees it.
  */
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { consult, ProfileCallError } from "./core/advisor-runtime.ts";
 import { formatThinking, modelKey, resolveRole } from "./core/model.ts";
 import { setupProfile, usageLine, type ProfileHost } from "./core/host.ts";
+import { setSnippet, type PromptVars } from "./core/prompts.ts";
 import { clip, renderTranscript } from "./core/transcript.ts";
 import { UsageLedger } from "./core/usage.ts";
 import { ExecutorRegistry, type ExecutorRecord } from "./core/executor-registry.ts";
@@ -22,20 +23,6 @@ import { ExecutorWidget } from "./ui/widget.ts";
 
 export const ASK_ADVISOR = "ask_advisor";
 export const ADVISOR_SECTION = "pi_advisor_profile";
-
-const SECTION = [
-  `You can consult a stronger advisor model with ${ASK_ADVISOR}. Do routine reading, editing, and debugging yourself.`,
-  `Call ${ASK_ADVISOR} for a hard design trade-off, when two attempts at a problem have failed, before a risky or hard-to-reverse change, or when the user asks you to consult it.`,
-  "The advisor sees a summary of this session but cannot read files or run commands: put the code excerpts (path:line), exact errors, and command output it needs in `context`.",
-  `If ${ASK_ADVISOR} fails or is unavailable, say so plainly; never claim you consulted the advisor when you did not.`,
-].join("\n");
-
-const ADVISOR_SYSTEM = [
-  "You are the advisor to a coding agent. The agent works in a real repository; you only see what it sends you.",
-  "Answer the question directly: the decision first, then the reasons, then a concrete plan the agent can carry out alone.",
-  "Name files and functions, and say which evidence would change your answer. If the evidence is not enough to decide, say exactly what the agent should read or run to find out, instead of guessing.",
-  "Be brief. The agent, not you, runs tools and edits code.",
-].join("\n");
 
 type Details = {
   model?: string; thinking?: string; durationMs?: number; usage?: unknown; blocked?: boolean; error?: string;
@@ -105,9 +92,16 @@ export function refundsAdvisorCall(error: unknown): boolean {
   return error instanceof ProfileCallError && error.reason === "aborted";
 }
 
-export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: string } = {}): void {
+export default function advisorProfile(pi: ExtensionAPI, options: {
+  agentDir?: string;
+  /** Tests point this at a scratch copy of `profiles/agents`. */
+  promptsDir?: string;
+} = {}): void {
   const host = setupProfile(pi, "advisor", {
     agentDir: options.agentDir,
+    promptsDir: options.promptsDir,
+    roles: ["advisor"],
+    vars: (_role, ctx) => promptVars(ctx),
     describe: () => {
       const advisor = host.config.advisor;
       return [
@@ -117,6 +111,26 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
     },
   });
   const config = host.config.advisor;
+  const prompts = host.prompts;
+
+  function promptVars(ctx?: ExtensionContext): PromptVars {
+    return {
+      maxCallsPerTurn: config.maxCallsPerTurn,
+      ...(config.model ? { model: config.model } : {}),
+      ...(ctx ? { workspace: ctx.cwd } : {}),
+    };
+  }
+
+  /** The tool's text as last registered, to re-register only after an agent.md edit. */
+  let toolText: string | undefined;
+  function registerAdvisor(ctx?: ExtensionContext): void {
+    const fields = prompts.load("advisor", promptVars(ctx)).frontmatter;
+    const description = fields.description ?? ASK_ADVISOR;
+    const next = JSON.stringify([description, fields.snippet]);
+    if (next === toolText) return;
+    toolText = next;
+    pi.registerTool(advisorTool(description, fields.snippet));
+  }
   const registry = new ExecutorRegistry();
   const widget = new ExecutorWidget(registry, "all", ADVISOR_NAMES);
   let ui: ExtensionContext["ui"] | undefined;
@@ -139,7 +153,10 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
     fleet.attach(ctx.ui);
   }
 
-  pi.on("session_start", (_event, ctx) => attach(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    registerAdvisor(ctx);
+    attach(ctx);
+  });
   pi.on("turn_end", () => widget.onTurn());
   pi.on("session_shutdown", () => {
     registry.dispose();
@@ -149,18 +166,22 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
 
   pi.on("before_agent_start", (event, ctx) => {
     attach(ctx);
+    // An edited agent.md takes effect on this turn.
+    registerAdvisor(ctx);
+    const fields = prompts.load("advisor", promptVars(ctx)).frontmatter;
+    const section = fields.section;
+    // Pi read the tool snippets before this handler ran; give it this turn's.
+    setSnippet(event.systemPromptOptions, ASK_ADVISOR, fields.snippet);
     event.systemPromptOptions.sections ??= {};
-    event.systemPromptOptions.sections[ADVISOR_SECTION] = SECTION;
+    if (section) event.systemPromptOptions.sections[ADVISOR_SECTION] = section;
+    else delete event.systemPromptOptions.sections[ADVISOR_SECTION];
   });
 
-  pi.registerTool({
+  const advisorTool = (description: string, snippet: string | undefined) => defineTool({
     name: ASK_ADVISOR,
     label: "Ask Advisor",
-    description:
-      "Ask a stronger advisor model for a decision and a plan. It sees a summary of this session and the evidence you pass, " +
-      "but runs no tools: you gather evidence, carry out its plan, and verify the result. " +
-      `Limited to ${config.maxCallsPerTurn} calls per user turn.`,
-    promptSnippet: "Consult a stronger read-only advisor model on a hard decision, a stuck bug, or a risky change.",
+    description,
+    ...(snippet ? { promptSnippet: snippet } : {}),
     parameters: Type.Object({
       question: Type.String({ description: "One specific question or decision, with the goal and constraints." }),
       context: Type.Optional(Type.String({ description: "Code excerpts (path:line), exact errors, and command output the advisor needs." })),
@@ -197,6 +218,8 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
           { model: role.ref, blocked: true },
         );
       }
+      const instructions = prompts.require("advisor", promptVars(ctx));
+      if ("error" in instructions) return result(`Advisor unavailable: ${instructions.error}`, { error: instructions.error }, { isError: true });
       const reserve = host.budget.reserveAdvisor();
       if (!reserve.ok) return result(reserve.reason, { blocked: true });
 
@@ -225,7 +248,7 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
       try {
         const answer = await consult({
           streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
-          role, systemPrompt: ADVISOR_SYSTEM, prompt,
+          role, systemPrompt: instructions.body, prompt,
           maxOutputTokens: config.maxOutputTokens, timeoutMs: config.timeoutMs, signal: record.controller.signal,
           onText: (text) => {
             record.responseText = text;
@@ -262,4 +285,6 @@ export default function advisorProfile(pi: ExtensionAPI, options: { agentDir?: s
       }
     },
   });
+
+  registerAdvisor();
 }

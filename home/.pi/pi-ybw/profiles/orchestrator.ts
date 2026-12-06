@@ -7,7 +7,7 @@
  */
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -19,6 +19,7 @@ import {
 } from "./core/record-entry.ts";
 import { formatThinking, resolveRole } from "./core/model.ts";
 import { setupProfile, usageLine } from "./core/host.ts";
+import { setSnippet, type AgentRole, type PromptVars } from "./core/prompts.ts";
 import { checkPassed, gitContext, runCheck, type CheckResult } from "./core/verifier.ts";
 import { WorkspaceGate, type Overlap } from "./core/workspace-gate.ts";
 import { ExecutorRegistry, isActive, type ExecutorRecord } from "./core/executor-registry.ts";
@@ -50,14 +51,6 @@ export interface ExecutionResult {
   /** Other executors that ran at the same time, and what they also wrote. */
   overlap?: Overlap;
 }
-
-const EXECUTOR_SYSTEM = [
-  "You are an executor working for a coordinator. Carry out the task exactly as specified, in the current workspace, with your tools.",
-  "Before changing anything, read the repository instructions (AGENTS.md or CLAUDE.md at the workspace root, if present) and follow them unless the task overrides them.",
-  "Stay inside the task's scope. Do not refactor, reformat, or touch unrelated files. Do not commit, push, or delete data unless the task says so.",
-  "Run the checks the task names, when you can, and fix what they report.",
-  "Finish with a short report: what you changed (files), what you ran and its result, and anything left unresolved. Report failures honestly; the coordinator re-runs verification independently.",
-].join("\n");
 
 /** Decide the honest outcome from the executor's run and the independent checks. */
 export function classify(run: Pick<ExecutorRun, "status" | "stopReason">, checks: CheckResult[], unknownChecks: string[], overlap?: Overlap):
@@ -164,12 +157,17 @@ export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): stri
 
 export default function orchestratorProfile(pi: ExtensionAPI, options: {
   agentDir?: string;
+  /** Tests point this at a scratch copy of `profiles/agents`. */
+  promptsDir?: string;
   sessions?: (ctx: ExtensionContext) => SessionFactory;
   /** Tests open saved conversations without real files. */
   openSaved?: (file: string) => ExecutorRecord["session"];
 } = {}): void {
   const host = setupProfile(pi, "orchestrator", {
     agentDir: options.agentDir,
+    promptsDir: options.promptsDir,
+    roles: ["orchestrator", "executor"],
+    vars: (role, ctx) => promptVars(role, ctx),
     describe: (ctx) => {
       const e = host.config.orchestrator.executor;
       return [
@@ -180,6 +178,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
   });
   const config = host.config;
+  const prompts = host.prompts;
   const allowed = new Set(config.orchestrator.coordinator.allowedTools);
   const gate = new WorkspaceGate(config.orchestrator.executor.maxParallel);
   const registry = new ExecutorRegistry();
@@ -249,6 +248,19 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     return commands;
   }
 
+  /** `{{var}}` values: the coordinator's section sees the checks, the executor its own model. */
+  function promptVars(role: AgentRole, ctx: ExtensionContext): PromptVars {
+    const ids = Object.keys(checkCommands(ctx));
+    const executorModel = config.orchestrator.executor.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+    const coordinatorModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    return {
+      checks: ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming",
+      maxParallel: config.orchestrator.executor.maxParallel,
+      workspace: ctx.cwd,
+      model: role === "executor" ? executorModel : coordinatorModel,
+    };
+  }
+
   /** Allowed tools that exist, plus the delegate tool, in registry order. */
   function readOnly(_ctx?: ExtensionContext): string[] {
     const names = pi.getAllTools().map((tool) => tool.name);
@@ -263,6 +275,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   }
 
   pi.on("session_start", (_event, ctx) => {
+    registerDelegate(ctx);
     enforceLoadout();
     attach(ctx);
     rehydrate(ctx);
@@ -302,16 +315,14 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       // The user may have edited files since the last prompt.
       checkCache.clear();
     }
-    const ids = Object.keys(checkCommands(ctx));
+    // An edited agent.md takes effect on this turn.
+    registerDelegate(ctx);
+    const section = prompts.load("orchestrator", promptVars("orchestrator", ctx)).body;
+    // Pi read the tool snippets before this handler ran; give it this turn's.
+    setSnippet(event.systemPromptOptions, DELEGATE, prompts.load("executor", promptVars("executor", ctx)).frontmatter.snippet);
     event.systemPromptOptions.sections ??= {};
-    event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = [
-      "You are the coordinator. You read code, plan, delegate, and review; you cannot edit files or run commands yourself.",
-      `Delegate each implementation step with ${DELEGATE}: give one self-contained task with the goal, the files, the exact change, and the acceptance criteria. The executor sees none of this conversation.`,
-      `Verification runs the available checks; omit \`verify\` to run them all, or name the ids you need. Available ids: ${ids.length ? ids.join(", ") : "none — results will be unverified; say so instead of assuming"}.`,
-      "Review each result against the code before you report: read the touched files, and treat a status of not_independently_verified or a shell warning as unproven. Delegate a focused fix if a check fails.",
-      `Independent tasks that touch separate files run in parallel: call ${DELEGATE} several times in one message (up to ${config.orchestrator.executor.maxParallel} at once; more are queued). Delegate dependent steps one after another, and give later steps the results of earlier ones.`,
-      "Set `background: true` only for long work you need not wait for: the call returns at once and the result arrives later as a message. Never predict or invent a pending executor's result; if asked, say it is still running.",
-    ].join("\n");
+    if (section) event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = section;
+    else delete event.systemPromptOptions.sections[ORCHESTRATOR_SECTION];
   });
 
   // Defense in depth: the loadout hides write tools, but another extension or
@@ -463,6 +474,11 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     const unknownChecks = requested.filter((id) => !commands[id]);
     const resumed = resume ? `, resumed: ${resume.sessionId}` : "";
     const header = `Executor #${record.id} ${role.ref} (${formatThinking(role)})${resumed}`;
+    const prompt = prompts.require("executor", promptVars("executor", ctx));
+    if ("error" in prompt) {
+      registry.update(record, { phase: "failed", outcome: prompt.error });
+      return text(`${header}: did not run: ${prompt.error}`, cardDetails(record), { isError: true });
+    }
     const slot = await gate.executor(signal);
     if (!slot) {
       registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
@@ -475,7 +491,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       try {
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
-          role, cwd: ctx.cwd, systemPrompt: EXECUTOR_SYSTEM, task: params.task,
+          role, cwd: ctx.cwd, systemPrompt: prompt.body, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
           maxTurns: executor.maxTurns, timeoutMs: executor.timeoutMs, signal,
           persistSession: executor.persistSession, resumeSessionFile: resume?.sessionFile,
           onSession: (session) => {
@@ -590,15 +606,24 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     return found;
   }
 
-  pi.registerTool({
+  /** The tool's description and snippet as last registered, to re-register only on a change. */
+  let toolText: string | undefined;
+
+  /** Register (or re-register, after an agent.md edit) the delegate tool with its text from the file. */
+  function registerDelegate(ctx?: ExtensionContext): void {
+    const fields = prompts.load("executor", ctx ? promptVars("executor", ctx) : { maxParallel: config.orchestrator.executor.maxParallel }).frontmatter;
+    const description = fields.description ?? DELEGATE;
+    const next = JSON.stringify([description, fields.snippet]);
+    if (next === toolText) return;
+    toolText = next;
+    pi.registerTool(delegateTool(description, fields.snippet));
+  }
+
+  const delegateTool = (description: string, snippet: string | undefined) => defineTool({
     name: DELEGATE,
     label: "Delegate to Executor",
-    description:
-      "Hand one implementation task to an isolated executor agent on a cheaper model. It has read, bash, edit, and write in this " +
-      "workspace, starts with no knowledge of this conversation, and returns a report. Named verification checks then run " +
-      "independently of the executor, after every concurrent executor has finished. Several calls in one message run in parallel; " +
-      "give them disjoint files. With background: true the call returns at once and the result arrives later as a message.",
-    promptSnippet: "Delegate an implementation step to an isolated executor and verify it with trusted checks.",
+    description,
+    ...(snippet ? { promptSnippet: snippet } : {}),
     parameters: Type.Object({
       label: Type.Optional(Type.String({ description: "3-6 words naming the task, shown while it runs, e.g. \"Add parser tests\"." })),
       task: Type.String({ description: "Self-contained instructions: goal, files, exact change, constraints, and acceptance criteria." }),
@@ -682,4 +707,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       );
     },
   });
+
+  registerDelegate();
 }

@@ -265,6 +265,7 @@ function fakeSessions(cwd: string, script: Array<(signal: AbortSignal) => Assist
       requests.push(request);
       const listeners = new Set<(event: any) => void>();
       const messages: any[] = [];
+      last = messages;
       const controller = new AbortController();
       const emit = (event: any) => { for (const listener of listeners) listener(event); };
       return {
@@ -297,7 +298,8 @@ function fakeSessions(cwd: string, script: Array<(signal: AbortSignal) => Assist
       };
     },
   };
-  return { factory, requests, steered, calls: () => calls };
+  let last: any[] = [];
+  return { factory, requests, steered, calls: () => calls, messages: () => last };
 }
 
 const toolCall = (name: string, args: Record<string, string>, id = name) =>
@@ -341,7 +343,8 @@ test("at the turn cap the executor is asked to wrap up, then stopped after the g
     () => toolCall("write", { path: "a.txt", content: "x" }),
     () => message([{ type: "text", text: "final report" }]),
   ]);
-  const wrapped = await runSessionExecutor({ sessions: obedient.factory, role, cwd, systemPrompt: "", task: "t", maxTurns: 2, timeoutMs: 5_000 });
+  const wrapped = await runSessionExecutor({ sessions: obedient.factory, role, cwd, systemPrompt: "", wrapUp: "wrap up now", task: "t", maxTurns: 2, timeoutMs: 5_000 });
+  assert.ok(obedient.messages().some((m: any) => m.role === "user" && m.content === "wrap up now"), "the agent.md wrap-up text is steered in");
   assert.equal(wrapped.status, "completed");
   assert.equal(wrapped.summary, "final report");
   assert.match(wrapped.stopReason ?? "", /Wrapped up at the 2-turn limit/);

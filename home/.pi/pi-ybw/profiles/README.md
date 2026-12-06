@@ -19,7 +19,8 @@ its recorded model.
 
 | Input | Effect |
 | --- | --- |
-| `/profile` | Show the profile, models, limits, and checks. |
+| `/profile` | Show the profile, models, limits, checks, and prompt files. |
+| `/profile prompts` | Print the prompts as the models receive them, variables filled in. |
 | `/executors` | Open an executor's conversation: this session's, or an earlier one read-only. |
 
 ## pi-advisor
@@ -166,6 +167,39 @@ Set `orchestrator.executor.persistSession` to `false` to keep executors in
 memory, as before: nothing is saved, and only the entry's outcome and report
 survive.
 
+## Prompts
+
+Each role's prompt is a Markdown file with YAML frontmatter, as in an agy
+`agent.md`; the body is the role's own system prompt:
+
+| File | Body |
+| --- | --- |
+| [`agents/orchestrator/agent.md`](agents/orchestrator/agent.md) | The coordinator's section; the coordinator has no session of its own. |
+| [`agents/executor/agent.md`](agents/executor/agent.md) | The executor's system prompt. |
+| [`agents/advisor/agent.md`](agents/advisor/agent.md) | The advisor's system prompt. |
+
+| Frontmatter key | Use |
+| --- | --- |
+| `name` | The role's name; documentation only. |
+| `description` | The tool description: `delegate_executor` (executor) or `ask_advisor` (advisor). |
+| `snippet` | The tool's one-line `promptSnippet`. |
+| `wrapUp` | Executor only: the message sent at `maxTurns`. |
+| `section` | Advisor only: the rules added to the calling agent's system prompt. |
+
+Text anywhere may use `{{checks}}`, `{{maxParallel}}`, `{{maxCallsPerTurn}}`,
+`{{workspace}}`, and `{{model}}` (the executor's model in the executor file, the
+advisor's in the advisor file, the session model in the coordinator's). They are
+replaced literally; an unknown name warns at startup and stays as written.
+
+The files are read again when they change, at the next prompt or executor run,
+so an edit needs no restart. A missing or unreadable file, bad frontmatter, or
+an empty body warns once at startup with the path. Without its body the executor
+or the advisor refuses to run (`prompt file missing: <path>`); a missing
+`section`, `snippet`, or `wrapUp` is simply left out.
+
+The repository is the source: an edit to the deployed copy under `~/.pi/pi-ybw`
+lasts until the next deploy.
+
 ## Configuration
 
 `~/.pi/agent/pi-profiles.json`. Models use the names from `pi --list-models`, so
@@ -237,7 +271,8 @@ With no checks, a delegation is reported as `not_independently_verified`.
   entry scripts that `~/bin/pi-advisor` and `~/bin/pi-orchestrator` run.
 - [`advisor.ts`](advisor.ts) and [`orchestrator.ts`](orchestrator.ts) are the
   profile extensions.
-- [`core/`](core) holds config, the advisor cap, usage, the advisor and executor runtimes,
+- [`agents/`](agents) holds the prompts.
+- [`core/`](core) holds config, the prompt loader, the advisor cap, usage, the advisor and executor runtimes,
   the executor registry, the workspace gate, and the verifier.
 - [`ui/`](ui) holds the tool card's text, the widget, FleetView, and the
   conversation overlay.

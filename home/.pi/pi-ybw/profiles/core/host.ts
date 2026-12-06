@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Budget } from "./budget.ts";
 import { defaultAgentDir, loadConfig, type ProfilesConfig } from "./config.ts";
 import { formatUsage, settleUsage, type UsageLedger } from "./usage.ts";
+import { PromptStore, type AgentRole, type PromptVars } from "./prompts.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 
 export type ProfileName = "advisor" | "orchestrator";
@@ -18,6 +19,8 @@ export interface ProfileHost {
   config: ProfilesConfig;
   configPath: string;
   budget: Budget;
+  /** The profile's agent.md prompts. */
+  prompts: PromptStore;
   /** Record usage with Pi; returns the usage a tool result must carry on Pi < 1.8. */
   settle(ledger: UsageLedger, kind: string, note?: string): Usage | undefined;
 }
@@ -26,6 +29,12 @@ type ProfileOptions = {
   /** Extra lines for `/profile`. */
   describe: (ctx: ExtensionContext) => string[];
   agentDir?: string;
+  /** The agent.md files this profile reads, for warnings and `/profile`. */
+  roles: readonly AgentRole[];
+  /** Variables for `/profile prompts`. */
+  vars: (role: AgentRole, ctx: ExtensionContext) => PromptVars;
+  /** Tests point this at a scratch copy of `profiles/agents`. */
+  promptsDir?: string;
 };
 
 function markerOf(entries: readonly unknown[]): string | undefined {
@@ -41,14 +50,22 @@ function markerOf(entries: readonly unknown[]): string | undefined {
 export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: ProfileOptions): ProfileHost {
   const { config, warnings, path } = loadConfig(options.agentDir ?? defaultAgentDir());
   const budget = new Budget({ maxCallsPerTurn: config.advisor.maxCallsPerTurn });
+  const prompts = new PromptStore(options.promptsDir);
+  /** Each prompt-file problem is reported once per process, not on every new session. */
+  const warned = new Set<string>();
 
   const host: ProfileHost = {
-    name, config, configPath: path, budget,
+    name, config, configPath: path, budget, prompts,
     settle: (ledger, kind, note) => settleUsage(pi, ledger, kind, note),
   };
 
   pi.on("session_start", (_event, ctx) => {
     for (const warning of warnings) ctx.ui.notify(`pi-${name}: ${warning}`, "warning");
+    for (const problem of prompts.problems(options.roles)) {
+      if (warned.has(problem)) continue;
+      warned.add(problem);
+      ctx.ui.notify(`pi-${name}: ${problem}`, "warning");
+    }
     ctx.ui.setStatus(STATUS_KEY, name);
     const recorded = markerOf(ctx.sessionManager.getEntries());
     if (!recorded) pi.appendEntry(MARKER_TYPE, { profile: name, schema: 1 });
@@ -61,12 +78,17 @@ export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: Profi
   pi.on("before_agent_start", () => { budget.startRun(); });
 
   pi.registerCommand("profile", {
-    description: `Show the pi-${name} profile, its models, limits, and config path`,
-    handler: async (_args, ctx) => {
+    description: `Show the pi-${name} profile, its models, limits, config, and prompt files; "/profile prompts" shows the prompts`,
+    handler: async (args, ctx) => {
+      if (args.trim() === "prompts") {
+        ctx.ui.notify(prompts.describe(options.roles, (role) => options.vars(role, ctx)), "info");
+        return;
+      }
       ctx.ui.notify([
         `Profile: pi-${name} (fixed at startup)`,
         ...options.describe(ctx),
         `Config: ${path}`,
+        ...options.roles.map((role) => `Prompt (${role}): ${prompts.path(role)}`),
       ].join("\n"), "info");
     },
   });
