@@ -1,5 +1,5 @@
 /**
- * Profile prompts live in `profiles/agents/<role>/agent.md`: the loader, its
+ * Profile prompts live in `~/.pi/agent/profiles/<role>/agent.md`: the loader, its
  * warnings, hot reload, and the refusal when a role's body is missing.
  */
 import assert from "node:assert/strict";
@@ -11,15 +11,15 @@ import advisorProfile from "../profiles/advisor.ts";
 import orchestratorProfile, { DELEGATE, ORCHESTRATOR_SECTION } from "../profiles/orchestrator.ts";
 import { ADVISOR_SECTION, ASK_ADVISOR } from "../profiles/advisor.ts";
 import { PromptStore, substitute, unknownVars } from "../profiles/core/prompts.ts";
-import { installAgents, SOURCE_AGENTS_DIR } from "./helpers/agents.ts";
+import { installPrompts, SOURCE_PROFILES_DIR } from "./helpers/profile-prompts.ts";
 import type { SessionFactory } from "../profiles/core/executor-runtime.ts";
 import { createExtensionHarness } from "./helpers/extension.ts";
 
 /** A scratch copy of the shipped agent files, so tests can edit them. */
-function agents(t: { after(fn: () => void): void }): string {
-  const dir = mkdtempSync(join(tmpdir(), "pi-agents-"));
+function promptsCopy(t: { after(fn: () => void): void }): string {
+  const dir = mkdtempSync(join(tmpdir(), "pi-profile-prompts-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  cpSync(SOURCE_AGENTS_DIR, dir, { recursive: true });
+  cpSync(SOURCE_PROFILES_DIR, dir, { recursive: true });
   return dir;
 }
 
@@ -39,7 +39,7 @@ function configDir(t: { after(fn: () => void): void }, config: unknown = {}): st
 }
 
 test("the shipped files hold every prompt: bodies, descriptions, snippets, wrap-up, section", () => {
-  const store = new PromptStore(SOURCE_AGENTS_DIR);
+  const store = new PromptStore(SOURCE_PROFILES_DIR);
   assert.deepEqual(store.problems(["orchestrator", "executor", "advisor"]), []);
   const executor = store.load("executor");
   assert.match(executor.body, /^You are an executor working for a coordinator\./);
@@ -64,7 +64,7 @@ test("variables are replaced literally; unknown ones stay as written and are rep
   assert.equal(substitute("{{maxParallel}}", { maxParallel: 0 }), "0");
   assert.deepEqual(unknownVars("{{checks}} {{nope}} {{nope}} {{other}}"), ["nope", "other"]);
 
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   edit(join(dir, "executor/agent.md"), "---\nsnippet: do {{thing}}\n---\nWork in {{workspace}} with {{model}}; {{nope}}.\n");
   const store = new PromptStore(dir);
   const prompt = store.load("executor", { workspace: "/w", model: "p/m" });
@@ -77,7 +77,7 @@ test("variables are replaced literally; unknown ones stay as written and are rep
 });
 
 test("bad files are reported with their path: missing, invalid frontmatter, empty body, wrong keys", (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   rmSync(join(dir, "advisor/agent.md"));
   edit(join(dir, "executor/agent.md"), "---\ndescription: [unclosed\n---\nbody\n");
   edit(join(dir, "orchestrator/agent.md"), "---\nname: orchestrator\nmodel: x\nsnippet: 3\n---\n\n");
@@ -92,7 +92,7 @@ test("bad files are reported with their path: missing, invalid frontmatter, empt
 });
 
 test("an edited file is read again on the next load; an unchanged one is not", (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   const path = join(dir, "executor/agent.md");
   const store = new PromptStore(dir);
   const first = store.load("executor");
@@ -102,7 +102,7 @@ test("an edited file is read again on the next load; an unchanged one is not", (
 });
 
 test("each prompt-file problem warns once at session start, not on every session", async (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   edit(join(dir, "orchestrator/agent.md"), "---\nname: orchestrator\n---\nUse {{bogus}}.\n");
   const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir: configDir(t), promptsDir: dir })) as never);
   await harness.emit("session_start", { reason: "startup" });
@@ -117,7 +117,7 @@ test("each prompt-file problem warns once at session start, not on every session
 });
 
 test("a missing executor body makes the executor refuse, naming the file", async (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   rmSync(join(dir, "executor/agent.md"));
   let created = 0;
   const sessions = (): SessionFactory => ({ async create() { created += 1; throw new Error("unreachable"); } });
@@ -135,7 +135,7 @@ test("a missing executor body makes the executor refuse, naming the file", async
 });
 
 test("a missing advisor body makes ask_advisor refuse; a missing section is simply left out", async (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   edit(join(dir, "advisor/agent.md"), "---\nname: advisor\n---\n");
   const harness = createExtensionHarness(((pi: any) => advisorProfile(pi, {
     agentDir: configDir(t, { advisor: { model: "scripted/strong" } }), promptsDir: dir,
@@ -153,7 +153,7 @@ test("a missing advisor body makes ask_advisor refuse; a missing section is simp
 });
 
 test("edits take effect on the next turn: section, tool description, and executor body", async (t) => {
-  const dir = agents(t);
+  const dir = promptsCopy(t);
   const requests: Array<{ systemPrompt: string }> = [];
   const sessions = (): SessionFactory => ({
     async create(request) {
@@ -179,12 +179,12 @@ test("edits take effect on the next turn: section, tool description, and executo
 
 test("prompts are read from the agent dir; /profile names each file and /profile prompts prints them", async (t) => {
   const agentDir = configDir(t);
-  const AGENTS_DIR = installAgents(agentDir);
+  const PROFILES_DIR = installPrompts(agentDir);
   const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir })) as never);
   await harness.emit("session_start", { reason: "startup" });
   await harness.command("profile");
-  assert.match(harness.notices.at(-1)!, new RegExp(`Prompt \\(orchestrator\\): ${join(AGENTS_DIR, "orchestrator/agent.md")}`));
-  assert.match(harness.notices.at(-1)!, new RegExp(`Prompt \\(executor\\): ${join(AGENTS_DIR, "executor/agent.md")}`));
+  assert.match(harness.notices.at(-1)!, new RegExp(`Prompt \\(orchestrator\\): ${join(PROFILES_DIR, "orchestrator/agent.md")}`));
+  assert.match(harness.notices.at(-1)!, new RegExp(`Prompt \\(executor\\): ${join(PROFILES_DIR, "executor/agent.md")}`));
   await harness.command("profile", "prompts");
   const shown = harness.notices.at(-1)!;
   assert.match(shown, /── orchestrator: .*orchestrator\/agent\.md\n\[body\]\nYou are the coordinator\./);

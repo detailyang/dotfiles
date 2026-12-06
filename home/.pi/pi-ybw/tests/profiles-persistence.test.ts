@@ -16,7 +16,7 @@ import {
 } from "../profiles/core/record-entry.ts";
 import { ExecutorViewer } from "../profiles/ui/viewer.ts";
 import { createExtensionHarness } from "./helpers/extension.ts";
-import { installAgents } from "./helpers/agents.ts";
+import { installPrompts } from "./helpers/profile-prompts.ts";
 
 const paint = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 const ESC = "\x1b";
@@ -73,7 +73,7 @@ function orchestrator(t: { after(fn: () => void): void }, config: unknown = {}, 
   const agentDir = mkdtempSync(join(tmpdir(), "pi-persist-"));
   t.after(() => rmSync(agentDir, { recursive: true, force: true }));
   writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
-  installAgents(agentDir);
+  installPrompts(agentDir);
   const fake = fakeFactory(factoryOptions);
   const opened: string[] = [];
   return import("../profiles/orchestrator.ts").then(({ default: profile }) => {

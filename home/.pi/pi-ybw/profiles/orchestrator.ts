@@ -157,7 +157,7 @@ export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): stri
 
 export default function orchestratorProfile(pi: ExtensionAPI, options: {
   agentDir?: string;
-  /** The prompt files; default `<agent dir>/agents`. */
+  /** The prompt files; default `<agent dir>/profiles`. */
   promptsDir?: string;
   sessions?: (ctx: ExtensionContext) => SessionFactory;
   /** Tests open saved conversations without real files. */

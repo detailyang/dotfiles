@@ -170,16 +170,16 @@ survive.
 ## Prompts
 
 Each role's prompt is a Markdown file with YAML frontmatter, as in an agy
-`agent.md`, in Pi's agent dir: `~/.pi/agent/agents/<role>/agent.md` (or under
+`agent.md`, in Pi's agent dir: `~/.pi/agent/profiles/<role>/agent.md` (or under
 `PI_CODING_AGENT_DIR`). The repository keeps them in
-[`home/.pi/agent/agents/`](../../agent/agents), and `./bootstrap.sh` deploys
+[`home/.pi/agent/profiles/`](../../agent/profiles), and `./bootstrap.sh` deploys
 them. The body is the role's own system prompt:
 
 | File | Body |
 | --- | --- |
-| [`orchestrator/agent.md`](../../agent/agents/orchestrator/agent.md) | The coordinator's section; the coordinator has no session of its own. |
-| [`executor/agent.md`](../../agent/agents/executor/agent.md) | The executor's system prompt. |
-| [`advisor/agent.md`](../../agent/agents/advisor/agent.md) | The advisor's system prompt. |
+| [`orchestrator/agent.md`](../../agent/profiles/orchestrator/agent.md) | The coordinator's section; the coordinator has no session of its own. |
+| [`executor/agent.md`](../../agent/profiles/executor/agent.md) | The executor's system prompt. |
+| [`advisor/agent.md`](../../agent/profiles/advisor/agent.md) | The advisor's system prompt. |
 
 | Frontmatter key | Use |
 | --- | --- |
@@ -200,10 +200,8 @@ an empty body warns once at startup with the path. Without its body the executor
 or the advisor refuses to run (`prompt file missing: <path>`); a missing
 `section`, `snippet`, or `wrapUp` is simply left out.
 
-The repository is the source: edit `home/.pi/agent/agents/`, commit, and run
-`./bootstrap.sh`, which backs up the files it replaces. pi-subagents also reads
-`~/.pi/agent/agents/`, but only `*.md` files directly in it, so these
-subdirectories never become pi-subagents agents.
+The repository is the source: edit `home/.pi/agent/profiles/`, commit, and run
+`./bootstrap.sh`, which backs up the files it replaces.
 
 ## Configuration
 

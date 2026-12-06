@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { buildArgs } from "../profiles/launcher.mjs";
-import { installAgents } from "./helpers/agents.ts";
+import { installPrompts } from "./helpers/profile-prompts.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const CLI = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
@@ -36,7 +36,7 @@ function fixture(t: { after(fn: () => void): void }, config: unknown = {
   mkdirSync(agentDir);
   mkdirSync(cwd);
   writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
-  installAgents(agentDir);
+  installPrompts(agentDir);
   for (const [name, content] of Object.entries(extra.files ?? {})) writeFileSync(join(cwd, name), content);
   if (extra.trust) writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(cwd)]: true }));
   const log = join(root, "requests.jsonl");
@@ -226,12 +226,12 @@ test("an executor's conversation is saved, recorded, and resumable from a later 
 
 test("edited agent.md files reach the model: executor body, coordinator section, tool descriptions", (t) => {
   const f = fixture(t);
-  // Edit the agent dir's files, as a user edits ~/.pi/agent/agents.
+  // Edit the agent dir's files, as a user edits ~/.pi/agent/profiles.
   for (const [role, content] of Object.entries({
     executor: "---\ndescription: EDITED delegate description.\nsnippet: EDITED snippet.\n---\nEDITED executor body for {{model}}.\n",
     orchestrator: "---\nname: orchestrator\n---\nEDITED coordinator section; checks: {{checks}}.\n",
     advisor: "---\ndescription: EDITED advisor description, {{maxCallsPerTurn}} per turn.\nsection: EDITED advisor section.\n---\nEDITED advisor body.\n",
-  })) writeFileSync(join(f.agentDir, "agents", role, "agent.md"), content);
+  })) writeFileSync(join(f.agentDir, "profiles", role, "agent.md"), content);
   const orchestrated = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
     PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", verify: ["ok"] }),
   });

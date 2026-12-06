@@ -1,8 +1,8 @@
 /**
- * The profiles' prompts live in Pi's agent dir, `~/.pi/agent/agents/<role>/agent.md`
+ * The profiles' prompts live in Pi's agent dir, `~/.pi/agent/profiles/<role>/agent.md`
  * (or under PI_CODING_AGENT_DIR): YAML frontmatter for the fields code reads,
  * the body for the role's own system prompt. The dotfiles repo keeps them in
- * `home/.pi/agent/agents/`, and bootstrap deploys them. Never read from the cwd.
+ * `home/.pi/agent/profiles/`, and bootstrap deploys them. Never read from the cwd.
  *
  * Files are re-read when their mtime or size changes, so an edit takes effect
  * on the next turn without a restart.
@@ -15,8 +15,8 @@ export type AgentRole = "orchestrator" | "executor" | "advisor";
 export const AGENT_ROLES: readonly AgentRole[] = ["orchestrator", "executor", "advisor"];
 
 /** The prompt files' directory inside an agent dir. */
-export function agentsDir(agentDir: string): string {
-  return join(agentDir, "agents");
+export function profilesDir(agentDir: string): string {
+  return join(agentDir, "profiles");
 }
 
 /** The only `{{var}}` names a prompt may use. */
