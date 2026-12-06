@@ -5,6 +5,8 @@ import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi
 export interface FooterInfo {
   /** Already styled text drawn before the directory, such as a state dot. */
   icon?: string;
+  /** Active profile name (`"advisor"` | `"orchestrator"`), if any. */
+  profile?: string;
   /** Current directory name only, not the full path. */
   dir: string;
   branch?: string | null;
@@ -17,12 +19,15 @@ export interface FooterInfo {
 
 export type FooterRole =
   | "dir" | "branch" | "model" | "thinking"
+  | "accent" | "mdLink"
   | "success" | "warning" | "error" | "muted" | "status" | "separator";
 export type FooterStyle = (role: FooterRole, text: string) => string;
 type Token = [role: FooterRole | null, text: string];
 
 const COLORS: Record<Exclude<FooterRole, "thinking" | "dir" | "model">, ThemeColor> = {
   branch: "mdLink",
+  accent: "accent",
+  mdLink: "mdLink",
   success: "success",
   warning: "warning",
   error: "error",
@@ -170,32 +175,73 @@ function renderTokens(tokens: Token[], style: FooterStyle): string {
   return tokens.map(([role, text]) => (role ? style(role, text) : text)).join("");
 }
 
+function profileIconToken(profile?: string): Token {
+  const key = profile?.trim().toLowerCase();
+  if (key === "advisor" || key === "pi-advisor") return ["mdLink", "✦"];
+  if (key === "orchestrator" || key === "pi-orchestrator") return ["accent", "❖"];
+  return ["muted", "π"];
+}
+
+const BORDER_THINKING: Record<string, string> = {
+  minimal: "m",
+  low: "L",
+  medium: "M",
+  high: "H",
+  xhigh: "X",
+};
+
+export function shortThinking(thinking?: string): string | undefined {
+  if (!thinking || thinking === "off") return undefined;
+  return BORDER_THINKING[thinking] ?? thinking;
+}
+
+function composeBorderRight(info: FooterInfo, level: number): Token[] {
+  const on = (feature: Feature) => has(level, feature);
+  const icon = profileIconToken(info.profile);
+  const groups: Token[][] = [];
+  if (info.model && on("model")) {
+    const model: Token[] = [
+      icon,
+      [null, " "],
+      ["model", on("fullModel") ? clip(info.model, MODEL_FULL) : clip(shortModel(info.model), MODEL_SHORT)],
+    ];
+    const thinking = shortThinking(info.thinking);
+    if (thinking && on("thinking")) model.push([null, " "], ["thinking", thinking]);
+    groups.push(model);
+  }
+  if (info.context) {
+    const ctx = contextTokens(info.context, on("window"));
+    groups.push(groups.length ? [ctx] : [icon, [null, " "], ctx]);
+  }
+  if (info.cacheHit !== undefined && on("cache")) {
+    const hit = Math.round(info.cacheHit);
+    const cache: Token = [hit >= 90 ? "success" : "muted", `${hit}%`];
+    groups.push(groups.length ? [cache] : [icon, [null, " "], cache]);
+  }
+  if (!groups.length) return [icon];
+  return groups.flatMap((group, index) => (index ? [["separator", " · "] as Token, ...group] : group));
+}
+
 /**
- * Format the model + thinking + context + cache segment for embedding in the
- * editor's top border right side, degrading gracefully down to 64-col mobile.
+ * Format the profile icon + model + compact thinking + context + cache segment
+ * for embedding in the editor's top border right side, degrading gracefully down
+ * to 64-col mobile.
  */
 export function formatBorderModel(info: FooterInfo, maxWidth: number, style: FooterStyle): string {
   if (maxWidth <= 0) return "";
   for (let level = FEATURES.length - 1; level >= 0; level--) {
-    const { right } = compose(info, level);
-    if (!right.length) continue;
+    const right = composeBorderRight(info, level);
     if (width(right) <= maxWidth) return renderTokens(right, style);
   }
-  const { right } = compose(info, 0);
-  return right.length ? truncateToWidth(renderTokens(right, style), maxWidth, ELLIPSIS) : "";
+  const right = composeBorderRight(info, 0);
+  return truncateToWidth(renderTokens(right, style), maxWidth, ELLIPSIS);
 }
 
 /**
- * Format `dir (branch)` plus optional extension statuses (e.g. `Orchestrator`,
- * `Advisor · 1/3 calls`) for embedding in the editor's bottom border left side.
+ * Format `dir (branch)` for embedding in the editor's bottom border right side.
  */
 export function formatBorderLocation(info: FooterInfo, maxWidth: number, style: FooterStyle): string {
   if (maxWidth <= 0) return "";
-  const statuses = (info.statuses ?? []).filter(Boolean);
-  const statusTokens: Token[] = statuses.length
-    ? [["separator", " · "], ...statuses.flatMap((text, idx) => (idx ? [["separator", " · "] as Token, ["status", text] as Token] : [["status", text] as Token]))]
-    : [];
-
   for (const branchLimit of [BRANCH_FULL, BRANCH_SHORT, 0]) {
     const branch: Token[] = info.branch && branchLimit > 0
       ? [["separator", "("], ["branch", clip(info.branch, branchLimit)], ["separator", ")"]]
@@ -206,18 +252,28 @@ export function formatBorderLocation(info: FooterInfo, maxWidth: number, style: 
       ...(dirTokens.length && branch.length ? [[null, " "] as Token] : []),
       ...branch,
     ];
-    const full = [...loc, ...statusTokens];
-    if (width(full) <= maxWidth) return renderTokens(full, style);
-    if (branchLimit === 0 && width(loc) <= maxWidth) {
-      const rem = maxWidth - width(loc);
-      if (rem >= 6 && statuses.length) {
-        const sep = style("separator", " · ");
-        return renderTokens(loc, style) + sep + truncateToWidth(style("status", statuses.join(" · ")), rem - 3, ELLIPSIS);
-      }
-      return renderTokens(loc, style);
-    }
+    if (loc.length && width(loc) <= maxWidth) return renderTokens(loc, style);
   }
   return info.dir ? truncateToWidth(style("dir", info.dir), maxWidth, ELLIPSIS) : "";
+}
+
+/**
+ * Format optional multiline overflow indicator (`↓ N more`) and extension
+ * statuses (e.g. `Tasks 2/4`, `1/3 calls`) for the editor's bottom border left side.
+ */
+export function formatBorderStatuses(
+  statuses: readonly string[] | undefined,
+  maxWidth: number,
+  style: FooterStyle,
+  overflow?: string,
+): string {
+  if (maxWidth <= 0) return "";
+  const items = (statuses ?? []).filter(Boolean);
+  const parts: string[] = [];
+  if (overflow) parts.push(overflow);
+  for (const item of items) parts.push(style("status", item));
+  if (!parts.length) return "";
+  return truncateToWidth(parts.join(style("separator", " · ")), maxWidth, ELLIPSIS);
 }
 
 /**

@@ -79,6 +79,7 @@ export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: Profi
   };
 
   pi.on("session_start", (_event, ctx) => {
+    if (ctx.mode === "tui") ctx.ui.setStatus(MARKER_TYPE, name);
     for (const warning of warnings) ctx.ui.notify(`pi-${name}: ${warning}`, "warning");
     for (const problem of prompts.problems(options.roles)) {
       if (warned.has(problem)) continue;

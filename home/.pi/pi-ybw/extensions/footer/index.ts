@@ -12,7 +12,7 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Theme } fr
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
 import {
-  footerStyle, formatBorderLocation, formatBorderModel, layoutFooter, renderRuleWithSegments, type FooterInfo,
+  footerStyle, formatBorderLocation, formatBorderModel, formatBorderStatuses, layoutFooter, renderRuleWithSegments, type FooterInfo,
 } from "./layout.ts";
 
 interface Snapshot {
@@ -58,6 +58,25 @@ export default function footer(pi: ExtensionAPI) {
       : [];
     return {
       ...snapshot,
+      branch: liveFooterData?.getGitBranch() ?? null,
+      statuses,
+    };
+  }
+
+  function borderInfo(): FooterInfo {
+    const statusMap = liveFooterData?.getExtensionStatuses();
+    const rawProfile = statusMap?.get("pi-profile");
+    const profile = rawProfile ? sanitize(rawProfile) : undefined;
+    const statuses = statusMap
+      ? [...statusMap]
+        .filter(([key]) => key !== "pi-profile")
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, text]) => sanitize(text))
+        .filter(Boolean)
+      : [];
+    return {
+      ...snapshot,
+      profile,
       branch: liveFooterData?.getGitBranch() ?? null,
       statuses,
     };
@@ -143,7 +162,7 @@ export default function footer(pi: ExtensionAPI) {
           const workingW = visibleWidth(working);
           const modelRoom = Math.max(0, width - (workingW > 0 ? workingW + 10 : 8));
           const model = modelRoom >= 8
-            ? formatBorderModel(currentInfo(), modelRoom, footerStyle(theme, snapshot.thinking))
+            ? formatBorderModel(borderInfo(), modelRoom, footerStyle(theme, snapshot.thinking))
             : "";
           if (!model) return super.renderTopBorder(width, hiddenLineCount);
           return renderRuleWithSegments(width, (s) => this.borderColor(s), working, model);
@@ -152,14 +171,23 @@ export default function footer(pi: ExtensionAPI) {
         protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
           if (width < 16) return super.renderBottomBorder(width, hiddenLineCount);
           const theme = liveTheme ?? ctx.ui.theme;
-          const overflow = hiddenLineCount > 0 ? this.borderColor(`↓ ${hiddenLineCount} more`) : "";
-          const rightRoom = overflow ? visibleWidth(overflow) + 6 : 0;
-          const locRoom = Math.max(0, width - 8 - rightRoom);
-          const loc = theme && locRoom >= 6
-            ? formatBorderLocation(currentInfo(), locRoom, footerStyle(theme, snapshot.thinking))
-            : "";
-          if (!loc && !overflow) return super.renderBottomBorder(width, hiddenLineCount);
-          return renderRuleWithSegments(width, (s) => this.borderColor(s), loc, overflow);
+          if (!theme) return super.renderBottomBorder(width, hiddenLineCount);
+          const info = borderInfo();
+          const style = footerStyle(theme, snapshot.thinking);
+          const overflow = hiddenLineCount > 0 ? this.borderColor(`↓ ${hiddenLineCount} more`) : undefined;
+          const hasLeft = Boolean(overflow || (info.statuses && info.statuses.length > 0));
+          let left = "";
+          let locRoom = Math.max(0, width - 5);
+          if (hasLeft) {
+            const budget = Math.max(0, width - 9);
+            const minLoc = Math.min(20, Math.floor(budget * 0.5));
+            const leftMax = Math.max(6, budget - minLoc);
+            left = formatBorderStatuses(info.statuses, leftMax, style, overflow);
+            locRoom = Math.max(0, budget - visibleWidth(left));
+          }
+          const loc = locRoom >= 4 ? formatBorderLocation(info, locRoom, style) : "";
+          if (!left && !loc) return super.renderBottomBorder(width, hiddenLineCount);
+          return renderRuleWithSegments(width, (s) => this.borderColor(s), left, loc);
         }
       }
       return new BorderFooterEditor();

@@ -2,10 +2,11 @@
  * Unified frameless Fleet Dock below the editor, shared by both
  * `pi-orchestrator` and `pi-advisor`.
  *
- * The profile title (`Orchestrator`, `Advisor · 1/3 calls`, etc.) is published
- * via `ui.setStatus("pi-profile", ...)` so the border-embedded footer renders it
- * in the editor's bottom border (`── dotfiles (master) · Orchestrator ──`),
- * leaving only the clean single-line task rows below the editor:
+ * The optional progress badge (`Tasks 2/4`, `1/3 calls`, etc.) is published
+ * via `ui.setStatus("pi-profile-badge", ...)` so the border-embedded footer
+ * renders it in the editor's bottom border left side without touching the
+ * persistent `"pi-profile"` status, leaving only the clean single-line task
+ * rows below the editor:
  *
  * ```
  *   ● Review fleet.ts rendering (ro)   reading 2 files…     4t · 13.5k · 9s
@@ -28,7 +29,7 @@ const ERROR_LINGER_TURNS = 2;
 const MAX_ROWS = 5;
 const TICK_MS = 200;
 
-const STATUS_KEY = "pi-profile";
+const STATUS_KEY = "pi-profile-badge";
 
 type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText"> &
   Partial<Pick<ExtensionUIContext, "setStatus">>;
@@ -273,10 +274,6 @@ export class FleetView {
     this.ui?.setStatus?.(STATUS_KEY, next);
   }
 
-  private statusLabel(meta?: DockMeta): string {
-    return meta?.badge ? `${this.names.title} · ${meta.badge}` : this.names.title;
-  }
-
   update(): void {
     if (!this.ui) return;
     const rows = this.rows();
@@ -291,7 +288,7 @@ export class FleetView {
       this.timer = undefined;
       return;
     }
-    this.syncStatus(this.statusLabel(meta));
+    this.syncStatus(meta?.badge || undefined);
     if (!this.timer) {
       this.timer = setInterval(() => this.update(), TICK_MS);
       this.timer.unref?.();

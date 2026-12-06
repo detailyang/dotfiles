@@ -146,10 +146,12 @@ test("FleetView takes ↓ only at an empty prompt and only while executors exist
 
 test("FleetView keys select rows, open one, stop with x, and return to the prompt", async () => {
   const h = harness();
+  h.statuses.set("pi-profile", "orchestrator");
   const a = h.add("alpha");
   const b = h.add("beta", true);
   const rendered = h.render(100).join("\n");
-  assert.equal(h.statuses.get("pi-profile"), "Orchestrator");
+  assert.equal(h.statuses.get("pi-profile"), "orchestrator");
+  assert.equal(h.statuses.get("pi-profile-badge"), undefined);
   assert.doesNotMatch(rendered, /── Orchestrator|running|manage|enter view|x stop|\bmain\b|⎿/);
   assert.match(rendered, /alpha/);
   assert.match(rendered, /beta \(bg\)/);
@@ -174,7 +176,8 @@ test("FleetView keys select rows, open one, stop with x, and return to the promp
   assert.equal(h.key(ESC)?.consume, true);
   assert.equal(h.key(UP), undefined);
   h.fleet.dispose();
-  assert.equal(h.statuses.get("pi-profile"), undefined);
+  assert.equal(h.statuses.get("pi-profile"), "orchestrator", "disposing FleetView never clears pi-profile");
+  assert.equal(h.statuses.get("pi-profile-badge"), undefined);
 });
 
 test("finished executors linger in FleetView, then it clears", () => {
@@ -296,7 +299,7 @@ test("advisor rows use their own names, publish call budget status without consu
   assert.equal(dock.length, 1);
   assert.match(dock[0]!, /Pratt or descent\?/);
   assert.doesNotMatch(dock.join("\n"), /── Advisor|consulting|manage|enter view|x stop|⎿/);
-  const statuses = new Map<string, string | undefined>();
+  const statuses = new Map<string, string | undefined>([["pi-profile", "advisor"]]);
   const fleet = new FleetView(registry, async () => {}, ADVISOR_NAMES, () => ({ badge: "1/3 calls" }));
   fleet.attach({
     setWidget: () => {},
@@ -304,11 +307,34 @@ test("advisor rows use their own names, publish call budget status without consu
     onTerminalInput: () => () => {},
     getEditorText: () => "",
   });
-  assert.equal(statuses.get("pi-profile"), "Advisor · 1/3 calls");
+  assert.equal(statuses.get("pi-profile"), "advisor");
+  assert.equal(statuses.get("pi-profile-badge"), "1/3 calls");
   fleet.dispose();
-  assert.equal(statuses.get("pi-profile"), undefined);
+  assert.equal(statuses.get("pi-profile"), "advisor");
+  assert.equal(statuses.get("pi-profile-badge"), undefined);
   const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } } as any, registry, record, paint, undefined, "/", () => {}, ADVISOR_NAMES);
   assert.doesNotMatch(viewer.render(80).join("\n"), /enter steer/);
   viewer.handleInput(ENTER);
   assert.doesNotMatch(viewer.render(80).join("\n"), /steer ›/);
+});
+
+test("FleetView publishes orchestrator task badge via pi-profile-badge and clears it when idle without touching pi-profile", () => {
+  const registry = new ExecutorRegistry();
+  const statuses = new Map<string, string | undefined>([["pi-profile", "orchestrator"]]);
+  const fleet = new FleetView(registry, async () => {}, undefined, () => ({ badge: "Tasks 2/4" }));
+  fleet.attach({
+    setWidget: () => {},
+    setStatus: (key, value) => { statuses.set(key, value); },
+    onTerminalInput: () => () => {},
+    getEditorText: () => "",
+  });
+  assert.equal(statuses.get("pi-profile"), "orchestrator");
+  assert.equal(statuses.get("pi-profile-badge"), undefined);
+  const record = registry.create(spec("alpha"));
+  registry.update(record, { phase: "running", startedAt: Date.now() });
+  assert.equal(statuses.get("pi-profile"), "orchestrator");
+  assert.equal(statuses.get("pi-profile-badge"), "Tasks 2/4");
+  fleet.dispose();
+  assert.equal(statuses.get("pi-profile"), "orchestrator");
+  assert.equal(statuses.get("pi-profile-badge"), undefined);
 });
