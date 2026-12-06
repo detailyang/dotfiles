@@ -35,7 +35,7 @@ export interface ProfilesConfig {
   };
   orchestrator: {
     coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[] };
-    executor: { model?: ModelRef; thinking: ThinkingLevel; maxTurns: number; timeoutMs: number; idleTimeoutMs: number; maxParallel: number; persistSession: boolean };
+    executor: { model?: ModelRef; thinking: ThinkingLevel; codemode?: boolean; maxTurns: number; timeoutMs: number; idleTimeoutMs: number; maxParallel: number; persistSession: boolean };
   };
   verification: {
     gitContext: "off" | "auto";
@@ -106,6 +106,14 @@ class Reader {
     if (typeof value === "boolean") return value;
     this.warn(`${path}${key} must be true or false`);
     return fallback;
+  }
+
+  optionalBool(raw: Record<string, unknown>, key: string, path: string): boolean | undefined {
+    const value = raw[key];
+    if (value === undefined) return undefined;
+    if (typeof value === "boolean") return value;
+    this.warn(`${path}${key} must be true or false`);
+    return undefined;
   }
 
   model(raw: Record<string, unknown>, key: string, path: string): ModelRef | undefined {
@@ -188,6 +196,7 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   const e = config.orchestrator.executor;
   e.model = read.model(executor, "model", "orchestrator.executor.");
   e.thinking = read.thinking(executor, "thinking", "orchestrator.executor.") ?? e.thinking;
+  e.codemode = read.optionalBool(executor, "codemode", "orchestrator.executor.");
   e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 500);
   e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
   e.idleTimeoutMs = read.int(executor, "idleTimeoutMs", "orchestrator.executor.", e.idleTimeoutMs, 0, 86_400_000);
@@ -230,6 +239,23 @@ export function loadConfig(agentDir: string): { config: ProfilesConfig; warnings
   const { raw, error } = readJson(active);
   if (error) return { config: defaultConfig(), warnings: [error], path: primary };
   return { ...parseConfig(raw, active), path: primary };
+}
+
+/**
+ * Whether executor subagents enable `codemode`. An explicit boolean in
+ * `orchestrator.executor.codemode` always wins; otherwise inherit from
+ * `<agentDir>/settings.json`'s `defaultTools` (`"+codemode"` or `"codemode"`).
+ */
+export function resolveExecutorCodemode(configured: boolean | undefined, agentDir: string): boolean {
+  if (configured !== undefined) return configured;
+  const { raw } = readJson(join(agentDir, "settings.json"));
+  if (!isRecord(raw) || !Array.isArray(raw.defaultTools)) return false;
+  let enabled = false;
+  for (const entry of raw.defaultTools) {
+    if (entry === "+codemode" || entry === "codemode") enabled = true;
+    else if (entry === "-codemode") enabled = false;
+  }
+  return enabled;
 }
 
 /**

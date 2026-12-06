@@ -92,6 +92,8 @@ export interface SessionRequest {
   role: ResolvedRole;
   systemPrompt: string;
   tools: string[];
+  /** Enable Pi's built-in `codemode` tool for batching/scripting nested tool calls. */
+  codemode?: boolean;
   /** Write the conversation to a session file, so it outlives this process. */
   persistSession?: boolean;
   /** Continue this saved conversation instead of starting a new one. */
@@ -116,6 +118,7 @@ export interface SessionExecutorRequest {
   declaredFiles?: readonly string[];
   signal?: AbortSignal;
   tools?: string[];
+  codemode?: boolean;
   persistSession?: boolean;
   resumeSessionFile?: string;
   onProgress?: (progress: ExecutorProgress) => void;
@@ -162,8 +165,11 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
       ledger,
     };
   }
+  const baseTools = request.tools ?? ["read", "bash", "edit", "write"];
+  const tools = request.codemode && !baseTools.includes("codemode") ? [...baseTools, "codemode"] : baseTools;
   const session = await request.sessions.create({
-    cwd: request.cwd, role: request.role, systemPrompt: request.systemPrompt, tools: request.tools ?? ["read", "bash", "edit", "write"],
+    cwd: request.cwd, role: request.role, systemPrompt: request.systemPrompt, tools,
+    codemode: request.codemode,
     persistSession: request.persistSession, resumeSessionFile: request.resumeSessionFile,
   });
   if (limit.signal.aborted) {

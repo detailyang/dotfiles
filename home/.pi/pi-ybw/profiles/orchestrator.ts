@@ -11,7 +11,7 @@ import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-
 import { Container, Text } from "@earendil-works/pi-tui";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { resolveCheckCommands, type CheckCommand } from "./core/config.ts";
+import { defaultAgentDir, resolveCheckCommands, resolveExecutorCodemode, type CheckCommand } from "./core/config.ts";
 import { runSessionExecutor, type ExecutorRun, type SessionFactory } from "./core/executor-runtime.ts";
 import { piSessionFactory, savedConversation } from "./core/executor-session.ts";
 import {
@@ -169,6 +169,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   /** Tests open saved conversations without real files. */
   openSaved?: (file: string) => ExecutorRecord["session"];
 } = {}): void {
+  const agentDir = options.agentDir ?? defaultAgentDir();
   const host = setupProfile(pi, "orchestrator", {
     agentDir: options.agentDir,
     promptsDir: options.promptsDir,
@@ -182,9 +183,10 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
     describe: (ctx) => {
       const e = host.config.orchestrator.executor;
+      const cm = resolveExecutorCodemode(e.codemode, agentDir) ? ", codemode" : "";
       return [
         `Coordinator tools: ${readOnly(ctx).join(", ")}`,
-        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s (idle ${Math.round(e.idleTimeoutMs / 1000)}s), ${e.maxParallel} in parallel`,
+        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}${cm}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s (idle ${Math.round(e.idleTimeoutMs / 1000)}s), ${e.maxParallel} in parallel`,
         `Checks: ${Object.keys(checkCommands(ctx)).join(", ") || "(none configured)"}`,
       ];
     },
@@ -573,12 +575,14 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     let run: ExecutorRun | undefined;
     try {
       try {
+        const codemode = resolveExecutorCodemode(executor.codemode, agentDir);
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
           role, cwd: ctx.cwd, systemPrompt, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
           maxTurns, timeoutMs: executor.timeoutMs, idleTimeoutMs: executor.idleTimeoutMs,
           declaredFiles: mode === "readonly" ? undefined : declaredFiles,
           tools: mode === "readonly" ? READONLY_TOOLS : undefined,
+          codemode,
           signal,
           persistSession: executor.persistSession, resumeSessionFile: resume?.sessionFile,
           onSession: (session) => {

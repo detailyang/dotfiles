@@ -10,7 +10,7 @@
  */
 import { existsSync } from "node:fs";
 import {
-  createAgentSession, createBashToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition,
+  createAgentSession, createBashToolDefinition, createCodemodeExtension, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, getAgentDir, SessionManager, SettingsManager, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { ExecutorSession, SessionFactory, SessionRequest } from "./executor-runtime.ts";
@@ -63,12 +63,16 @@ export function piSessionFactory(ctx: FactoryContext): SessionFactory {
         throw new Error(`the saved conversation ${request.resumeSessionFile} no longer exists`);
       }
       const agentDir = getAgentDir();
-      // In memory: the user's settings file never changes, and no
-      // extension, package, or project setting reaches the executor.
+      // In memory: the user's settings file never changes, and no user
+      // extension, package, or project setting reaches the executor. When
+      // `codemode` is enabled, only Pi's built-in codemode extension factory
+      // is attached, and its nested tools stay restricted to `request.tools`.
       const settingsManager = SettingsManager.inMemory();
+      const enableCodemode = Boolean(request.codemode || request.tools.includes("codemode"));
       const loader = new DefaultResourceLoader({
         cwd: request.cwd, agentDir, settingsManager,
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        ...(enableCodemode ? { extensionFactories: [createCodemodeExtension()] } : {}),
         systemPrompt: request.systemPrompt,
       });
       await loader.reload();

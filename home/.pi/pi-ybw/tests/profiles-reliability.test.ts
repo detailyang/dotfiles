@@ -358,3 +358,65 @@ test("pi-orchestrator supports readonly mode, verify:[], manage_executors task b
   assert.match(harness.notices.at(-1)!, /magpie\/strong/);
   assert.match(harness.notices.at(-1)!, /3 in parallel/);
 });
+
+test("executor codemode inherits settings.json defaultTools, honors explicit overrides, and preserves readonly isolation", async (t) => {
+  const { parseConfig, resolveExecutorCodemode } = await import("../profiles/core/config.ts");
+  const { piSessionFactory } = await import("../profiles/core/executor-session.ts");
+  const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+
+  const agentDir = tempDir(t);
+  // 1) No settings.json -> false by default; explicit true/false overrides.
+  assert.equal(resolveExecutorCodemode(undefined, agentDir), false);
+  assert.equal(resolveExecutorCodemode(true, agentDir), true);
+  assert.equal(resolveExecutorCodemode(false, agentDir), false);
+
+  // 2) Inherits from settings.json defaultTools (+codemode / codemode / -codemode).
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode"] }));
+  assert.equal(resolveExecutorCodemode(undefined, agentDir), true);
+  assert.equal(resolveExecutorCodemode(false, agentDir), false, "explicit false overrides settings.json");
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["read", "codemode"] }));
+  assert.equal(resolveExecutorCodemode(undefined, agentDir), true);
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode", "-codemode"] }));
+  assert.equal(resolveExecutorCodemode(undefined, agentDir), false);
+
+  // 3) parseConfig reads orchestrator.executor.codemode cleanly.
+  assert.equal(parseConfig({ orchestrator: { executor: { codemode: true } } }).config.orchestrator.executor.codemode, true);
+  assert.equal(parseConfig({ orchestrator: { executor: { codemode: false } } }).config.orchestrator.executor.codemode, false);
+  assert.equal(parseConfig({}).config.orchestrator.executor.codemode, undefined);
+
+  // 4) Real piSessionFactory activates codemode in edit and readonly modes without leaking write tools in readonly mode.
+  const cwd = tempDir(t);
+  const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const factory = piSessionFactory({ modelRegistry: { runtime } as never });
+  const role = { ref: "magpie/cheap", model: model("cheap", false), thinking: "off" as const };
+
+  const editSession = await factory.create({
+    cwd, role, systemPrompt: "test", tools: ["read", "bash", "edit", "write", "codemode"], codemode: true, persistSession: false,
+  }) as any;
+  t.after(() => editSession.dispose());
+  const editActive: string[] = editSession.getActiveToolNames();
+  assert.ok(editActive.includes("codemode"), `expected codemode in edit tools: ${editActive.join(", ")}`);
+  for (const name of ["read", "bash", "edit", "write"]) assert.ok(editActive.includes(name));
+
+  const roSession = await factory.create({
+    cwd, role, systemPrompt: "test", tools: ["read", "grep", "find", "ls", "codemode"], codemode: true, persistSession: false,
+  }) as any;
+  t.after(() => roSession.dispose());
+  const roActive: string[] = roSession.getActiveToolNames();
+  const roCallable: string[] = roSession.getCallableToolNames();
+  assert.ok(roActive.includes("codemode"), `expected codemode in readonly tools: ${roActive.join(", ")}`);
+  for (const name of ["read", "grep", "find", "ls"]) {
+    assert.ok(roActive.includes(name));
+    assert.ok(roCallable.includes(name));
+  }
+  for (const forbidden of ["bash", "edit", "write"]) {
+    assert.ok(!roActive.includes(forbidden), `readonly active tools must not include ${forbidden}`);
+    assert.ok(!roCallable.includes(forbidden), `readonly callable tools must not include ${forbidden}`);
+  }
+
+  const offSession = await factory.create({
+    cwd, role, systemPrompt: "test", tools: ["read", "bash", "edit", "write"], codemode: false, persistSession: false,
+  }) as any;
+  t.after(() => offSession.dispose());
+  assert.ok(!offSession.getActiveToolNames().includes("codemode"));
+});
