@@ -1,20 +1,23 @@
 /**
- * The profiles' prompts live in `profiles/agents/<role>/agent.md`: YAML
- * frontmatter for the fields code reads, the body for the role's own system
- * prompt. Files are found next to this module, never from the cwd, so the
- * deployed copy under `~/.pi/pi-ybw` is the one read.
+ * The profiles' prompts live in Pi's agent dir, `~/.pi/agent/agents/<role>/agent.md`
+ * (or under PI_CODING_AGENT_DIR): YAML frontmatter for the fields code reads,
+ * the body for the role's own system prompt. The dotfiles repo keeps them in
+ * `home/.pi/agent/agents/`, and bootstrap deploys them. Never read from the cwd.
  *
  * Files are re-read when their mtime or size changes, so an edit takes effect
  * on the next turn without a restart.
  */
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 export type AgentRole = "orchestrator" | "executor" | "advisor";
 export const AGENT_ROLES: readonly AgentRole[] = ["orchestrator", "executor", "advisor"];
-export const AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
+
+/** The prompt files' directory inside an agent dir. */
+export function agentsDir(agentDir: string): string {
+  return join(agentDir, "agents");
+}
 
 /** The only `{{var}}` names a prompt may use. */
 export const PROMPT_VARS = ["checks", "maxParallel", "maxCallsPerTurn", "workspace", "model"] as const;
@@ -64,7 +67,7 @@ export function setSnippet(options: { toolSnippets?: Record<string, string> }, t
   options.toolSnippets = snippets;
 }
 
-export function agentPath(role: AgentRole, dir = AGENTS_DIR): string {
+export function agentPath(role: AgentRole, dir: string): string {
   return join(dir, role, "agent.md");
 }
 
@@ -108,7 +111,7 @@ export class PromptStore {
   private cache = new Map<string, { stamp: string; raw: Raw }>();
   readonly dir: string;
 
-  constructor(dir = AGENTS_DIR) {
+  constructor(dir: string) {
     this.dir = dir;
   }
 

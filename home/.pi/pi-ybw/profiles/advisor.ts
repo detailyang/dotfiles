@@ -94,7 +94,7 @@ export function refundsAdvisorCall(error: unknown): boolean {
 
 export default function advisorProfile(pi: ExtensionAPI, options: {
   agentDir?: string;
-  /** Tests point this at a scratch copy of `profiles/agents`. */
+  /** The prompt files; default `<agent dir>/agents`. */
   promptsDir?: string;
 } = {}): void {
   const host = setupProfile(pi, "advisor", {

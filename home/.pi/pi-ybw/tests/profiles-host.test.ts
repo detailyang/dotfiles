@@ -5,12 +5,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { buildArgs } from "../profiles/launcher.mjs";
+import { installAgents } from "./helpers/agents.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const CLI = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
@@ -35,6 +36,7 @@ function fixture(t: { after(fn: () => void): void }, config: unknown = {
   mkdirSync(agentDir);
   mkdirSync(cwd);
   writeFileSync(join(agentDir, "pi-profiles.json"), JSON.stringify(config));
+  installAgents(agentDir);
   for (const [name, content] of Object.entries(extra.files ?? {})) writeFileSync(join(cwd, name), content);
   if (extra.trust) writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(cwd)]: true }));
   const log = join(root, "requests.jsonl");
@@ -222,27 +224,15 @@ test("an executor's conversation is saved, recorded, and resumable from a later 
   assert.match(executor[0]!.last, /now verify it/);
 });
 
-/**
- * A copy of the profiles with edited agent.md files: the extensions find their
- * prompts next to their own modules, so the real CLI reads these edits.
- */
-function editedProfiles(root: string, edits: Record<string, string>): { advisor: string; orchestrator: string } {
-  const copy = join(root, "pkg");
-  cpSync(join(ROOT, "profiles"), join(copy, "profiles"), { recursive: true });
-  cpSync(join(ROOT, "extensions/shared"), join(copy, "extensions/shared"), { recursive: true });
-  symlinkSync(join(ROOT, "node_modules"), join(copy, "node_modules"));
-  for (const [role, content] of Object.entries(edits)) writeFileSync(join(copy, "profiles/agents", role, "agent.md"), content);
-  return { advisor: join(copy, "profiles/advisor.ts"), orchestrator: join(copy, "profiles/orchestrator.ts") };
-}
-
 test("edited agent.md files reach the model: executor body, coordinator section, tool descriptions", (t) => {
   const f = fixture(t);
-  const copy = editedProfiles(f.root, {
+  // Edit the agent dir's files, as a user edits ~/.pi/agent/agents.
+  for (const [role, content] of Object.entries({
     executor: "---\ndescription: EDITED delegate description.\nsnippet: EDITED snippet.\n---\nEDITED executor body for {{model}}.\n",
     orchestrator: "---\nname: orchestrator\n---\nEDITED coordinator section; checks: {{checks}}.\n",
     advisor: "---\ndescription: EDITED advisor description, {{maxCallsPerTurn}} per turn.\nsection: EDITED advisor section.\n---\nEDITED advisor body.\n",
-  });
-  const orchestrated = f.run(["-e", copy.orchestrator, "--no-session", "-p", "hi"], {
+  })) writeFileSync(join(f.agentDir, "agents", role, "agent.md"), content);
+  const orchestrated = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
     PI_SCRIPTED_TOOL: "delegate_executor", PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", verify: ["ok"] }),
   });
   const coordinator = orchestrated.requests.find((request) => request.model === "main")!;
@@ -254,7 +244,7 @@ test("edited agent.md files reach the model: executor body, coordinator section,
   assert.match(executorPrompt, /EDITED executor body for scripted\/cheap\./);
   assert.doesNotMatch(executorPrompt, /You are an executor working for a coordinator/);
 
-  const advised = f.run(["-e", copy.advisor, "--no-session", "-p", "hi"], {
+  const advised = f.run(["-e", ADVISOR, "--no-session", "-p", "hi"], {
     PI_SCRIPTED_TOOL: "ask_advisor", PI_SCRIPTED_ARGS: JSON.stringify({ question: "q" }),
   });
   const main = advised.requests.find((request) => request.model === "main")!;

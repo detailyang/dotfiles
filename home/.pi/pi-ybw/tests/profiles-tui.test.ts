@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { installAgents } from "./helpers/agents.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const CLI = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
@@ -80,6 +81,7 @@ for (const profile of ["advisor", "orchestrator"] as const) {
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const dirs = { agentDir: join(root, "agent"), sessions: join(root, "sessions"), work: join(root, "work") };
     for (const dir of Object.values(dirs)) mkdirSync(dir);
+    installAgents(dirs.agentDir);
     const run = await runTui(t, join(ROOT, `profiles/${profile}.ts`), dirs);
 
     assert.equal(run.signal, null, run.output.slice(-3000));

@@ -10,7 +10,8 @@ import test from "node:test";
 import advisorProfile from "../profiles/advisor.ts";
 import orchestratorProfile, { DELEGATE, ORCHESTRATOR_SECTION } from "../profiles/orchestrator.ts";
 import { ADVISOR_SECTION, ASK_ADVISOR } from "../profiles/advisor.ts";
-import { AGENTS_DIR, PromptStore, substitute, unknownVars } from "../profiles/core/prompts.ts";
+import { PromptStore, substitute, unknownVars } from "../profiles/core/prompts.ts";
+import { installAgents, SOURCE_AGENTS_DIR } from "./helpers/agents.ts";
 import type { SessionFactory } from "../profiles/core/executor-runtime.ts";
 import { createExtensionHarness } from "./helpers/extension.ts";
 
@@ -18,7 +19,7 @@ import { createExtensionHarness } from "./helpers/extension.ts";
 function agents(t: { after(fn: () => void): void }): string {
   const dir = mkdtempSync(join(tmpdir(), "pi-agents-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  cpSync(AGENTS_DIR, dir, { recursive: true });
+  cpSync(SOURCE_AGENTS_DIR, dir, { recursive: true });
   return dir;
 }
 
@@ -38,7 +39,7 @@ function configDir(t: { after(fn: () => void): void }, config: unknown = {}): st
 }
 
 test("the shipped files hold every prompt: bodies, descriptions, snippets, wrap-up, section", () => {
-  const store = new PromptStore();
+  const store = new PromptStore(SOURCE_AGENTS_DIR);
   assert.deepEqual(store.problems(["orchestrator", "executor", "advisor"]), []);
   const executor = store.load("executor");
   assert.match(executor.body, /^You are an executor working for a coordinator\./);
@@ -176,8 +177,10 @@ test("edits take effect on the next turn: section, tool description, and executo
   assert.equal(requests[0]!.systemPrompt, "New executor body for scripted/cheap.");
 });
 
-test("/profile names each prompt file; /profile prompts prints the substituted text", async (t) => {
-  const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir: configDir(t) })) as never);
+test("prompts are read from the agent dir; /profile names each file and /profile prompts prints them", async (t) => {
+  const agentDir = configDir(t);
+  const AGENTS_DIR = installAgents(agentDir);
+  const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir })) as never);
   await harness.emit("session_start", { reason: "startup" });
   await harness.command("profile");
   assert.match(harness.notices.at(-1)!, new RegExp(`Prompt \\(orchestrator\\): ${join(AGENTS_DIR, "orchestrator/agent.md")}`));

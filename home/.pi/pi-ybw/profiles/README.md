@@ -170,13 +170,16 @@ survive.
 ## Prompts
 
 Each role's prompt is a Markdown file with YAML frontmatter, as in an agy
-`agent.md`; the body is the role's own system prompt:
+`agent.md`, in Pi's agent dir: `~/.pi/agent/agents/<role>/agent.md` (or under
+`PI_CODING_AGENT_DIR`). The repository keeps them in
+[`home/.pi/agent/agents/`](../../agent/agents), and `./bootstrap.sh` deploys
+them. The body is the role's own system prompt:
 
 | File | Body |
 | --- | --- |
-| [`agents/orchestrator/agent.md`](agents/orchestrator/agent.md) | The coordinator's section; the coordinator has no session of its own. |
-| [`agents/executor/agent.md`](agents/executor/agent.md) | The executor's system prompt. |
-| [`agents/advisor/agent.md`](agents/advisor/agent.md) | The advisor's system prompt. |
+| [`orchestrator/agent.md`](../../agent/agents/orchestrator/agent.md) | The coordinator's section; the coordinator has no session of its own. |
+| [`executor/agent.md`](../../agent/agents/executor/agent.md) | The executor's system prompt. |
+| [`advisor/agent.md`](../../agent/agents/advisor/agent.md) | The advisor's system prompt. |
 
 | Frontmatter key | Use |
 | --- | --- |
@@ -197,8 +200,10 @@ an empty body warns once at startup with the path. Without its body the executor
 or the advisor refuses to run (`prompt file missing: <path>`); a missing
 `section`, `snippet`, or `wrapUp` is simply left out.
 
-The repository is the source: an edit to the deployed copy under `~/.pi/pi-ybw`
-lasts until the next deploy.
+The repository is the source: edit `home/.pi/agent/agents/`, commit, and run
+`./bootstrap.sh`, which backs up the files it replaces. pi-subagents also reads
+`~/.pi/agent/agents/`, but only `*.md` files directly in it, so these
+subdirectories never become pi-subagents agents.
 
 ## Configuration
 
@@ -271,7 +276,6 @@ With no checks, a delegation is reported as `not_independently_verified`.
   entry scripts that `~/bin/pi-advisor` and `~/bin/pi-orchestrator` run.
 - [`advisor.ts`](advisor.ts) and [`orchestrator.ts`](orchestrator.ts) are the
   profile extensions.
-- [`agents/`](agents) holds the prompts.
 - [`core/`](core) holds config, the prompt loader, the advisor cap, usage, the advisor and executor runtimes,
   the executor registry, the workspace gate, and the verifier.
 - [`ui/`](ui) holds the tool card's text, the widget, FleetView, and the

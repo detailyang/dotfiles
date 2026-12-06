@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Budget } from "./budget.ts";
 import { defaultAgentDir, loadConfig, type ProfilesConfig } from "./config.ts";
 import { formatUsage, settleUsage, type UsageLedger } from "./usage.ts";
-import { PromptStore, type AgentRole, type PromptVars } from "./prompts.ts";
+import { agentsDir, PromptStore, type AgentRole, type PromptVars } from "./prompts.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 
 export type ProfileName = "advisor" | "orchestrator";
@@ -33,7 +33,7 @@ type ProfileOptions = {
   roles: readonly AgentRole[];
   /** Variables for `/profile prompts`. */
   vars: (role: AgentRole, ctx: ExtensionContext) => PromptVars;
-  /** Tests point this at a scratch copy of `profiles/agents`. */
+  /** The prompt files; default `<agent dir>/agents`. */
   promptsDir?: string;
 };
 
@@ -48,9 +48,10 @@ function markerOf(entries: readonly unknown[]): string | undefined {
 }
 
 export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: ProfileOptions): ProfileHost {
-  const { config, warnings, path } = loadConfig(options.agentDir ?? defaultAgentDir());
+  const agentDir = options.agentDir ?? defaultAgentDir();
+  const { config, warnings, path } = loadConfig(agentDir);
   const budget = new Budget({ maxCallsPerTurn: config.advisor.maxCallsPerTurn });
-  const prompts = new PromptStore(options.promptsDir);
+  const prompts = new PromptStore(options.promptsDir ?? agentsDir(agentDir));
   /** Each prompt-file problem is reported once per process, not on every new session. */
   const warned = new Set<string>();
 

@@ -444,6 +444,8 @@ test("each profile marks its session once and warns when a session switches prof
   const dir = tempDir(t);
   const { createExtensionHarness } = await import("./helpers/extension.ts");
   const { default: advisorProfile } = await import("../profiles/advisor.ts");
+  const { installAgents } = await import("./helpers/agents.ts");
+  installAgents(dir);
   const harness = createExtensionHarness(((pi: ExtensionAPI) => advisorProfile(pi, { agentDir: dir })) as never);
   await harness.emit("session_start", { reason: "startup" });
   const markers = () => harness.entries.filter((entry) => entry.customType === "pi-profile").map((entry) => entry.data.profile);
