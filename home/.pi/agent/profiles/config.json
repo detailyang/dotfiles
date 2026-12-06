@@ -2,7 +2,7 @@
   "advisor": {
     "model": "magpie/group/opus-jameslee",
     "thinking": "high",
-    "maxOutputTokens": 4096,
+    "maxOutputTokens": 8192,
     "maxCallsPerTurn": 3,
     "timeoutMs": 180000,
     "contextChars": 6000
@@ -10,7 +10,7 @@
   "orchestrator": {
     "coordinator": {
       "defaultModel": "magpie/group/opus-jameslee",
-      "thinking": "high",
+      "thinking": "medium",
       "allowedTools": [
         "read",
         "grep",
