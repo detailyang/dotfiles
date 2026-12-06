@@ -1,22 +1,17 @@
 /**
- * Unified Fleet Dock below the editor (Option C), shared by both
+ * Unified frameless Fleet Dock below the editor, shared by both
  * `pi-orchestrator` and `pi-advisor`.
  *
  * ```
- * ╭──────────────────────────────────────────────────────────────────────────╮
- * │ ● Orchestrator  1 running · Tasks 2/4        ↓ manage · enter view · x stop │
- * ├──────────────────────────────────────────────────────────────────────────┤
- * │   ● main                                                                 │
- * │ ❯ ⠹ Recent changes inventory v2 (ro)  ⎿ thinking…      10t · 11.1k · 16s │
- * │   ■ Inventory recent changes          stopped          13t · 12.7k · 20s │
- * ├──────────────────────────────────────────────────────────────────────────┤
- * │ ◦ 1 queued · T3 waiting on T2                                            │
- * ╰──────────────────────────────────────────────────────────────────────────╯
+ * ── Orchestrator  2 running · Tasks 2/4 ───────────────────────────────────
+ *   ● Review fleet.ts rendering (ro)   reading 2 files…     4t · 13.5k · 9s
+ *   ◐ Review orchestrator wiring (ro)  running checks…      6t · 13.7k · 12s
+ *   ✓ Review tests and policy (ro)     verified             5t · 11.2k · 10s
  * ```
  *
  * `↓` or `←` at an empty prompt moves `❯` into the dock; `↑`/`↓` select,
  * `Enter` opens the live conversation overlay, `x` stops the selected active
- * agent, and `Esc` or `↑` above `main` returns to the prompt.
+ * agent, and `Esc` or `↑` above the first row returns to the prompt.
  */
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
@@ -34,7 +29,7 @@ type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEd
 export interface FleetState {
   /** Arrow keys navigate the list. */
   active: boolean;
-  /** 0 is `main`, 1..N the rows. */
+  /** 0..N-1 index into the visible rows. */
   selected: number;
   /** The executor whose overlay is open. */
   viewing?: number;
@@ -68,7 +63,7 @@ function padRight(text: string, width: number): string {
 }
 
 function middleStatus(record: ExecutorRecord, paint: Paint): string {
-  if (isActive(record)) return paint.fg("dim", `⎿ ${activity(record)}`);
+  if (isActive(record)) return paint.fg("dim", activity(record));
   const text = record.outcome ?? record.phase;
   return paint.fg(record.phase === "failed" ? "error" : "dim", text);
 }
@@ -90,77 +85,74 @@ export function fleetLines(
   meta?: DockMeta,
 ): string[] {
   if ((rows.length === 0 && !meta?.footer) || width < 12) return [];
-  const inner = width - 4;
-  const border = (s: string) => paint.fg("border", s);
-  const frame = (content: string) => `${border("│")} ${padRight(content, inner)} ${border("│")}`;
-  const top = border(`╭${"─".repeat(width - 2)}╮`);
-  const sep = border(`├${"─".repeat(width - 2)}┤`);
-  const bottom = border(`╰${"─".repeat(width - 2)}╯`);
+  const rule = (count: number) => (count > 0 ? paint.fg("border", "─".repeat(count)) : "");
 
   const activeRows = rows.filter((r) => r.phase === "running" || r.phase === "checking");
   const queuedRows = rows.filter((r) => r.phase === "queued");
-  const hasActive = activeRows.length + queuedRows.length > 0;
   const verb = names.activeVerb ?? "running";
-  const headParts = [
-    `${paint.fg(hasActive ? "accent" : "dim", hasActive ? "●" : "○")} ${paint.bold(names.title)}`,
-    activeRows.length > 0 ? paint.fg("accent", `${activeRows.length} ${verb}`) : "",
+  const metaParts = [
+    activeRows.length > 0 ? paint.fg("mdLink", `${activeRows.length} ${verb}`) : "",
     meta?.badge ? paint.fg("dim", meta.badge) : "",
   ].filter(Boolean);
-  const headerLeft = headParts.length > 1
-    ? `${headParts[0]}  ${headParts.slice(1).join(paint.fg("dim", " · "))}`
-    : headParts[0]!;
-  const hint = state.active
-    ? "↑↓ select · enter view · x stop · esc back"
-    : "↓ manage · enter view · x stop";
-  const header = rightAlign(headerLeft, paint.fg("dim", hint), inner);
+  const title = paint.bold(names.title);
+  const headerLabel = metaParts.length > 0
+    ? `${title}  ${metaParts.join(paint.fg("dim", " · "))}`
+    : title;
+  const prefix = `${rule(2)} ${headerLabel} `;
+  const fill = Math.max(0, width - visibleWidth(prefix));
+  const header = truncateToWidth(`${prefix}${rule(fill)}`, width);
 
   const gutter = (index: number) => (state.active && state.selected === index ? `${paint.fg("accent", "❯")} ` : "  ");
-  const mainDot = (front: boolean) => (front ? paint.fg("accent", "●") : paint.fg("dim", "○"));
 
-  const body: string[] = [
-    truncateToWidth(`${gutter(0)}${mainDot(state.viewing === undefined)} main`, inner),
-  ];
+  const body: string[] = [];
 
   // Rows age out between key presses; clamp selection safely.
-  const selectedRow = Math.min(Math.max(0, rows.length - 1), Math.max(0, state.selected - 1));
+  const selectedRow = Math.min(Math.max(0, rows.length - 1), Math.max(0, state.selected));
   const visible = Math.min(MAX_ROWS, rows.length);
   const start = selectedRow < visible ? 0 : selectedRow - visible + 1;
-  if (start > 0) body.push(rightAlign("", paint.fg("dim", `↑ ${start} more`), inner));
+  if (start > 0) body.push(rightAlign("", paint.fg("dim", `↑ ${start} more`), width));
 
-  const showMiddle = inner >= 54;
-  for (let index = start; index < start + visible; index += 1) {
-    const record = rows[index]!;
-    const selected = state.active && state.selected === index + 1;
+  const slice = rows.slice(start, start + visible);
+  const showMiddle = width >= 54;
+  const maxLeftCap = Math.max(18, Math.floor(width * 0.44));
+  const renderedRows = slice.map((record, offset) => {
+    const index = start + offset;
+    const selected = state.active && state.selected === index;
     const isDim = !isActive(record) && !selected && record.phase !== "failed";
     const labelText = isDim ? paint.fg("dim", record.label) : selected ? paint.bold(record.label) : record.label;
-    const left = `${gutter(index + 1)}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
+    const left = `${gutter(index)}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
     const rightRaw = compactStats(record, now);
     const right = selected ? paint.fg("text", rightRaw) : paint.fg("dim", rightRaw);
+    return { record, left, right };
+  });
 
+  const naturalLeftW = renderedRows.reduce((max, row) => Math.max(max, visibleWidth(row.left)), 0);
+  const maxRightW = renderedRows.reduce((max, row) => Math.max(max, visibleWidth(row.right)), 0);
+  const leftColW = Math.min(maxLeftCap, Math.max(16, naturalLeftW));
+
+  for (const { record, left, right } of renderedRows) {
     if (!showMiddle) {
-      body.push(rightAlign(left, right, inner));
+      body.push(rightAlign(left, right, width));
       continue;
     }
-
-    const rightW = visibleWidth(right);
-    const leftColW = Math.max(18, Math.floor((inner - rightW - 4) * 0.56));
-    const midColW = Math.max(10, inner - leftColW - rightW - 4);
+    const midColW = Math.max(10, width - leftColW - maxRightW - 4);
     const leftPart = padRight(left, leftColW);
     const midPart = padRight(middleStatus(record, paint), midColW);
-    body.push(truncateToWidth(`${leftPart}  ${midPart}  ${right}`, inner));
+    const rightPad = " ".repeat(Math.max(0, maxRightW - visibleWidth(right))) + right;
+    body.push(truncateToWidth(`${leftPart}  ${midPart}  ${rightPad}`, width));
   }
 
   const below = rows.length - (start + visible);
-  if (below > 0) body.push(rightAlign("", paint.fg("dim", `↓ ${below} more`), inner));
+  if (below > 0) body.push(rightAlign("", paint.fg("dim", `↓ ${below} more`), width));
 
-  const lines = [top, frame(header), sep, ...body.map(frame)];
+  const lines = [header, ...body];
   const footerParts: string[] = [];
   if (queuedRows.length > 0) footerParts.push(`${queuedRows.length} queued`);
   if (meta?.footer) footerParts.push(meta.footer);
   if (footerParts.length > 0) {
-    lines.push(sep, frame(paint.fg("dim", `◦ ${footerParts.join(" · ")}`)));
+    lines.push(truncateToWidth(`  ${paint.fg("dim", `◦ ${footerParts.join(" · ")}`)}`, width));
   }
-  lines.push(bottom);
+  lines.push("");
   return lines;
 }
 
@@ -238,24 +230,24 @@ export class FleetView {
     if (!this.state.active) {
       if (rows.length === 0 || this.ui.getEditorText() !== "" || !(matchesKey(data, "down") || matchesKey(data, "left"))) return undefined;
       this.state.active = true;
-      this.state.selected = 1;
+      this.state.selected = 0;
       this.update();
       return { consume: true };
     }
-    this.state.selected = Math.min(this.state.selected, rows.length);
+    this.state.selected = Math.min(Math.max(0, rows.length - 1), this.state.selected);
     if (matchesKey(data, "down")) {
-      this.state.selected = Math.min(rows.length, this.state.selected + 1);
+      this.state.selected = Math.min(Math.max(0, rows.length - 1), this.state.selected + 1);
     } else if (matchesKey(data, "up")) {
       if (this.state.selected === 0) this.deactivate();
       else this.state.selected -= 1;
     } else if (matchesKey(data, "escape")) {
       this.deactivate();
     } else if (matchesKey(data, "enter")) {
-      const record = rows[this.state.selected - 1];
+      const record = rows[this.state.selected];
       if (!record) this.deactivate();
       else void this.view(record.id);
     } else if (matchesKey(data, "x")) {
-      const record = rows[this.state.selected - 1];
+      const record = rows[this.state.selected];
       if (record && isActive(record)) this.registry.stop(record.id);
     } else {
       this.deactivate();
@@ -273,7 +265,7 @@ export class FleetView {
     } finally {
       this.state.viewing = undefined;
       const index = this.rows().findIndex((record) => record.id === id);
-      if (index >= 0) this.state.selected = index + 1;
+      if (index >= 0) this.state.selected = index;
       this.update();
     }
   }

@@ -142,14 +142,13 @@ test("FleetView takes ↓ only at an empty prompt and only while executors exist
   empty.fleet.dispose();
 });
 
-test("FleetView keys select rows below main, open one, stop with x, and return to the prompt", async () => {
+test("FleetView keys select rows, open one, stop with x, and return to the prompt", async () => {
   const h = harness();
   const a = h.add("alpha");
   const b = h.add("beta", true);
   const rendered = h.render(100).join("\n");
-  assert.match(rendered, /● Orchestrator  2 running/);
-  assert.match(rendered, /↓ manage · enter view · x stop/);
-  assert.match(rendered, /● main/);
+  assert.match(rendered, /── Orchestrator  2 running ─+/);
+  assert.doesNotMatch(rendered, /manage|enter view|x stop|\bmain\b|⎿/);
   assert.match(rendered, /alpha/);
   assert.match(rendered, /beta \(bg\)/);
   h.key(DOWN);
@@ -166,8 +165,7 @@ test("FleetView keys select rows below main, open one, stop with x, and return t
   assert.equal(b.controller.signal.aborted, true);
 
   h.key(UP);
-  h.key(UP);
-  assert.match(h.render(100).find((line: string) => line.includes("main"))!, /❯ ● main/);
+  assert.match(h.render(100).find((line: string) => line.includes("alpha"))!, /❯ .*alpha/);
   assert.deepEqual(h.key(UP), { consume: true });
   assert.equal(h.key("a"), undefined, "the prompt gets keys again");
   h.key(DOWN);
@@ -292,8 +290,8 @@ test("advisor rows use their own names, show call budget badge, and the viewer o
   registry.update(record, { phase: "running", startedAt: Date.now() });
   assert.equal(widgetLines([record], paint, 100, Date.now(), ADVISOR_NAMES)[0], "● Advisor");
   const dock = fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES, { badge: "1/3 calls" });
-  assert.match(dock.join("\n"), /● Advisor  1 consulting · 1\/3 calls/);
-  assert.match(dock.join("\n"), /↓ manage · enter view · x stop/);
+  assert.match(dock.join("\n"), /── Advisor  1 consulting · 1\/3 calls ─+/);
+  assert.doesNotMatch(dock.join("\n"), /manage|enter view|x stop|⎿/);
   const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } } as any, registry, record, paint, undefined, "/", () => {}, ADVISOR_NAMES);
   assert.doesNotMatch(viewer.render(80).join("\n"), /enter steer/);
   viewer.handleInput(ENTER);

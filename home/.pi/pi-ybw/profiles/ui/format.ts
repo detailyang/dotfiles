@@ -80,12 +80,12 @@ export function activity(record: ExecutorRecord): string {
   return firstLine(record.responseText) || "thinking…";
 }
 
-/** `●`, `✓`, `✗`, `■`, or `◦`. */
+/** Semantic status icon: `●` running (blue), `◐` checking (amber), `✓` done (green), `✗` failed (red), `■` stopped, `◦` queued. */
 export function statusIcon(record: ExecutorRecord, paint: Paint): string {
   switch (record.phase) {
     case "queued": return paint.fg("muted", "◦");
-    case "running":
-    case "checking": return paint.fg("accent", "●");
+    case "running": return paint.fg("mdLink", "●");
+    case "checking": return paint.fg("warning", "◐");
     case "done": return paint.fg("success", "✓");
     case "failed": return paint.fg("error", "✗");
     case "stopped": return paint.fg("dim", "■");
