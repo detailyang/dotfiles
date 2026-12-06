@@ -165,3 +165,94 @@ export function layoutFooter(info: FooterInfo, total: number, style: FooterStyle
   if (statusText) lines.push(truncateToWidth(style("status", statusText), total, ELLIPSIS));
   return lines;
 }
+
+function renderTokens(tokens: Token[], style: FooterStyle): string {
+  return tokens.map(([role, text]) => (role ? style(role, text) : text)).join("");
+}
+
+/**
+ * Format the model + thinking + context + cache segment for embedding in the
+ * editor's top border right side, degrading gracefully down to 64-col mobile.
+ */
+export function formatBorderModel(info: FooterInfo, maxWidth: number, style: FooterStyle): string {
+  if (maxWidth <= 0) return "";
+  for (let level = FEATURES.length - 1; level >= 0; level--) {
+    const { right } = compose(info, level);
+    if (!right.length) continue;
+    if (width(right) <= maxWidth) return renderTokens(right, style);
+  }
+  const { right } = compose(info, 0);
+  return right.length ? truncateToWidth(renderTokens(right, style), maxWidth, ELLIPSIS) : "";
+}
+
+/**
+ * Format `dir (branch)` plus optional extension statuses (e.g. `Orchestrator`,
+ * `Advisor · 1/3 calls`) for embedding in the editor's bottom border left side.
+ */
+export function formatBorderLocation(info: FooterInfo, maxWidth: number, style: FooterStyle): string {
+  if (maxWidth <= 0) return "";
+  const statuses = (info.statuses ?? []).filter(Boolean);
+  const statusTokens: Token[] = statuses.length
+    ? [["separator", " · "], ...statuses.flatMap((text, idx) => (idx ? [["separator", " · "] as Token, ["status", text] as Token] : [["status", text] as Token]))]
+    : [];
+
+  for (const branchLimit of [BRANCH_FULL, BRANCH_SHORT, 0]) {
+    const branch: Token[] = info.branch && branchLimit > 0
+      ? [["separator", "("], ["branch", clip(info.branch, branchLimit)], ["separator", ")"]]
+      : [];
+    const dirTokens: Token[] = info.dir ? [["dir", clip(info.dir, DIR_FULL)]] : [];
+    const loc: Token[] = [
+      ...dirTokens,
+      ...(dirTokens.length && branch.length ? [[null, " "] as Token] : []),
+      ...branch,
+    ];
+    const full = [...loc, ...statusTokens];
+    if (width(full) <= maxWidth) return renderTokens(full, style);
+    if (branchLimit === 0 && width(loc) <= maxWidth) {
+      const rem = maxWidth - width(loc);
+      if (rem >= 6 && statuses.length) {
+        const sep = style("separator", " · ");
+        return renderTokens(loc, style) + sep + truncateToWidth(style("status", statuses.join(" · ")), rem - 3, ELLIPSIS);
+      }
+      return renderTokens(loc, style);
+    }
+  }
+  return info.dir ? truncateToWidth(style("dir", info.dir), maxWidth, ELLIPSIS) : "";
+}
+
+/**
+ * Embed optional left and right styled segments inside a horizontal rule:
+ * `── <left> ────────── <right> ──`
+ */
+export function renderRuleWithSegments(
+  total: number,
+  borderColor: (s: string) => string,
+  left = "",
+  right = "",
+): string {
+  if (total <= 0) return "";
+  const lw = visibleWidth(left);
+  const rw = visibleWidth(right);
+  if (lw === 0 && rw === 0) return borderColor("─".repeat(total));
+  if (lw > 0 && rw === 0) {
+    if (total >= lw + 5) return borderColor("── ") + left + borderColor(` ${"─".repeat(total - lw - 4)}`);
+    return truncateToWidth(left, total, ELLIPSIS);
+  }
+  if (lw === 0 && rw > 0) {
+    if (total >= rw + 5) return borderColor(`${"─".repeat(total - rw - 4)} `) + right + borderColor(" ──");
+    return truncateToWidth(right, total, ELLIPSIS);
+  }
+  // Both left and right: `── <left> <fill> <right> ──`
+  const fixed = 3 + lw + 1 + 1 + rw + 3; // "── " + left + " " + fill + " " + right + " ──"
+  if (total >= fixed + 1) {
+    const fill = total - fixed;
+    return borderColor("── ") + left + borderColor(` ${"─".repeat(fill)} `) + right + borderColor(" ──");
+  }
+  // Tight fit without outer dashes
+  const tight = lw + 2 + rw;
+  if (total >= tight) {
+    const gap = total - lw - rw;
+    return left + borderColor("─".repeat(gap)) + right;
+  }
+  return renderRuleWithSegments(total, borderColor, left, "");
+}

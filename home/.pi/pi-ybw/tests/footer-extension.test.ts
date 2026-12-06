@@ -69,3 +69,53 @@ test("does not install outside the TUI", async () => {
   await harness.emit("session_start");
   assert.deepEqual(installs, []);
 });
+
+test("embeds model in top border and dir/branch/profile in bottom border when setEditorComponent is available", async (t) => {
+  const { visibleWidth } = await import("@earendil-works/pi-tui");
+  const { harness, installs, theme } = setup();
+  const editors: Array<((...args: any[]) => any) | undefined> = [];
+  harness.ctx.cwd = "/tmp/dotfiles";
+  harness.ctx.model = { provider: "deepseek", id: "deepseek", name: "deepseek", reasoning: true };
+  harness.ctx.getContextUsage = () => ({ tokens: 3_560, contextWindow: 356_000, percent: 1 });
+  harness.pi.getThinkingLevel = () => "xhigh";
+  harness.ctx.ui.theme = theme;
+  harness.ctx.ui.setEditorComponent = (factory: any) => editors.push(factory);
+
+  await harness.emit("session_start");
+  const statuses = new Map<string, string>([["pi-profile", "Orchestrator"]]);
+  const footerData = {
+    getGitBranch: () => "master",
+    getExtensionStatuses: () => statuses,
+    onBranchChange: () => () => {},
+  };
+  const footer = installs.at(-1)!({ requestRender() {} }, theme, footerData);
+  t.after(() => footer.dispose());
+  assert.deepEqual(footer.render(100), [], "bottom footer row is eliminated");
+
+  const fakeTui = { requestRender() {}, terminal: { rows: 40 } };
+  const editorTheme = { borderColor: (s: string) => s, selectList: {} };
+  const editor = editors.at(-1)!(fakeTui, editorTheme, { matches: () => false });
+  editor.setWorkingStatusIndicator({ renderInBorder: () => "⋮ Working" });
+
+  const desktop = editor.render(100);
+  assert.equal(visibleWidth(desktop[0]!), 100);
+  assert.match(desktop[0]!, /── ⋮ Working ─+ deepseek xhigh · 1%\/356k ──/);
+  assert.equal(visibleWidth(desktop.at(-1)!), 100);
+  assert.match(desktop.at(-1)!, /── dotfiles \(master\) · Orchestrator ─+/);
+
+  const mobile = editor.render(64);
+  assert.equal(visibleWidth(mobile[0]!), 64);
+  assert.match(mobile[0]!, /⋮ Working/);
+  assert.match(mobile[0]!, /deepseek xhigh/);
+  assert.equal(visibleWidth(mobile.at(-1)!), 64);
+  assert.match(mobile.at(-1)!, /── dotfiles \(master\) · Orchestrator ─+/);
+
+  statuses.clear();
+  const idleBottom = editor.render(64).at(-1)!;
+  assert.match(idleBottom, /── dotfiles \(master\) ─+/);
+  assert.doesNotMatch(idleBottom, /Orchestrator/);
+
+  await harness.command("footer");
+  assert.equal(editors.at(-1), undefined);
+  assert.equal(installs.at(-1), undefined);
+});

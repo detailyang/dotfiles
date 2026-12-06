@@ -8,9 +8,12 @@
  */
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
-import { footerStyle, layoutFooter, type FooterInfo } from "./layout.ts";
+import {
+  footerStyle, formatBorderLocation, formatBorderModel, layoutFooter, renderRuleWithSegments, type FooterInfo,
+} from "./layout.ts";
 
 interface Snapshot {
   dir: string;
@@ -41,6 +44,24 @@ export default function footer(pi: ExtensionAPI) {
   let cwd = process.cwd();
   let snapshot: Snapshot = { dir: basename(cwd) || cwd };
   let mounted: { requestRender(): void } | undefined;
+  let liveFooterData: {
+    getGitBranch(): string | null;
+    getExtensionStatuses(): ReadonlyMap<string, string>;
+  } | undefined;
+
+  function currentInfo(): FooterInfo {
+    const statuses = liveFooterData
+      ? [...liveFooterData.getExtensionStatuses()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, text]) => sanitize(text))
+        .filter(Boolean)
+      : [];
+    return {
+      ...snapshot,
+      branch: liveFooterData?.getGitBranch() ?? null,
+      statuses,
+    };
+  }
 
   function update(ctx: ExtensionContext): void {
     cwd = ctx.cwd;
@@ -58,32 +79,90 @@ export default function footer(pi: ExtensionAPI) {
 
   function install(ctx: ExtensionContext): void {
     if (ctx.mode !== "tui") return;
+    const hasEditorApi = typeof ctx.ui.setEditorComponent === "function";
     if (!enabled) {
+      if (hasEditorApi) ctx.ui.setEditorComponent(undefined);
       ctx.ui.setFooter(undefined);
       return;
     }
+
+    if (!hasEditorApi) {
+      ctx.ui.setFooter((tui, theme: Theme, footerData) => {
+        const self = { requestRender: () => tui.requestRender() };
+        mounted = self;
+        liveFooterData = footerData;
+        const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
+        return {
+          render(width: number): string[] {
+            return layoutFooter(currentInfo(), width, footerStyle(theme, snapshot.thinking));
+          },
+          invalidate() {},
+          dispose() {
+            unsubscribe();
+            if (mounted === self) mounted = undefined;
+          },
+        };
+      });
+      return;
+    }
+
+    // Embed model/usage in editor top border and repo/branch/profile in editor bottom border,
+    // eliminating the separate bottom footer line completely.
+    let liveTheme: Theme | undefined = ctx.ui.theme;
     ctx.ui.setFooter((tui, theme: Theme, footerData) => {
       const self = { requestRender: () => tui.requestRender() };
       mounted = self;
+      liveTheme = theme;
+      liveFooterData = footerData;
       const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
       return {
-        render(width: number): string[] {
-          const statuses = [...footerData.getExtensionStatuses()]
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([, text]) => sanitize(text))
-            .filter(Boolean);
-          return layoutFooter(
-            { ...snapshot, branch: footerData.getGitBranch(), statuses },
-            width,
-            footerStyle(theme, snapshot.thinking),
-          );
-        },
+        render: () => [],
         invalidate() {},
         dispose() {
           unsubscribe();
           if (mounted === self) mounted = undefined;
+          if (liveFooterData === footerData) liveFooterData = undefined;
         },
       };
+    });
+
+    ctx.ui.setEditorComponent((tui, editorTheme, keybindings) => {
+      class BorderFooterEditor extends CustomEditor {
+        constructor() {
+          super(tui, editorTheme, keybindings, { embedWorkingStatus: true });
+        }
+
+        protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+          if (hiddenLineCount > 0 || width < 24) return super.renderTopBorder(width, hiddenLineCount);
+          const theme = liveTheme ?? ctx.ui.theme;
+          if (!theme) return super.renderTopBorder(width, hiddenLineCount);
+          const indicator = (this as unknown as {
+            workingStatusIndicator?: { renderInBorder?(maxWidth: number): string };
+          }).workingStatusIndicator;
+          const working = indicator?.renderInBorder?.(Math.max(1, Math.floor(width * 0.4))) ?? "";
+          const workingW = visibleWidth(working);
+          const modelRoom = Math.max(0, width - (workingW > 0 ? workingW + 10 : 8));
+          const model = modelRoom >= 8
+            ? formatBorderModel(currentInfo(), modelRoom, footerStyle(theme, snapshot.thinking))
+            : "";
+          if (!model) return super.renderTopBorder(width, hiddenLineCount);
+          return renderRuleWithSegments(width, (s) => this.borderColor(s), working, model);
+        }
+
+        protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
+          if (width < 16) return super.renderBottomBorder(width, hiddenLineCount);
+          const theme = liveTheme ?? ctx.ui.theme;
+          const overflow = hiddenLineCount > 0 ? this.borderColor(`↓ ${hiddenLineCount} more`) : "";
+          const rightRoom = overflow ? visibleWidth(overflow) + 6 : 0;
+          const locRoom = Math.max(0, width - 8 - rightRoom);
+          const loc = theme && locRoom >= 6
+            ? formatBorderLocation(currentInfo(), locRoom, footerStyle(theme, snapshot.thinking))
+            : "";
+          if (!loc && !overflow) return super.renderBottomBorder(width, hiddenLineCount);
+          return renderRuleWithSegments(width, (s) => this.borderColor(s), loc, overflow);
+        }
+      }
+      return new BorderFooterEditor();
     });
   }
 

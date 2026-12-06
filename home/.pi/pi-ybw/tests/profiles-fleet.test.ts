@@ -27,8 +27,10 @@ function harness(editorText = "") {
   const fleet = new FleetView(registry, async (id) => { opened.push(id); });
   let handler: ((data: string) => { consume?: boolean } | undefined) | undefined;
   let widget: any;
+  const statuses = new Map<string, string | undefined>();
   const ui: any = {
     setWidget: (_key: string, content: unknown) => { widget = content; },
+    setStatus: (key: string, value: string | undefined) => { statuses.set(key, value); },
     onTerminalInput: (fn: typeof handler) => { handler = fn; return () => { handler = undefined; }; },
     getEditorText: () => editorText,
   };
@@ -41,7 +43,7 @@ function harness(editorText = "") {
   };
   const key = (data: string) => handler?.(data);
   const render = (width = 100) => (typeof widget === "function" ? widget({ requestRender() {} }, paint).render(width) : []);
-  return { registry, fleet, add, key, render, opened, widget: () => widget };
+  return { registry, fleet, add, key, render, opened, statuses, widget: () => widget };
 }
 
 test("the registry steers only a running executor and stops each one alone", () => {
@@ -147,8 +149,8 @@ test("FleetView keys select rows, open one, stop with x, and return to the promp
   const a = h.add("alpha");
   const b = h.add("beta", true);
   const rendered = h.render(100).join("\n");
-  assert.match(rendered, /── Orchestrator  2 running ─+/);
-  assert.doesNotMatch(rendered, /manage|enter view|x stop|\bmain\b|⎿/);
+  assert.equal(h.statuses.get("pi-profile"), "Orchestrator");
+  assert.doesNotMatch(rendered, /── Orchestrator|running|manage|enter view|x stop|\bmain\b|⎿/);
   assert.match(rendered, /alpha/);
   assert.match(rendered, /beta \(bg\)/);
   h.key(DOWN);
@@ -172,6 +174,7 @@ test("FleetView keys select rows, open one, stop with x, and return to the promp
   assert.equal(h.key(ESC)?.consume, true);
   assert.equal(h.key(UP), undefined);
   h.fleet.dispose();
+  assert.equal(h.statuses.get("pi-profile"), undefined);
 });
 
 test("finished executors linger in FleetView, then it clears", () => {
@@ -282,7 +285,7 @@ test("the advisor card is empty while it thinks, then one line plus the answer",
   assert.equal(adviceLines({ phase: "failed", label: "q", error: "timed out" }, false, paint)[1], "  ⎿  timed out");
 });
 
-test("advisor rows use their own names, show call budget badge, and the viewer offers no steering", async () => {
+test("advisor rows use their own names, publish call budget status without consulting count, and offer no steering", async () => {
   const { ADVISOR_NAMES } = await import("../profiles/ui/format.ts");
   const registry = new ExecutorRegistry();
   const record = registry.create(spec("Pratt or descent?"));
@@ -290,8 +293,20 @@ test("advisor rows use their own names, show call budget badge, and the viewer o
   registry.update(record, { phase: "running", startedAt: Date.now() });
   assert.equal(widgetLines([record], paint, 100, Date.now(), ADVISOR_NAMES)[0], "● Advisor");
   const dock = fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES, { badge: "1/3 calls" });
-  assert.match(dock.join("\n"), /── Advisor  1 consulting · 1\/3 calls ─+/);
-  assert.doesNotMatch(dock.join("\n"), /manage|enter view|x stop|⎿/);
+  assert.equal(dock.length, 1);
+  assert.match(dock[0]!, /Pratt or descent\?/);
+  assert.doesNotMatch(dock.join("\n"), /── Advisor|consulting|manage|enter view|x stop|⎿/);
+  const statuses = new Map<string, string | undefined>();
+  const fleet = new FleetView(registry, async () => {}, ADVISOR_NAMES, () => ({ badge: "1/3 calls" }));
+  fleet.attach({
+    setWidget: () => {},
+    setStatus: (key, value) => { statuses.set(key, value); },
+    onTerminalInput: () => () => {},
+    getEditorText: () => "",
+  });
+  assert.equal(statuses.get("pi-profile"), "Advisor · 1/3 calls");
+  fleet.dispose();
+  assert.equal(statuses.get("pi-profile"), undefined);
   const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } } as any, registry, record, paint, undefined, "/", () => {}, ADVISOR_NAMES);
   assert.doesNotMatch(viewer.render(80).join("\n"), /enter steer/);
   viewer.handleInput(ENTER);

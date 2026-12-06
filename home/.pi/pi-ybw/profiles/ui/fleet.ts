@@ -2,8 +2,12 @@
  * Unified frameless Fleet Dock below the editor, shared by both
  * `pi-orchestrator` and `pi-advisor`.
  *
+ * The profile title (`Orchestrator`, `Advisor · 1/3 calls`, etc.) is published
+ * via `ui.setStatus("pi-profile", ...)` so the border-embedded footer renders it
+ * in the editor's bottom border (`── dotfiles (master) · Orchestrator ──`),
+ * leaving only the clean single-line task rows below the editor:
+ *
  * ```
- * ── Orchestrator  2 running · Tasks 2/4 ───────────────────────────────────
  *   ● Review fleet.ts rendering (ro)   reading 2 files…     4t · 13.5k · 9s
  *   ◐ Review orchestrator wiring (ro)  running checks…      6t · 13.7k · 12s
  *   ✓ Review tests and policy (ro)     verified             5t · 11.2k · 10s
@@ -24,7 +28,10 @@ const ERROR_LINGER_TURNS = 2;
 const MAX_ROWS = 5;
 const TICK_MS = 200;
 
-type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText">;
+const STATUS_KEY = "pi-profile";
+
+type FleetUI = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "getEditorText"> &
+  Partial<Pick<ExtensionUIContext, "setStatus">>;
 
 export interface FleetState {
   /** Arrow keys navigate the list. */
@@ -81,27 +88,12 @@ export function fleetLines(
   paint: Paint,
   width: number,
   now = Date.now(),
-  names: AgentNames = EXECUTOR_NAMES,
+  _names: AgentNames = EXECUTOR_NAMES,
   meta?: DockMeta,
 ): string[] {
   if ((rows.length === 0 && !meta?.footer) || width < 12) return [];
-  const rule = (count: number) => (count > 0 ? paint.fg("border", "─".repeat(count)) : "");
 
-  const activeRows = rows.filter((r) => r.phase === "running" || r.phase === "checking");
   const queuedRows = rows.filter((r) => r.phase === "queued");
-  const verb = names.activeVerb ?? "running";
-  const metaParts = [
-    activeRows.length > 0 ? paint.fg("mdLink", `${activeRows.length} ${verb}`) : "",
-    meta?.badge ? paint.fg("dim", meta.badge) : "",
-  ].filter(Boolean);
-  const title = paint.bold(names.title);
-  const headerLabel = metaParts.length > 0
-    ? `${title}  ${metaParts.join(paint.fg("dim", " · "))}`
-    : title;
-  const prefix = `${rule(2)} ${headerLabel} `;
-  const fill = Math.max(0, width - visibleWidth(prefix));
-  const header = truncateToWidth(`${prefix}${rule(fill)}`, width);
-
   const gutter = (index: number) => (state.active && state.selected === index ? `${paint.fg("accent", "❯")} ` : "  ");
 
   const body: string[] = [];
@@ -145,14 +137,13 @@ export function fleetLines(
   const below = rows.length - (start + visible);
   if (below > 0) body.push(rightAlign("", paint.fg("dim", `↓ ${below} more`), width));
 
-  const lines = [header, ...body];
+  const lines = [...body];
   const footerParts: string[] = [];
   if (queuedRows.length > 0) footerParts.push(`${queuedRows.length} queued`);
   if (meta?.footer) footerParts.push(meta.footer);
   if (footerParts.length > 0) {
     lines.push(truncateToWidth(`  ${paint.fg("dim", `◦ ${footerParts.join(" · ")}`)}`, width));
   }
-  lines.push("");
   return lines;
 }
 
@@ -161,6 +152,7 @@ export class FleetView {
   private tui: TUI | undefined;
   private unsubscribeInput: (() => void) | undefined;
   private registered = false;
+  private lastStatus: string | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   /** Turns each finished record has been visible for (aged by `onTurn`). */
   private readonly age = new Map<number, number>();
@@ -275,11 +267,22 @@ export class FleetView {
     this.state.selected = 0;
   }
 
+  private syncStatus(next: string | undefined): void {
+    if (next === this.lastStatus) return;
+    this.lastStatus = next;
+    this.ui?.setStatus?.(STATUS_KEY, next);
+  }
+
+  private statusLabel(meta?: DockMeta): string {
+    return meta?.badge ? `${this.names.title} · ${meta.badge}` : this.names.title;
+  }
+
   update(): void {
     if (!this.ui) return;
     const rows = this.rows();
     const meta = this.getMeta?.();
     if (rows.length === 0 && !meta?.footer) {
+      this.syncStatus(undefined);
       if (this.registered) this.ui.setWidget(KEY, undefined);
       this.registered = false;
       this.tui = undefined;
@@ -288,6 +291,7 @@ export class FleetView {
       this.timer = undefined;
       return;
     }
+    this.syncStatus(this.statusLabel(meta));
     if (!this.timer) {
       this.timer = setInterval(() => this.update(), TICK_MS);
       this.timer.unref?.();
@@ -310,6 +314,7 @@ export class FleetView {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     this.unsubscribeInput?.();
+    this.syncStatus(undefined);
     if (this.registered) this.ui?.setWidget(KEY, undefined);
     this.registered = false;
     this.ui = undefined;
