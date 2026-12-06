@@ -90,7 +90,7 @@ test("the widget draws the pi-subagents tree for background executors", () => {
   registry.update(done, { phase: "done", startedAt: 0, outcome: "verified" });
   done.endedAt = 4_000;
   const lines = widgetLines([reading, thinking, done, ...waiting], paint, 200, 1_700);
-  assert.equal(lines[0], "● Executors");
+  assert.equal(lines[0], "● Orchestrator");
   assert.match(lines.join("\n"), /├─ ✓ Summarize · 4\.0s\n/);
   assert.match(lines.join("\n"), /├─ \S Find TODOs · 3 tool uses · 1\.7s\n│    ⎿  reading 2 files…/);
   assert.match(lines.join("\n"), /Count LOC · 1\.7s\n│    ⎿  thinking…/);
@@ -142,23 +142,32 @@ test("FleetView takes ↓ only at an empty prompt and only while executors exist
   empty.fleet.dispose();
 });
 
-test("FleetView keys select rows below main, open one, and return to the prompt", async () => {
+test("FleetView keys select rows below main, open one, stop with x, and return to the prompt", async () => {
   const h = harness();
   const a = h.add("alpha");
   const b = h.add("beta", true);
-  assert.match(h.render().join("\n"), /esc to interrupt · ↓ to manage executors\n\n  ● main\n  ○ alpha +\d+s .*\n  ○ beta \(bg\) +\d+s/);
+  const rendered = h.render(100).join("\n");
+  assert.match(rendered, /● Orchestrator  2 running/);
+  assert.match(rendered, /↓ manage · enter view · x stop/);
+  assert.match(rendered, /● main/);
+  assert.match(rendered, /alpha/);
+  assert.match(rendered, /beta \(bg\)/);
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("alpha"))!, /^❯ ○ alpha/);
+  assert.match(h.render(100).find((line: string) => line.includes("alpha"))!, /❯ .*alpha/);
   h.key(DOWN);
-  assert.match(h.render().find((line: string) => line.includes("beta"))!, /^❯ ○ beta/);
+  assert.match(h.render(100).find((line: string) => line.includes("beta"))!, /❯ .*beta/);
   h.key(ENTER);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.opened, [b.id]);
   assert.equal(a.controller.signal.aborted, false);
 
+  // `x` stops the currently selected active executor directly from the dock.
+  h.key("x");
+  assert.equal(b.controller.signal.aborted, true);
+
   h.key(UP);
   h.key(UP);
-  assert.match(h.render().find((line: string) => line.includes("main"))!, /^❯ ● main/);
+  assert.match(h.render(100).find((line: string) => line.includes("main"))!, /❯ ● main/);
   assert.deepEqual(h.key(UP), { consume: true });
   assert.equal(h.key("a"), undefined, "the prompt gets keys again");
   h.key(DOWN);
@@ -275,14 +284,16 @@ test("the advisor card is empty while it thinks, then one line plus the answer",
   assert.equal(adviceLines({ phase: "failed", label: "q", error: "timed out" }, false, paint)[1], "  ⎿  timed out");
 });
 
-test("advisor rows use their own names and the viewer offers no steering", async () => {
+test("advisor rows use their own names, show call budget badge, and the viewer offers no steering", async () => {
   const { ADVISOR_NAMES } = await import("../profiles/ui/format.ts");
   const registry = new ExecutorRegistry();
   const record = registry.create(spec("Pratt or descent?"));
   record.session = fakeSession([{ role: "user", content: "q", timestamp: 0 }]).session;
   registry.update(record, { phase: "running", startedAt: Date.now() });
   assert.equal(widgetLines([record], paint, 100, Date.now(), ADVISOR_NAMES)[0], "● Advisor");
-  assert.match(fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES)[0]!, /↓ to manage advisors/);
+  const dock = fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES, { badge: "1/3 calls" });
+  assert.match(dock.join("\n"), /● Advisor  1 consulting · 1\/3 calls/);
+  assert.match(dock.join("\n"), /↓ manage · enter view · x stop/);
   const viewer = new ExecutorViewer({ requestRender() {}, terminal: { rows: 30 } } as any, registry, record, paint, undefined, "/", () => {}, ADVISOR_NAMES);
   assert.doesNotMatch(viewer.render(80).join("\n"), /enter steer/);
   viewer.handleInput(ENTER);

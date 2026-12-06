@@ -12,7 +12,6 @@ import type { Usage } from "@earendil-works/pi-ai";
 
 export type ProfileName = "advisor" | "orchestrator";
 export const MARKER_TYPE = "pi-profile";
-const STATUS_KEY = "pi-profile";
 
 export interface ProfileHost {
   name: ProfileName;
@@ -86,7 +85,6 @@ export function setupProfile(pi: ExtensionAPI, name: ProfileName, options: Profi
       warned.add(problem);
       ctx.ui.notify(`pi-${name}: ${problem}`, "warning");
     }
-    ctx.ui.setStatus(STATUS_KEY, name);
     const recorded = markerOf(ctx.sessionManager.getEntries());
     if (!recorded) pi.appendEntry(MARKER_TYPE, { profile: name, schema: 1 });
     else if (recorded !== name) {

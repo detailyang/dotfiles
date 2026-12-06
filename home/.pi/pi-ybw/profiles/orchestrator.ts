@@ -26,9 +26,8 @@ import { ExecutorRegistry, isActive, type ExecutorRecord } from "./core/executor
 import { Outbox } from "./core/outbox.ts";
 import { TASK_ENTRY_TYPE, TaskBoard, type TaskStatus } from "./core/task-board.ts";
 import { activity, formatMs, stats, type Paint } from "./ui/format.ts";
-import { FleetView } from "./ui/fleet.ts";
+import { FleetView, type DockMeta } from "./ui/fleet.ts";
 import { ExecutorViewer } from "./ui/viewer.ts";
-import { ExecutorWidget } from "./ui/widget.ts";
 
 export const DELEGATE = "delegate_executor";
 export const MANAGE_EXECUTORS = "manage_executors";
@@ -196,10 +195,26 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   const gate = new WorkspaceGate(cfg().orchestrator.executor.maxParallel);
   const registry = new ExecutorRegistry();
   const tasks = new TaskBoard();
-  const widget = new ExecutorWidget(registry);
   let viewerCwd = process.cwd();
   let ui: ExtensionContext["ui"] | undefined;
-  const fleet = new FleetView(registry, (id) => openViewer(id));
+
+  function dockMeta(): DockMeta | undefined {
+    const all = tasks.list();
+    if (all.length === 0) return undefined;
+    const done = all.filter((t) => t.status === "completed").length;
+    const blocked = all.filter((t) => tasks.effectiveStatus(t) === "blocked");
+    const pending = all.filter((t) => tasks.effectiveStatus(t) === "pending");
+    let footer: string | undefined;
+    if (blocked.length > 0) {
+      const first = blocked[0]!;
+      footer = `${first.id} waiting on ${first.dependsOn.join(", ")}${blocked.length > 1 ? ` (+${blocked.length - 1} blocked)` : ""}`;
+    } else if (pending.length > 0) {
+      footer = `${pending.length} task${pending.length === 1 ? "" : "s"} ready (${pending.map((t) => t.id).slice(0, 3).join(", ")})`;
+    }
+    return { badge: `Tasks ${done}/${all.length}`, ...(footer ? { footer } : {}) };
+  }
+
+  const fleet = new FleetView(registry, (id) => openViewer(id), undefined, dockMeta);
   /** Background runs still in flight, keyed by executor id. */
   const background = new Map<number, Promise<void>>();
   /** Check results are reused until an executor changes the workspace again. */
@@ -217,12 +232,14 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     } catch {
       // Ignore if session is not writable.
     }
+    fleet.update();
   }
 
   function rehydrate(ctx: ExtensionContext): void {
     const branch = ctx.sessionManager.getBranch() as readonly unknown[];
     history = readRecordEntries(branch);
     tasks.rehydrate(branch);
+    fleet.update();
   }
 
   function evict(): void {
@@ -245,7 +262,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     if (!ctx.hasUI) return;
     ui = ctx.ui;
     viewerCwd = ctx.cwd;
-    widget.attach(ctx.ui);
     fleet.attach(ctx.ui);
   }
 
@@ -314,13 +330,12 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     evictTimer = undefined;
     outbox.dispose();
     registry.dispose();
-    widget.dispose();
     fleet.dispose();
   });
 
   pi.on("agent_start", () => { coordinatorBusy = true; });
   pi.on("turn_end", (event) => {
-    widget.onTurn();
+    fleet.onTurn();
     const message = event.message as { role?: string; stopReason?: string };
     outbox.onTurnEnd(message.role === "assistant" ? message.stopReason : undefined);
   });
@@ -921,7 +936,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       const label = params.label?.trim() || (resume ? resume.label : params.task.trim().split("\n")[0]!.slice(0, 60));
       const record = registry.create({
         label, task: params.task, model: role.ref, thinking: formatThinking(role),
-        background: params.background === true, maxTurns: executor.maxTurns,
+        background: params.background === true, mode: params.mode === "readonly" ? "readonly" : "edit", maxTurns: executor.maxTurns,
       });
 
       if (!record.background) {

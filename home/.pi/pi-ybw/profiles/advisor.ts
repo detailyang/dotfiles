@@ -19,7 +19,6 @@ import type { ExecutorSession } from "./core/executor-runtime.ts";
 import { ADVISOR_NAMES, formatMs, stats, type Paint } from "./ui/format.ts";
 import { FleetView } from "./ui/fleet.ts";
 import { ExecutorViewer } from "./ui/viewer.ts";
-import { ExecutorWidget } from "./ui/widget.ts";
 
 export const ASK_ADVISOR = "ask_advisor";
 export const ADVISOR_SECTION = "pi_advisor_profile";
@@ -138,7 +137,6 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     pi.registerTool(advisorTool(description, fields.snippet));
   }
   const registry = new ExecutorRegistry();
-  const widget = new ExecutorWidget(registry, "all", ADVISOR_NAMES);
   let ui: ExtensionContext["ui"] | undefined;
   let viewerCwd = process.cwd();
   let evictTimer: ReturnType<typeof setInterval> | undefined;
@@ -154,7 +152,12 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
       overlay: true,
       overlayOptions: { anchor: "center", width: "90%", maxHeight: "80%" },
     });
-  }, ADVISOR_NAMES);
+  }, ADVISOR_NAMES, () => {
+    const advisor = cfg();
+    const snap = host.budget.snapshot();
+    const session = advisor.maxCallsPerSession > 0 ? ` · session ${snap.sessionAdvisorCalls}/${advisor.maxCallsPerSession}` : "";
+    return { badge: `${snap.advisorCalls}/${advisor.maxCallsPerTurn} calls${session}` };
+  });
 
   function startEviction(): void {
     if (evictTimer) return;
@@ -168,7 +171,6 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     if (!ctx.hasUI) return;
     ui = ctx.ui;
     viewerCwd = ctx.cwd;
-    widget.attach(ctx.ui);
     fleet.attach(ctx.ui);
   }
 
@@ -188,7 +190,7 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     attach(ctx);
     startEviction();
   });
-  pi.on("turn_end", () => widget.onTurn());
+  pi.on("turn_end", () => fleet.onTurn());
   pi.on("tool_execution_end", (event, ctx) => {
     if (event.toolName === ASK_ADVISOR) {
       advisorCalledThisRun = true;
@@ -224,7 +226,6 @@ export default function advisorProfile(pi: ExtensionAPI, options: {
     if (evictTimer) clearInterval(evictTimer);
     evictTimer = undefined;
     registry.dispose();
-    widget.dispose();
     fleet.dispose();
   });
 

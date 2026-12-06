@@ -12,16 +12,18 @@ import { isActive, type ExecutorRecord } from "../core/executor-registry.ts";
  * executors you can steer; the advisor runs one tool-free request.
  */
 export interface AgentNames {
-  /** Widget heading, e.g. `Executors`. */
+  /** Dock / widget heading, e.g. `Orchestrator` or `Advisor`. */
   title: string;
-  /** Singular noun, e.g. `executor`. */
+  /** Singular noun, e.g. `executor` or `advisor`. */
   noun: string;
+  /** Present-participle verb for active count, e.g. `running` or `consulting`. */
+  activeVerb?: string;
   /** Whether Enter in the viewer sends a steering message. */
   steer: boolean;
 }
 
-export const EXECUTOR_NAMES: AgentNames = { title: "Executors", noun: "executor", steer: true };
-export const ADVISOR_NAMES: AgentNames = { title: "Advisor", noun: "advisor", steer: false };
+export const EXECUTOR_NAMES: AgentNames = { title: "Orchestrator", noun: "executor", activeVerb: "running", steer: true };
+export const ADVISOR_NAMES: AgentNames = { title: "Advisor", noun: "advisor", activeVerb: "consulting", steer: false };
 
 /** The subset of Pi's Theme these renderers use. */
 export interface Paint {

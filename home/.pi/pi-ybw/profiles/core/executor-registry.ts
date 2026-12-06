@@ -18,6 +18,7 @@ export interface ExecutorRecord {
   model: string;
   thinking: string;
   background: boolean;
+  mode?: "edit" | "readonly";
   phase: ExecutorPhase;
   queuedAt: number;
   startedAt?: number;
@@ -48,7 +49,9 @@ export interface ExecutorRecord {
   readonly controller: AbortController;
 }
 
-export type NewExecutor = Pick<ExecutorRecord, "label" | "task" | "model" | "thinking" | "background" | "maxTurns">;
+export type NewExecutor = Pick<ExecutorRecord, "label" | "task" | "model" | "thinking" | "background" | "maxTurns"> & {
+  mode?: "edit" | "readonly";
+};
 
 export class ExecutorRegistry {
   private readonly records = new Map<number, ExecutorRecord>();
