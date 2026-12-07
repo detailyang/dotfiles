@@ -27,6 +27,7 @@ const KEY = "pi-profile-dock";
 const LINGER_MS = 4_000;
 const ERROR_LINGER_TURNS = 2;
 const MAX_ROWS = 5;
+const MAX_TREE_TASKS = 8;
 const TICK_MS = 200;
 
 const STATUS_KEY = "pi-profile-badge";
@@ -43,11 +44,21 @@ export interface FleetState {
   viewing?: number;
 }
 
+export interface DockTask {
+  id: string;
+  title: string;
+  status: "pending" | "blocked" | "in_progress" | "completed" | "failed";
+  /** Unmet prerequisite task ids (for `waiting on ...`). */
+  waitingOn?: string[];
+}
+
 export interface DockMeta {
-  /** Short header badge, e.g. `Tasks 2/4` or `1/3 calls`. */
+  /** Short header badge, e.g. `Tasks ✓●●○ 1/4` or `1/3 calls`. */
   badge?: string;
   /** Optional footer summary, e.g. `T3 waiting on T2`. */
   footer?: string;
+  /** Shared task board items for unified task-tree rendering (Scheme D). */
+  tasks?: DockTask[];
 }
 
 function compactTokens(count: number): string {
@@ -77,10 +88,135 @@ function middleStatus(record: ExecutorRecord, paint: Paint): string {
 }
 
 function tagsOf(record: ExecutorRecord, paint: Paint): string {
-  const parts: string[] = [];
-  if (record.mode === "readonly") parts.push("(ro)");
-  if (record.background) parts.push("(bg)");
-  return parts.length ? ` ${paint.fg("dim", parts.join(" "))}` : "";
+  return record.mode === "readonly" ? ` ${paint.fg("dim", "(ro)")}` : "";
+}
+
+function hasActiveTasks(tasks?: readonly DockTask[]): boolean {
+  return Boolean(tasks?.some((t) => t.status !== "completed"));
+}
+
+function selectVisibleTasks(
+  tasks: readonly DockTask[],
+  executorsByTask: ReadonlyMap<string, ExecutorRecord[]>,
+): { visible: DockTask[]; foldedCompleted: number } {
+  if (tasks.length <= MAX_TREE_TASKS) return { visible: [...tasks], foldedCompleted: 0 };
+  const keep = new Set<string>();
+  for (const task of tasks) {
+    if (task.status !== "completed" || (executorsByTask.get(task.id)?.length ?? 0) > 0) {
+      keep.add(task.id);
+    }
+  }
+  const remaining = Math.max(0, MAX_TREE_TASKS - keep.size);
+  if (remaining > 0) {
+    const completed = tasks.filter((t) => !keep.has(t.id));
+    for (const task of completed.slice(-remaining)) keep.add(task.id);
+  }
+  const visible = tasks.filter((t) => keep.has(t.id));
+  const foldedCompleted = tasks.length - visible.length;
+  return { visible, foldedCompleted };
+}
+
+/**
+ * Order visible executors to match their visual position in `fleetLines`,
+ * so keyboard selection (`↓`/`↑`/`Enter`/`x`) skips pure task header lines
+ * and steps cleanly across nested and standalone executors.
+ */
+export function orderedExecutors(rows: ExecutorRecord[], tasks?: readonly DockTask[]): ExecutorRecord[] {
+  if (!tasks || tasks.length === 0) return rows;
+  const taskIds = new Set(tasks.map((t) => t.id));
+  const byTask = new Map<string, ExecutorRecord[]>();
+  const orphans: ExecutorRecord[] = [];
+  for (const record of rows) {
+    if (record.taskId && taskIds.has(record.taskId)) {
+      const list = byTask.get(record.taskId) ?? [];
+      list.push(record);
+      byTask.set(record.taskId, list);
+    } else {
+      orphans.push(record);
+    }
+  }
+  const { visible } = selectVisibleTasks(tasks, byTask);
+  const ordered: ExecutorRecord[] = [];
+  for (const task of visible) {
+    const children = byTask.get(task.id);
+    if (children) ordered.push(...children);
+  }
+  ordered.push(...orphans);
+  return ordered;
+}
+
+function renderTaskRow(task: DockTask, hasExecutors: boolean, paint: Paint, width: number): string {
+  switch (task.status) {
+    case "completed": {
+      const left = `  ${paint.fg("success", "✓")} ${paint.fg("dim", `${task.id}  ${task.title}`)}`;
+      return rightAlign(left, paint.fg("dim", "done"), width);
+    }
+    case "in_progress": {
+      const left = `  ${paint.fg("mdLink", `● ${task.id}`)}  ${paint.bold(task.title)}`;
+      return hasExecutors ? truncateToWidth(left, width) : rightAlign(left, paint.fg("dim", "in progress"), width);
+    }
+    case "failed": {
+      const left = `  ${paint.fg("error", "✗")} ${paint.fg("error", task.id)}  ${task.title}`;
+      return rightAlign(left, paint.fg("error", "failed"), width);
+    }
+    case "blocked": {
+      const left = `  ${paint.fg("dim", `○ ${task.id}  ${task.title}`)}`;
+      const wait = task.waitingOn?.length ? `waiting on ${task.waitingOn.join(", ")}` : "blocked";
+      return rightAlign(left, paint.fg("dim", wait), width);
+    }
+    case "pending": {
+      const left = `  ${paint.fg("dim", `○ ${task.id}  ${task.title}`)}`;
+      return rightAlign(left, paint.fg("dim", "ready"), width);
+    }
+  }
+}
+
+function renderExecutorRows(
+  entries: Array<{ record: ExecutorRecord; index: number; nested: boolean }>,
+  state: FleetState,
+  paint: Paint,
+  width: number,
+  now: number,
+): Map<number, string> {
+  const result = new Map<number, string>();
+  if (entries.length === 0) return result;
+  const showMiddle = width >= 54;
+  const maxLeftCap = Math.max(18, Math.floor(width * 0.44));
+  const prepared = entries.map(({ record, index, nested }) => {
+    const selected = state.active && state.selected === index;
+    const isDim = !isActive(record) && !selected && record.phase !== "failed";
+    const labelText = isDim ? paint.fg("dim", record.label) : selected ? paint.bold(record.label) : record.label;
+    let left: string;
+    if (nested) {
+      const prefix = selected
+        ? `  ${paint.fg("accent", "❯")} ${paint.fg("accent", "›")} `
+        : `    ${paint.fg("dim", "›")} `;
+      left = `${prefix}${labelText}${tagsOf(record, paint)}`;
+    } else {
+      const gutter = selected ? `${paint.fg("accent", "❯")} ` : "  ";
+      left = `${gutter}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
+    }
+    const rightRaw = compactStats(record, now);
+    const right = selected ? paint.fg("text", rightRaw) : paint.fg("dim", rightRaw);
+    return { record, index, left, right };
+  });
+
+  const naturalLeftW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.left)), 0);
+  const maxRightW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.right)), 0);
+  const leftColW = Math.min(maxLeftCap, Math.max(16, naturalLeftW));
+
+  for (const { record, index, left, right } of prepared) {
+    if (!showMiddle) {
+      result.set(index, rightAlign(left, right, width));
+      continue;
+    }
+    const midColW = Math.max(10, width - leftColW - maxRightW - 4);
+    const leftPart = padRight(left, leftColW);
+    const midPart = padRight(middleStatus(record, paint), midColW);
+    const rightPad = " ".repeat(Math.max(0, maxRightW - visibleWidth(right))) + right;
+    result.set(index, truncateToWidth(`${leftPart}  ${midPart}  ${rightPad}`, width));
+  }
+  return result;
 }
 
 export function fleetLines(
@@ -92,11 +228,64 @@ export function fleetLines(
   _names: AgentNames = EXECUTOR_NAMES,
   meta?: DockMeta,
 ): string[] {
-  if ((rows.length === 0 && !meta?.footer) || width < 12) return [];
+  const tasks = meta?.tasks;
+  if ((rows.length === 0 && !meta?.footer && !(tasks && tasks.length > 0)) || width < 12) return [];
 
+  // Scheme D: unified task tree + nested executors when TaskBoard has tasks.
+  if (tasks && tasks.length > 0) {
+    const taskIds = new Set(tasks.map((t) => t.id));
+    const byTask = new Map<string, ExecutorRecord[]>();
+    const orphans: ExecutorRecord[] = [];
+    for (const record of rows) {
+      if (record.taskId && taskIds.has(record.taskId)) {
+        const list = byTask.get(record.taskId) ?? [];
+        list.push(record);
+        byTask.set(record.taskId, list);
+      } else {
+        orphans.push(record);
+      }
+    }
+    const { visible, foldedCompleted } = selectVisibleTasks(tasks, byTask);
+    const execEntries: Array<{ record: ExecutorRecord; index: number; nested: boolean }> = [];
+    let execIndex = 0;
+    for (const task of visible) {
+      for (const record of byTask.get(task.id) ?? []) {
+        execEntries.push({ record, index: execIndex++, nested: true });
+      }
+    }
+    for (const record of orphans) {
+      execEntries.push({ record, index: execIndex++, nested: false });
+    }
+    const clampedState: FleetState = {
+      ...state,
+      selected: execEntries.length > 0 ? Math.min(Math.max(0, execEntries.length - 1), Math.max(0, state.selected)) : 0,
+    };
+    const renderedExecs = renderExecutorRows(execEntries, clampedState, paint, width, now);
+
+    const lines: string[] = [];
+    if (foldedCompleted > 0) {
+      lines.push(truncateToWidth(`  ${paint.fg("dim", `✓ ${foldedCompleted} completed`)}`, width));
+    }
+    let cursor = 0;
+    for (const task of visible) {
+      const children = byTask.get(task.id) ?? [];
+      lines.push(renderTaskRow(task, children.length > 0, paint, width));
+      for (let i = 0; i < children.length; i++) {
+        lines.push(renderedExecs.get(cursor++)!);
+      }
+    }
+    for (let i = 0; i < orphans.length; i++) {
+      lines.push(renderedExecs.get(cursor++)!);
+    }
+    const queuedCount = rows.filter((r) => r.phase === "queued").length;
+    if (queuedCount > 0) {
+      lines.push(truncateToWidth(`  ${paint.fg("dim", `◦ ${queuedCount} queued`)}`, width));
+    }
+    return lines;
+  }
+
+  // Flat single-line executor dock (pi-advisor or simple single-step delegate_executor).
   const queuedRows = rows.filter((r) => r.phase === "queued");
-  const gutter = (index: number) => (state.active && state.selected === index ? `${paint.fg("accent", "❯")} ` : "  ");
-
   const body: string[] = [];
 
   // Rows age out between key presses; clamp selection safely.
@@ -106,33 +295,15 @@ export function fleetLines(
   if (start > 0) body.push(rightAlign("", paint.fg("dim", `↑ ${start} more`), width));
 
   const slice = rows.slice(start, start + visible);
-  const showMiddle = width >= 54;
-  const maxLeftCap = Math.max(18, Math.floor(width * 0.44));
-  const renderedRows = slice.map((record, offset) => {
-    const index = start + offset;
-    const selected = state.active && state.selected === index;
-    const isDim = !isActive(record) && !selected && record.phase !== "failed";
-    const labelText = isDim ? paint.fg("dim", record.label) : selected ? paint.bold(record.label) : record.label;
-    const left = `${gutter(index)}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
-    const rightRaw = compactStats(record, now);
-    const right = selected ? paint.fg("text", rightRaw) : paint.fg("dim", rightRaw);
-    return { record, left, right };
-  });
-
-  const naturalLeftW = renderedRows.reduce((max, row) => Math.max(max, visibleWidth(row.left)), 0);
-  const maxRightW = renderedRows.reduce((max, row) => Math.max(max, visibleWidth(row.right)), 0);
-  const leftColW = Math.min(maxLeftCap, Math.max(16, naturalLeftW));
-
-  for (const { record, left, right } of renderedRows) {
-    if (!showMiddle) {
-      body.push(rightAlign(left, right, width));
-      continue;
-    }
-    const midColW = Math.max(10, width - leftColW - maxRightW - 4);
-    const leftPart = padRight(left, leftColW);
-    const midPart = padRight(middleStatus(record, paint), midColW);
-    const rightPad = " ".repeat(Math.max(0, maxRightW - visibleWidth(right))) + right;
-    body.push(truncateToWidth(`${leftPart}  ${midPart}  ${rightPad}`, width));
+  const rendered = renderExecutorRows(
+    slice.map((record, offset) => ({ record, index: start + offset, nested: false })),
+    state,
+    paint,
+    width,
+    now,
+  );
+  for (let offset = 0; offset < slice.length; offset++) {
+    body.push(rendered.get(start + offset)!);
   }
 
   const below = rows.length - (start + visible);
@@ -213,13 +384,17 @@ export class FleetView {
     return typeof focused.getText === "function" && typeof focused.setText === "function";
   }
 
+  private selectableRows(now = Date.now()): ExecutorRecord[] {
+    return orderedExecutors(this.rows(now), this.getMeta?.()?.tasks);
+  }
+
   handleKey(data: string): { consume?: boolean } | undefined {
     if (!this.ui || this.state.viewing !== undefined || isKeyRelease(data)) return undefined;
     if (!this.editorHasFocus()) {
       if (this.state.active) this.deactivate();
       return undefined;
     }
-    const rows = this.rows();
+    const rows = this.selectableRows();
     if (!this.state.active) {
       if (rows.length === 0 || this.ui.getEditorText() !== "" || !(matchesKey(data, "down") || matchesKey(data, "left"))) return undefined;
       this.state.active = true;
@@ -257,7 +432,7 @@ export class FleetView {
       await this.open(id);
     } finally {
       this.state.viewing = undefined;
-      const index = this.rows().findIndex((record) => record.id === id);
+      const index = this.selectableRows().findIndex((record) => record.id === id);
       if (index >= 0) this.state.selected = index;
       this.update();
     }
@@ -278,7 +453,7 @@ export class FleetView {
     if (!this.ui) return;
     const rows = this.rows();
     const meta = this.getMeta?.();
-    if (rows.length === 0 && !meta?.footer) {
+    if (rows.length === 0 && !meta?.footer && !hasActiveTasks(meta?.tasks)) {
       this.syncStatus(undefined);
       if (this.registered) this.ui.setWidget(KEY, undefined);
       this.registered = false;

@@ -204,16 +204,17 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     const all = tasks.list();
     if (all.length === 0) return undefined;
     const done = all.filter((t) => t.status === "completed").length;
-    const blocked = all.filter((t) => tasks.effectiveStatus(t) === "blocked");
-    const pending = all.filter((t) => tasks.effectiveStatus(t) === "pending");
-    let footer: string | undefined;
-    if (blocked.length > 0) {
-      const first = blocked[0]!;
-      footer = `${first.id} waiting on ${first.dependsOn.join(", ")}${blocked.length > 1 ? ` (+${blocked.length - 1} blocked)` : ""}`;
-    } else if (pending.length > 0) {
-      footer = `${pending.length} task${pending.length === 1 ? "" : "s"} ready (${pending.map((t) => t.id).slice(0, 3).join(", ")})`;
-    }
-    return { badge: `Tasks ${done}/${all.length}`, ...(footer ? { footer } : {}) };
+    const dockTasks = all.map((task) => {
+      const status = tasks.effectiveStatus(task);
+      const waitingOn = status === "blocked" ? tasks.unmetDependencies(task) : undefined;
+      return {
+        id: task.id,
+        title: task.title,
+        status,
+        ...(waitingOn?.length ? { waitingOn } : {}),
+      };
+    });
+    return { badge: `Tasks ${done}/${all.length}`, tasks: dockTasks };
   }
 
   const fleet = new FleetView(registry, (id) => openViewer(id), undefined, dockMeta);
@@ -481,7 +482,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     description: "Show the shared pi-orchestrator task board",
     handler: async (_args, ctx) => {
       rehydrate(ctx);
-      ctx.ui.notify(tasks.format(), "info");
+      ctx.ui.notify(tasks.formatClean(), "info");
     },
   });
 
@@ -940,7 +941,9 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       const label = params.label?.trim() || (resume ? resume.label : params.task.trim().split("\n")[0]!.slice(0, 60));
       const record = registry.create({
         label, task: params.task, model: role.ref, thinking: formatThinking(role),
-        background: params.background === true, mode: params.mode === "readonly" ? "readonly" : "edit", maxTurns: executor.maxTurns,
+        background: params.background === true, mode: params.mode === "readonly" ? "readonly" : "edit",
+        ...(params.taskId?.trim() ? { taskId: params.taskId.trim() } : {}),
+        maxTurns: executor.maxTurns,
       });
 
       if (!record.background) {

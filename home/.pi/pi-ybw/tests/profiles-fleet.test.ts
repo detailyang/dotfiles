@@ -152,9 +152,9 @@ test("FleetView keys select rows, open one, stop with x, and return to the promp
   const rendered = h.render(100).join("\n");
   assert.equal(h.statuses.get("pi-profile"), "orchestrator");
   assert.equal(h.statuses.get("pi-profile-badge"), undefined);
-  assert.doesNotMatch(rendered, /── Orchestrator|running|manage|enter view|x stop|\bmain\b|⎿/);
+  assert.doesNotMatch(rendered, /── Orchestrator|running|manage|enter view|x stop|\bmain\b|⎿|\(bg\)/);
   assert.match(rendered, /alpha/);
-  assert.match(rendered, /beta \(bg\)/);
+  assert.match(rendered, /beta/);
   h.key(DOWN);
   assert.match(h.render(100).find((line: string) => line.includes("alpha"))!, /❯ .*alpha/);
   h.key(DOWN);
@@ -199,7 +199,7 @@ test("fleet lines scroll past five rows and never exceed the width", () => {
   });
   const lines = fleetLines(rows, { active: true, selected: 8 }, paint, 80, 1_000);
   assert.match(lines.join("\n"), /↑ 3 more/);
-  assert.equal(fleetLines(rows.slice(0, 2), { active: true, selected: 8 }, paint, 300).filter((line) => line.includes("(bg)")).length, 2,
+  assert.equal(fleetLines(rows.slice(0, 2), { active: true, selected: 8 }, paint, 300).filter((line) => line.includes("label")).length, 2,
     "a selection past rows that aged out still renders");
   for (const width of [20, 40, 80]) for (const line of fleetLines(rows, { active: true, selected: 1 }, paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
@@ -337,4 +337,85 @@ test("FleetView publishes orchestrator task badge via pi-profile-badge and clear
   fleet.dispose();
   assert.equal(statuses.get("pi-profile"), "orchestrator");
   assert.equal(statuses.get("pi-profile-badge"), undefined);
+});
+
+test("FleetView renders Scheme D unified task tree with nested executors, orphan fallback, keyboard navigation, and 64-col width safety", async () => {
+  const registry = new ExecutorRegistry();
+  const opened: number[] = [];
+  const tasks = [
+    { id: "S1", title: "Audit config paths", status: "completed" as const },
+    { id: "S2", title: "Refactor footer layout", status: "in_progress" as const },
+    { id: "S3", title: "Waiting review", status: "in_progress" as const },
+    { id: "S4", title: "Sync runtime files", status: "blocked" as const, waitingOn: ["S2"] },
+    { id: "S5", title: "Update docs", status: "pending" as const },
+    { id: "S6", title: "Broken check", status: "failed" as const },
+  ];
+  const fleet = new FleetView(registry, async (id) => { opened.push(id); }, undefined, () => ({
+    badge: "Tasks 1/6",
+    tasks,
+  }));
+  let handler: ((data: string) => { consume?: boolean } | undefined) | undefined;
+  let widget: any;
+  const statuses = new Map<string, string | undefined>();
+  fleet.attach({
+    setWidget: (_k, content) => { widget = content; },
+    setStatus: (k, v) => { statuses.set(k, v); },
+    onTerminalInput: (fn) => { handler = fn; return () => { handler = undefined; }; },
+    getEditorText: () => "",
+  });
+
+  // Orphan executor created first, task-bound executor created second (visual order puts S2's child before orphan).
+  const orphan = registry.create({ ...spec("Ad-hoc probe", true), mode: "readonly" });
+  orphan.session = fakeSession().session;
+  registry.update(orphan, { phase: "running", startedAt: Date.now() });
+
+  const child = registry.create({ ...spec("Edit layout.ts", true), taskId: "S2" });
+  child.session = fakeSession().session;
+  registry.update(child, { phase: "running", startedAt: Date.now(), toolCalls: 3, tokens: 4_200 });
+
+  assert.equal(statuses.get("pi-profile-badge"), "Tasks 1/6");
+  const render = (width: number) => widget({ requestRender() {} }, paint).render(width) as string[];
+  const desktop = render(100);
+  const text = desktop.join("\n");
+  assert.match(text, /✓ S1  Audit config paths\s+done/);
+  assert.match(text, /● S2  Refactor footer layout/);
+  assert.match(text, /    › Edit layout\.ts/);
+  assert.match(text, /● S3  Waiting review\s+in progress/);
+  assert.match(text, /○ S4  Sync runtime files\s+waiting on S2/);
+  assert.match(text, /○ S5  Update docs\s+ready/);
+  assert.match(text, /✗ S6  Broken check\s+failed/);
+  assert.match(text, /Ad-hoc probe \(ro\)/);
+  assert.doesNotMatch(text, /\(bg\)/);
+
+  // Keyboard selection skips task headers and lands on nested executor first, then orphan.
+  assert.deepEqual(handler?.(DOWN), { consume: true });
+  assert.match(render(100).find((l) => l.includes("Edit layout.ts"))!, /^  ❯ › Edit layout\.ts/);
+  handler?.(ENTER);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(opened, [child.id]);
+
+  assert.deepEqual(handler?.(DOWN), { consume: true });
+  assert.match(render(100).find((l) => l.includes("Ad-hoc probe"))!, /^❯ .*Ad-hoc probe \(ro\)/);
+  handler?.(ENTER);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(opened, [child.id, orphan.id]);
+
+  // Width safety at 100 cols and 64 cols (mobile), plus folding when > 8 tasks.
+  for (const width of [64, 100]) {
+    for (const line of render(width)) assert.ok(visibleWidth(line) <= width, `width ${width}: ${line}`);
+  }
+  const manyTasks = [
+    ...Array.from({ length: 7 }, (_, i) => ({ id: `T${i + 1}`, title: `Done task ${i + 1}`, status: "completed" as const })),
+    { id: "T8", title: "Active task", status: "in_progress" as const },
+    { id: "T9", title: "Blocked task", status: "blocked" as const, waitingOn: ["T8"] },
+    { id: "T10", title: "Ready task", status: "pending" as const },
+  ];
+  const activeRec = registry.create({ ...spec("Run T8"), taskId: "T8" });
+  registry.update(activeRec, { phase: "running", startedAt: Date.now() });
+  const folded = fleetLines([activeRec], { active: false, selected: 0 }, paint, 64, Date.now(), undefined, { tasks: manyTasks });
+  assert.match(folded[0]!, /✓ 2 completed/);
+  assert.ok(folded.some((l) => l.includes("Run T8")), "running executor stays visible");
+  for (const line of folded) assert.ok(visibleWidth(line) <= 64, line);
+
+  fleet.dispose();
 });

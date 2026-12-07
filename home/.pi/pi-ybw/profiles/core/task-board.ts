@@ -122,6 +122,14 @@ export class TaskBoard {
     return "pending";
   }
 
+  /** Prerequisite task ids that are not yet completed. */
+  unmetDependencies(task: TaskItem): string[] {
+    return task.dependsOn.filter((depId) => {
+      const dep = this.tasks.get(depId);
+      return !dep || dep.status !== "completed";
+    });
+  }
+
   /** Tasks ready to be delegated right now (pending with all dependencies completed). */
   ready(): TaskItem[] {
     return this.list().filter((task) => this.effectiveStatus(task) === "pending");
@@ -166,6 +174,30 @@ export class TaskBoard {
       if (task.files?.length) parts.push(`files: ${task.files.join(", ")}`);
       if (task.note) parts.push(`— ${task.note}`);
       return parts.join(" · ");
+    }).join("\n");
+  }
+
+  /** Clean single-line-per-task summary for the interactive `/tasks` command. */
+  formatClean(): string {
+    const items = this.list();
+    if (items.length === 0) return "No tasks on the board.";
+    return items.map((task) => {
+      const status = this.effectiveStatus(task);
+      switch (status) {
+        case "completed":
+          return `✓ ${task.id}  ${task.title}  done`;
+        case "in_progress":
+          return `● ${task.id}  ${task.title}  running`;
+        case "failed":
+          return `✗ ${task.id}  ${task.title}  failed`;
+        case "blocked": {
+          const waiting = this.unmetDependencies(task);
+          const deps = waiting.length > 0 ? waiting : task.dependsOn;
+          return `○ ${task.id}  ${task.title}  waiting on ${deps.join(", ")}`;
+        }
+        case "pending":
+          return `○ ${task.id}  ${task.title}  ready`;
+      }
     }).join("\n");
   }
 }

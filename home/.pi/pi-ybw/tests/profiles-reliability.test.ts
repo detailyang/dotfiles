@@ -344,10 +344,11 @@ test("pi-orchestrator supports readonly mode, verify:[], manage_executors task b
   const skip = await delegate.execute("d2", { task: "quick edit", verify: [] }, undefined, undefined, harness.ctx);
   assert.doesNotMatch(skip.content[0].text, /Check ok/);
 
-  // /tasks shows the board.
+  // /tasks shows the clean board.
   await harness.command("tasks");
-  assert.match(harness.notices.at(-1)!, /✓ \[T1\] Explore codebase/);
-  assert.match(harness.notices.at(-1)!, /○ \[T2\] Implement fix \(pending\)/);
+  assert.match(harness.notices.at(-1)!, /✓ T1  Explore codebase  done/);
+  assert.match(harness.notices.at(-1)!, /○ T2  Implement fix  ready/);
+  assert.doesNotMatch(harness.notices.at(-1)!, /\(completed\)|\(pending\)|owner:/);
 
   // /profile reload picks up edited config.
   writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify({

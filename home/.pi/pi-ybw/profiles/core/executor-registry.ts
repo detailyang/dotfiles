@@ -19,6 +19,8 @@ export interface ExecutorRecord {
   thinking: string;
   background: boolean;
   mode?: "edit" | "readonly";
+  /** Shared task board id this executor belongs to, if delegated for a task. */
+  taskId?: string;
   phase: ExecutorPhase;
   queuedAt: number;
   startedAt?: number;
@@ -51,6 +53,7 @@ export interface ExecutorRecord {
 
 export type NewExecutor = Pick<ExecutorRecord, "label" | "task" | "model" | "thinking" | "background" | "maxTurns"> & {
   mode?: "edit" | "readonly";
+  taskId?: string;
 };
 
 export class ExecutorRegistry {
