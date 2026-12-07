@@ -24,6 +24,7 @@ its recorded model.
 | `/profile reload` | Reload `~/.pi/agent/profiles/config.json` in place without restarting Pi. |
 | `/advisor <question>` | (`pi-advisor`) Consult the advisor directly without going through the executor model. |
 | `/executors` | (`pi-orchestrator`) Open an executor's conversation: this session's, or an earlier one read-only. |
+| `/warm [on\|off\|status]` | (`pi-orchestrator`) Toggle or inspect coordinator prompt cache warming (on by default, 5m TTL). |
 
 ## pi-advisor
 
@@ -224,7 +225,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
 
 Other keys and their defaults: `advisor.maxOutputTokens` (16384), `advisor.maxCallsPerSession` (0 = unlimited),
 `advisor.maxRetries` (2), `advisor.nudgeAfterFailures` (2), `timeoutMs` (600000), `contextChars` (24000);
-`coordinator.allowedTools`; `executor.timeoutMs` (3000000), `executor.idleTimeoutMs` (180000),
+`coordinator.allowedTools`, `coordinator.cacheWarm` (`true`), `coordinator.cacheWarmTtlSec` (300); `executor.timeoutMs` (3000000), `executor.idleTimeoutMs` (180000),
 `executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
 and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
 values fall back to the default with a warning at startup.

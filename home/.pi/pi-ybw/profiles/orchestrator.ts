@@ -12,6 +12,7 @@ import { Container, Text } from "@earendil-works/pi-tui";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { defaultAgentDir, resolveCheckCommands, resolveExecutorCodemode, type CheckCommand } from "./core/config.ts";
+import { installOrchestratorCacheWarm } from "./core/cache-warm.ts";
 import { runSessionExecutor, type ExecutorRun, type SessionFactory } from "./core/executor-runtime.ts";
 import { piSessionFactory, savedConversation } from "./core/executor-session.ts";
 import {
@@ -186,10 +187,15 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       const cm = resolveExecutorCodemode(e.codemode, agentDir) ? ", codemode" : "";
       return [
         `Coordinator tools: ${readOnly(ctx).join(", ")}`,
+        `Cache warming: ${cacheWarm.describe()}`,
         `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}${cm}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s (idle ${Math.round(e.idleTimeoutMs / 1000)}s), ${e.maxParallel} in parallel`,
         `Checks: ${Object.keys(checkCommands(ctx)).join(", ") || "(none configured)"}`,
       ];
     },
+  });
+  const cacheWarm = installOrchestratorCacheWarm(pi, {
+    enabled: () => host.config.orchestrator.coordinator.cacheWarm,
+    ttlSec: () => host.config.orchestrator.coordinator.cacheWarmTtlSec,
   });
   const cfg = () => host.config;
   const prompts = host.prompts;

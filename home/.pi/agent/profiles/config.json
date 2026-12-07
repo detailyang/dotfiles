@@ -11,6 +11,8 @@
     "coordinator": {
       "defaultModel": "magpie/group/opus-jameslee",
       "thinking": "medium",
+      "cacheWarm": true,
+      "cacheWarmTtlSec": 280,
       "allowedTools": [
         "read",
         "grep",

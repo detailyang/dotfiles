@@ -420,3 +420,57 @@ test("executor codemode inherits settings.json defaultTools, honors explicit ove
   t.after(() => offSession.dispose());
   assert.ok(!offSession.getActiveToolNames().includes("codemode"));
 });
+
+test("orchestrator cache warm injects missing promptCache, overrides cache_warming_decision, preserves existing TTL, and toggles via /warm", async (t) => {
+  const { parseConfig } = await import("../profiles/core/config.ts");
+  assert.equal(parseConfig({}).config.orchestrator.coordinator.cacheWarm, true);
+  assert.equal(parseConfig({}).config.orchestrator.coordinator.cacheWarmTtlSec, 300);
+  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarm: false, cacheWarmTtlSec: 600 } } }).config.orchestrator.coordinator.cacheWarm, false);
+  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarmTtlSec: 600 } } }).config.orchestrator.coordinator.cacheWarmTtlSec, 600);
+
+  const agentDir = tempDir(t);
+  installPrompts(agentDir);
+  writeFileSync(join(agentDir, "profiles", "config.json"), JSON.stringify({
+    orchestrator: { executor: { model: "magpie/cheap" } },
+  }));
+
+  const harness = createExtensionHarness(((pi: any) => orchestratorProfile(pi, { agentDir })) as never);
+  const customModel: any = { ...(model("opus") as Record<string, unknown>), promptCache: undefined };
+  const presetModel: any = { ...(model("preset") as Record<string, unknown>), promptCache: { short: 900 } };
+  harness.ctx.model = customModel;
+
+  // On session_start, missing promptCache.short is injected in memory (300s default).
+  await harness.emit("session_start", { reason: "startup" });
+  assert.deepEqual(customModel.promptCache, { short: 300 });
+  const warmDecision = await harness.emit("cache_warming_decision", { action: "stop", warmCost: 0, missCost: 0, continuationProbability: 0.15 });
+  assert.ok(warmDecision.some((r: any) => r?.action === "warm"));
+  assert.equal(harness.notices.at(-1), "Cache warm #1 (opus)");
+  await harness.emit("cache_warming_decision", { action: "stop", warmCost: 0, missCost: 0, continuationProbability: 0.15 });
+  assert.equal(harness.notices.at(-1), "Cache warm #2 (opus)");
+
+  // Existing promptCache.short is never overwritten.
+  harness.ctx.model = presetModel;
+  await harness.emit("model_select");
+  assert.deepEqual(presetModel.promptCache, { short: 900 });
+
+  // /warm off restores injected promptCache and returns { action: "stop" } without firing warm tip.
+  harness.ctx.model = customModel;
+  await harness.command("warm", "off");
+  assert.equal(customModel.promptCache, undefined);
+  assert.deepEqual(presetModel.promptCache, { short: 900 }, "existing promptCache is untouched on restore");
+  assert.match(harness.notices.at(-1)!, /Cache warming: off/);
+  const noticesBeforeStop = harness.notices.length;
+  const stopDecision = await harness.emit("cache_warming_decision", { action: "warm", warmCost: 0, missCost: 0, continuationProbability: 1 });
+  assert.ok(stopDecision.some((r: any) => r?.action === "stop"));
+  assert.equal(harness.notices.length, noticesBeforeStop);
+
+  // /warm (no args) toggles back on and re-injects promptCache.short.
+  await harness.command("warm");
+  assert.deepEqual(customModel.promptCache, { short: 300 });
+  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh\)/);
+
+  // /warm status reports without toggling.
+  await harness.command("warm", "status");
+  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh\)/);
+  assert.deepEqual(customModel.promptCache, { short: 300 });
+});
