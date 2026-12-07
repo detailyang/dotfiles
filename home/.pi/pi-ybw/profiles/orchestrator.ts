@@ -478,14 +478,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
   });
 
-  pi.registerCommand("tasks", {
-    description: "Show the shared pi-orchestrator task board",
-    handler: async (_args, ctx) => {
-      rehydrate(ctx);
-      ctx.ui.notify(tasks.formatClean(), "info");
-    },
-  });
-
   type ToolText = { content: { type: "text"; text: string }[]; details: unknown; isError?: boolean; usage?: Usage };
   const text = (body: string, details: unknown, extra: Record<string, unknown> = {}): ToolText =>
     ({ content: [{ type: "text" as const, text: body }], details, ...extra });

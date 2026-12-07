@@ -176,28 +176,4 @@ export class TaskBoard {
       return parts.join(" · ");
     }).join("\n");
   }
-
-  /** Clean single-line-per-task summary for the interactive `/tasks` command. */
-  formatClean(): string {
-    const items = this.list();
-    if (items.length === 0) return "No tasks on the board.";
-    return items.map((task) => {
-      const status = this.effectiveStatus(task);
-      switch (status) {
-        case "completed":
-          return `✓ ${task.id}  ${task.title}  done`;
-        case "in_progress":
-          return `● ${task.id}  ${task.title}  running`;
-        case "failed":
-          return `✗ ${task.id}  ${task.title}  failed`;
-        case "blocked": {
-          const waiting = this.unmetDependencies(task);
-          const deps = waiting.length > 0 ? waiting : task.dependsOn;
-          return `○ ${task.id}  ${task.title}  waiting on ${deps.join(", ")}`;
-        }
-        case "pending":
-          return `○ ${task.id}  ${task.title}  ready`;
-      }
-    }).join("\n");
-  }
 }

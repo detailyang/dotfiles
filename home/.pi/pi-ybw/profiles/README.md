@@ -24,7 +24,6 @@ its recorded model.
 | `/profile reload` | Reload `~/.pi/agent/profiles/config.json` in place without restarting Pi. |
 | `/advisor <question>` | (`pi-advisor`) Consult the advisor directly without going through the executor model. |
 | `/executors` | (`pi-orchestrator`) Open an executor's conversation: this session's, or an earlier one read-only. |
-| `/tasks` | (`pi-orchestrator`) Show the shared task board and task dependencies. |
 
 ## pi-advisor
 
