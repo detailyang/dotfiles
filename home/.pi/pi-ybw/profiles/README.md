@@ -216,7 +216,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
   "advisor": { "model": "magpie/group/opus", "thinking": "high", "maxCallsPerTurn": 3 },
   "orchestrator": {
     "coordinator": { "defaultModel": "magpie/group/opus", "thinking": "high" },
-    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 30, "maxParallel": 4 }
+    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 300, "maxParallel": 4 }
   },
   "verification": { "commands": {} }
 }
@@ -224,7 +224,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
 
 Other keys and their defaults: `advisor.maxOutputTokens` (16384), `advisor.maxCallsPerSession` (0 = unlimited),
 `advisor.maxRetries` (2), `advisor.nudgeAfterFailures` (2), `timeoutMs` (600000), `contextChars` (24000);
-`coordinator.allowedTools`; `executor.timeoutMs` (600000), `executor.idleTimeoutMs` (180000),
+`coordinator.allowedTools`; `executor.timeoutMs` (3000000), `executor.idleTimeoutMs` (180000),
 `executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
 and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
 values fall back to the default with a warning at startup.

@@ -21,8 +21,8 @@
     "executor": {
       "model": "magpie/group/deepseek",
       "thinking": "xhigh",
-      "maxTurns": 30,
-      "timeoutMs": 300000
+      "maxTurns": 300,
+      "timeoutMs": 3000000
     }
   },
   "verification": {

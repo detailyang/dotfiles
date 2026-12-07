@@ -39,6 +39,14 @@ function sanitize(text: string): string {
   return text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
 }
 
+/** Trim leading/trailing plain spaces from an ANSI-styled border segment. */
+function trimBorderSegment(text: string): string {
+  const trimmed = text
+    .replace(/^((?:\x1b\[[0-9;]*m)*) +/, "$1")
+    .replace(/ +((?:\x1b\[[0-9;]*m)*)$/, "$1");
+  return visibleWidth(trimmed) > 0 ? trimmed : "";
+}
+
 export default function footer(pi: ExtensionAPI) {
   let enabled = true;
   let cwd = process.cwd();
@@ -158,7 +166,8 @@ export default function footer(pi: ExtensionAPI) {
           const indicator = (this as unknown as {
             workingStatusIndicator?: { renderInBorder?(maxWidth: number): string };
           }).workingStatusIndicator;
-          const working = indicator?.renderInBorder?.(Math.max(1, Math.floor(width * 0.4))) ?? "";
+          const rawWorking = indicator?.renderInBorder?.(Math.max(1, Math.floor(width * 0.4))) ?? "";
+          const working = trimBorderSegment(rawWorking);
           const workingW = visibleWidth(working);
           const modelRoom = Math.max(0, width - (workingW > 0 ? workingW + 10 : 8));
           const model = modelRoom >= 8

@@ -56,7 +56,7 @@ export function stats(record: ExecutorRecord, now = Date.now(), withTime = true)
 
 const TOOL_VERBS: Record<string, string> = {
   read: "reading", bash: "running command", edit: "editing", write: "writing",
-  grep: "searching", find: "finding files", ls: "listing",
+  grep: "searching", find: "finding files", ls: "listing", codemode: "codemode",
 };
 
 function firstLine(text: string, max = 60): string {

@@ -67,12 +67,15 @@ function compactTokens(count: number): string {
   return `${count}`;
 }
 
-function compactStats(record: ExecutorRecord, now: number): string {
-  const parts: string[] = [];
-  if (record.toolCalls > 0) parts.push(`${record.toolCalls}t`);
-  if (record.tokens > 0) parts.push(compactTokens(record.tokens));
-  parts.push(`${Math.round(elapsedMs(record, now) / 1000)}s`);
-  return parts.join(" · ");
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (totalMin < 60) return `${totalMin}m${String(sec).padStart(2, "0")}s`;
+  const hours = Math.floor(totalMin / 60);
+  const min = totalMin % 60;
+  return `${hours}h${String(min).padStart(2, "0")}m`;
 }
 
 function padRight(text: string, width: number): string {
@@ -81,14 +84,28 @@ function padRight(text: string, width: number): string {
   return clipped + " ".repeat(gap);
 }
 
-function middleStatus(record: ExecutorRecord, paint: Paint): string {
-  if (isActive(record)) return paint.fg("dim", activity(record));
-  const text = record.outcome ?? record.phase;
-  return paint.fg(record.phase === "failed" ? "error" : "dim", text);
+const READ_INSPECT_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+function middleStatus(record: ExecutorRecord, paint: Paint, now: number): string {
+  if (!isActive(record)) {
+    const text = record.outcome ?? record.phase;
+    return paint.fg(record.phase === "failed" ? "error" : "dim", text);
+  }
+  if (record.activeTools.size > 0) {
+    const tools = [...record.activeTools.values()];
+    if (tools.includes("codemode")) return paint.fg("accent", activity(record));
+    if (tools.every((name) => READ_INSPECT_TOOLS.has(name))) return paint.fg("mdLink", activity(record));
+    return paint.fg("dim", activity(record));
+  }
+  if (record.note || record.phase === "queued" || record.phase === "checking" || record.responseText.trim()) {
+    return paint.fg("dim", activity(record));
+  }
+  const dots = ".".repeat((Math.floor(now / 500) % 3) + 1);
+  return paint.fg("muted", `thinking${dots}`);
 }
 
 function tagsOf(record: ExecutorRecord, paint: Paint): string {
-  return record.mode === "readonly" ? ` ${paint.fg("dim", "(ro)")}` : "";
+  return record.mode === "readonly" ? ` ${paint.fg("muted", "RO")}` : "";
 }
 
 function hasActiveTasks(tasks?: readonly DockTask[]): boolean {
@@ -189,30 +206,41 @@ function renderExecutorRows(
     let left: string;
     if (nested) {
       const prefix = selected
-        ? `  ${paint.fg("accent", "❯")} ${paint.fg("accent", "›")} `
+        ? `  ${paint.fg("accent", "┃")} ${paint.fg("accent", "›")} `
         : `    ${paint.fg("dim", "›")} `;
       left = `${prefix}${labelText}${tagsOf(record, paint)}`;
     } else {
-      const gutter = selected ? `${paint.fg("accent", "❯")} ` : "  ";
+      const gutter = selected ? `${paint.fg("accent", "┃")} ` : "  ";
       left = `${gutter}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
     }
-    const rightRaw = compactStats(record, now);
-    const right = selected ? paint.fg("text", rightRaw) : paint.fg("dim", rightRaw);
-    return { record, index, left, right };
+    const tokRaw = record.tokens > 0 ? compactTokens(record.tokens) : "";
+    const durRaw = formatDuration(elapsedMs(record, now));
+    return { record, index, selected, left, tokRaw, durRaw };
   });
 
-  const naturalLeftW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.left)), 0);
-  const maxRightW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.right)), 0);
+  const maxTokW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.tokRaw)), 0);
+  const maxDurW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.durRaw)), 0);
+  const formatted = prepared.map((row) => {
+    const durPad = " ".repeat(Math.max(0, maxDurW - visibleWidth(row.durRaw))) + row.durRaw;
+    const statsRaw = maxTokW > 0
+      ? `${" ".repeat(Math.max(0, maxTokW - visibleWidth(row.tokRaw)))}${row.tokRaw}  ${durPad}`
+      : durPad;
+    const right = row.selected ? paint.fg("text", statsRaw) : paint.fg("muted", statsRaw);
+    return { ...row, right };
+  });
+
+  const naturalLeftW = formatted.reduce((max, row) => Math.max(max, visibleWidth(row.left)), 0);
+  const maxRightW = formatted.reduce((max, row) => Math.max(max, visibleWidth(row.right)), 0);
   const leftColW = Math.min(maxLeftCap, Math.max(16, naturalLeftW));
 
-  for (const { record, index, left, right } of prepared) {
+  for (const { record, index, left, right } of formatted) {
     if (!showMiddle) {
       result.set(index, rightAlign(left, right, width));
       continue;
     }
     const midColW = Math.max(10, width - leftColW - maxRightW - 4);
     const leftPart = padRight(left, leftColW);
-    const midPart = padRight(middleStatus(record, paint), midColW);
+    const midPart = padRight(middleStatus(record, paint, now), midColW);
     const rightPad = " ".repeat(Math.max(0, maxRightW - visibleWidth(right))) + right;
     result.set(index, truncateToWidth(`${leftPart}  ${midPart}  ${rightPad}`, width));
   }
