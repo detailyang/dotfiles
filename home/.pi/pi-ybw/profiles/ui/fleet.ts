@@ -18,17 +18,46 @@
  * `Enter` opens the live conversation overlay, `x` stops the selected active
  * agent, and `Esc` or `↑` above the first row returns to the prompt.
  */
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
-import { activity, elapsedMs, EXECUTOR_NAMES, rightAlign, statusIcon, type AgentNames, type Paint } from "./format.ts";
+import { activity, EXECUTOR_NAMES, rightAlign, statusIcon, type AgentNames, type Paint } from "./format.ts";
 
 const KEY = "pi-profile-dock";
 const LINGER_MS = 4_000;
 const ERROR_LINGER_TURNS = 2;
 const MAX_ROWS = 5;
 const MAX_TREE_TASKS = 8;
-const TICK_MS = 200;
+const TICK_MS = 120;
+
+const RUNNING_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const CHECKING_SPINNER = ["◐", "◓", "◑", "◒"] as const;
+
+/** 6 high-contrast colors on light/dark terminals, stably assigned per executor id. */
+export const EXECUTOR_COLORS: readonly ThemeColor[] = [
+  "mdLink",
+  "accent",
+  "mdHeading",
+  "success",
+  "syntaxKeyword",
+  "syntaxType",
+];
+
+export function executorColor(record: Pick<ExecutorRecord, "id">): ThemeColor {
+  return EXECUTOR_COLORS[(Math.max(1, record.id) - 1) % EXECUTOR_COLORS.length]!;
+}
+
+function liveIcon(record: ExecutorRecord, paint: Paint, now: number): string {
+  if (record.phase === "running") {
+    const frame = RUNNING_SPINNER[Math.floor(now / TICK_MS) % RUNNING_SPINNER.length]!;
+    return paint.fg(executorColor(record), frame);
+  }
+  if (record.phase === "checking") {
+    const frame = CHECKING_SPINNER[Math.floor(now / TICK_MS) % CHECKING_SPINNER.length]!;
+    return paint.fg(executorColor(record), frame);
+  }
+  return statusIcon(record, paint);
+}
 
 const STATUS_KEY = "pi-profile-badge";
 
@@ -65,17 +94,6 @@ function compactTokens(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
   return `${count}`;
-}
-
-function formatDuration(ms: number): string {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const totalMin = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  if (totalMin < 60) return `${totalMin}m${String(sec).padStart(2, "0")}s`;
-  const hours = Math.floor(totalMin / 60);
-  const min = totalMin % 60;
-  return `${hours}h${String(min).padStart(2, "0")}m`;
 }
 
 function padRight(text: string, width: number): string {
@@ -201,31 +219,30 @@ function renderExecutorRows(
   const maxLeftCap = Math.max(18, Math.floor(width * 0.44));
   const prepared = entries.map(({ record, index, nested }) => {
     const selected = state.active && state.selected === index;
-    const isDim = !isActive(record) && !selected && record.phase !== "failed";
+    const active = isActive(record);
+    const isDim = !active && !selected && record.phase !== "failed";
     const labelText = isDim ? paint.fg("dim", record.label) : selected ? paint.bold(record.label) : record.label;
+    const icon = liveIcon(record, paint, now);
     let left: string;
     if (nested) {
+      const chevronColor = active ? executorColor(record) : selected ? "accent" : "dim";
       const prefix = selected
-        ? `  ${paint.fg("accent", "┃")} ${paint.fg("accent", "›")} `
-        : `    ${paint.fg("dim", "›")} `;
+        ? `  ${paint.fg("accent", "┃")} ${paint.fg(chevronColor, "›")} ${icon} `
+        : `    ${paint.fg(chevronColor, "›")} ${icon} `;
       left = `${prefix}${labelText}${tagsOf(record, paint)}`;
     } else {
       const gutter = selected ? `${paint.fg("accent", "┃")} ` : "  ";
-      left = `${gutter}${statusIcon(record, paint)} ${labelText}${tagsOf(record, paint)}`;
+      left = `${gutter}${icon} ${labelText}${tagsOf(record, paint)}`;
     }
     const tokRaw = record.tokens > 0 ? compactTokens(record.tokens) : "";
-    const durRaw = formatDuration(elapsedMs(record, now));
-    return { record, index, selected, left, tokRaw, durRaw };
+    return { record, index, selected, left, tokRaw };
   });
 
   const maxTokW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.tokRaw)), 0);
-  const maxDurW = prepared.reduce((max, row) => Math.max(max, visibleWidth(row.durRaw)), 0);
   const formatted = prepared.map((row) => {
-    const durPad = " ".repeat(Math.max(0, maxDurW - visibleWidth(row.durRaw))) + row.durRaw;
-    const statsRaw = maxTokW > 0
-      ? `${" ".repeat(Math.max(0, maxTokW - visibleWidth(row.tokRaw)))}${row.tokRaw}  ${durPad}`
-      : durPad;
-    const right = row.selected ? paint.fg("text", statsRaw) : paint.fg("muted", statsRaw);
+    if (!row.tokRaw) return { ...row, right: "" };
+    const padded = " ".repeat(Math.max(0, maxTokW - visibleWidth(row.tokRaw))) + row.tokRaw;
+    const right = row.selected ? paint.fg("text", padded) : paint.fg("muted", padded);
     return { ...row, right };
   });
 
@@ -235,11 +252,16 @@ function renderExecutorRows(
 
   for (const { record, index, left, right } of formatted) {
     if (!showMiddle) {
-      result.set(index, rightAlign(left, right, width));
+      result.set(index, right ? rightAlign(left, right, width) : truncateToWidth(left, width));
+      continue;
+    }
+    const leftPart = padRight(left, leftColW);
+    if (maxRightW === 0) {
+      const midColW = Math.max(10, width - leftColW - 2);
+      result.set(index, truncateToWidth(`${leftPart}  ${truncateToWidth(middleStatus(record, paint, now), midColW)}`, width));
       continue;
     }
     const midColW = Math.max(10, width - leftColW - maxRightW - 4);
-    const leftPart = padRight(left, leftColW);
     const midPart = padRight(middleStatus(record, paint, now), midColW);
     const rightPad = " ".repeat(Math.max(0, maxRightW - visibleWidth(right))) + right;
     result.set(index, truncateToWidth(`${leftPart}  ${midPart}  ${rightPad}`, width));

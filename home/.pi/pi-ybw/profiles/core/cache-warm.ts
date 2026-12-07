@@ -94,7 +94,6 @@ export function installOrchestratorCacheWarm(
   options: CacheWarmOptions,
 ): CacheWarmController {
   let override: boolean | undefined;
-  let warmCount = 0;
   const originals: PromptCacheOriginals = new WeakMap();
   const patched = new Set<CacheWarmModel>();
 
@@ -129,7 +128,6 @@ export function installOrchestratorCacheWarm(
   };
 
   pi.on("session_start", (_event, ctx) => {
-    warmCount = 0;
     sync(ctx.model as CacheWarmModel | undefined);
   });
   pi.on("model_select", (_event, ctx) => {
@@ -138,13 +136,9 @@ export function installOrchestratorCacheWarm(
   pi.on("before_agent_start", (_event, ctx) => {
     sync(ctx.model as CacheWarmModel | undefined);
   });
-  pi.on("cache_warming_decision", (_event, ctx) => {
-    if (!isEnabled()) return { action: "stop" };
-    warmCount += 1;
-    const modelName = ctx.model?.name?.trim() || ctx.model?.id || "model";
-    ctx.ui?.notify?.(`Cache warm #${warmCount} (${modelName})`, "info");
-    return { action: "warm" };
-  });
+  pi.on("cache_warming_decision", () => ({
+    action: isEnabled() ? "warm" : "stop",
+  }));
 
   pi.registerCommand("warm", {
     description: "Toggle or inspect orchestrator prompt cache warming (/warm [on|off|status])",

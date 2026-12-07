@@ -380,32 +380,42 @@ test("FleetView renders Scheme D unified task tree with nested executors, orphan
   const text = desktop.join("\n");
   assert.match(text, /✓ S1  Audit config paths\s+done/);
   assert.match(text, /● S2  Refactor footer layout/);
-  assert.match(text, /    › Edit layout\.ts/);
-  assert.match(text, /4\.2k  2m20s/);
-  assert.doesNotMatch(text, /\b3t\b|4\.2k ·/);
+  assert.match(text, /    › [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Edit layout\.ts/);
+  assert.match(text, /\b4\.2k\b/);
+  assert.doesNotMatch(text, /\b3t\b|4\.2k ·|2m20s|\b\d+s\b/);
   assert.match(text, /● S3  Waiting review\s+in progress/);
   assert.match(text, /○ S4  Sync runtime files\s+waiting on S2/);
   assert.match(text, /○ S5  Update docs\s+ready/);
   assert.match(text, /✗ S6  Broken check\s+failed/);
-  assert.match(text, /Ad-hoc probe RO/);
+  assert.match(text, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Ad-hoc probe RO/);
   assert.doesNotMatch(text, /\(bg\)|\(ro\)/);
 
   // Keyboard selection skips task headers and lands on nested executor first, then orphan.
   assert.deepEqual(handler?.(DOWN), { consume: true });
-  assert.match(render(100).find((l) => l.includes("Edit layout.ts"))!, /^  ┃ › Edit layout\.ts/);
+  assert.match(render(100).find((l) => l.includes("Edit layout.ts"))!, /^  ┃ › [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Edit layout\.ts/);
   handler?.(ENTER);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(opened, [child.id]);
 
   assert.deepEqual(handler?.(DOWN), { consume: true });
-  assert.match(render(100).find((l) => l.includes("Ad-hoc probe"))!, /^┃ .*Ad-hoc probe RO/);
+  assert.match(render(100).find((l) => l.includes("Ad-hoc probe"))!, /^┃ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Ad-hoc probe RO/);
   handler?.(ENTER);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(opened, [child.id, orphan.id]);
 
-  // Semantic activity colors & animated thinking dots.
+  // Distinct stable palette colors per executor id & Braille/checking spinner frames.
   const fgCalls: Array<[string, string]> = [];
   const recPaint = { fg: (color: string, t: string) => { fgCalls.push([color, t]); return t; }, bold: (t: string) => t };
+  const f0 = fleetLines([orphan, child], { active: false, selected: 0 }, recPaint, 100, 0).join("\n");
+  assert.match(f0, /⠋/);
+  const spinnerColors = fgCalls.filter(([, t]) => t === "⠋").map(([c]) => c);
+  assert.equal(spinnerColors.length, 2);
+  assert.notEqual(spinnerColors[0], spinnerColors[1], "concurrent executors get distinct spinner colors");
+  const f1 = fleetLines([orphan], { active: false, selected: 0 }, recPaint, 100, 120).join("\n");
+  assert.match(f1, /⠙/);
+
+  // Semantic activity colors & animated thinking dots.
+  fgCalls.length = 0;
   const t0 = fleetLines([child], { active: false, selected: 0 }, recPaint, 100, startedAt + 140_000).join("\n");
   assert.match(t0, /thinking\.{1,3}/);
   assert.ok(fgCalls.some(([c, t]) => c === "muted" && /^thinking\.{1,3}$/.test(t)));
