@@ -65,6 +65,14 @@ test("config keeps valid fields, warns on invalid ones, and only takes argv arra
   assert.deepEqual(config.verification.commands, { test: { argv: ["npm", "test"] }, typecheck: { argv: ["npx", "tsc"], timeoutMs: 5_000 } });
   assert.equal(warnings.length, 3, warnings.join("\n"));
   assert.match(parseConfig({ budget: { maxDelegationsPerTurn: 4 } }).warnings.join("\n"), /budget is no longer used/);
+  assert.equal(config.orchestrator.executor.maxTurns, 0, "executors have unlimited turns by default");
+  assert.equal(config.orchestrator.executor.timeoutMs, 0, "executors have no default timeout");
+  assert.equal(config.orchestrator.executor.idleTimeoutMs, 0, "executors have no default idle timeout");
+  const explicitZero = parseConfig({ orchestrator: { executor: { maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 0 } } });
+  assert.deepEqual(explicitZero.warnings, []);
+  assert.equal(explicitZero.config.orchestrator.executor.maxTurns, 0);
+  assert.equal(explicitZero.config.orchestrator.executor.timeoutMs, 0);
+  assert.equal(explicitZero.config.orchestrator.executor.idleTimeoutMs, 0);
   assert.equal(config.orchestrator.executor.persistSession, true, "executors persist by default");
   const off = parseConfig({ orchestrator: { executor: { persistSession: false } } });
   assert.equal(off.config.orchestrator.executor.persistSession, false);
@@ -355,6 +363,32 @@ test("at the turn cap the executor is asked to wrap up, then stopped after the g
   assert.match(capped.stopReason ?? "", /2-turn limit/);
   assert.equal(looping.calls(), 3);
   assert.deepEqual(capped.touchedFiles, [join(cwd, "loop.txt")]);
+
+  const multiTurn = fakeSessions(cwd, [
+    () => toolCall("write", { path: "step.txt", content: "1" }),
+    () => toolCall("write", { path: "step.txt", content: "2" }),
+    () => toolCall("write", { path: "step.txt", content: "3" }),
+    () => toolCall("write", { path: "step.txt", content: "4" }),
+    () => toolCall("write", { path: "step.txt", content: "5" }),
+    () => toolCall("write", { path: "step.txt", content: "6" }),
+    () => message([{ type: "text", text: "finished all steps" }]),
+  ]);
+  const unlimited = await runSessionExecutor({
+    sessions: multiTurn.factory,
+    role,
+    cwd,
+    systemPrompt: "",
+    wrapUp: "wrap up now",
+    task: "t",
+    maxTurns: 0,
+    timeoutMs: 0,
+    idleTimeoutMs: 0,
+  });
+  assert.equal(unlimited.status, "completed");
+  assert.equal(unlimited.turns, 7);
+  assert.equal(unlimited.stopReason, undefined);
+  assert.equal(unlimited.summary, "finished all steps");
+  assert.ok(!multiTurn.messages().some((m: any) => m.role === "user" && m.content === "wrap up now"), "unlimited mode never steers wrapUp");
 });
 
 test("executor reports cancel and model errors", async (t) => {

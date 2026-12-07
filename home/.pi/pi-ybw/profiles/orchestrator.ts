@@ -185,10 +185,13 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     describe: (ctx) => {
       const e = host.config.orchestrator.executor;
       const cm = resolveExecutorCodemode(e.codemode, agentDir) ? ", codemode" : "";
+      const turnsLimit = e.maxTurns > 0 ? `≤${e.maxTurns} turns` : "unlimited turns";
+      const timeLimit = e.timeoutMs > 0 ? `${Math.round(e.timeoutMs / 1000)}s` : "unlimited";
+      const idleLimit = e.idleTimeoutMs > 0 ? `${Math.round(e.idleTimeoutMs / 1000)}s` : "unlimited";
       return [
         `Coordinator tools: ${readOnly(ctx).join(", ")}`,
         `Cache warming: ${cacheWarm.describe()}`,
-        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}${cm}, ≤${e.maxTurns} turns, ${Math.round(e.timeoutMs / 1000)}s (idle ${Math.round(e.idleTimeoutMs / 1000)}s), ${e.maxParallel} in parallel`,
+        `Executor: ${e.model ?? "(session model)"}, thinking ${e.thinking}${cm}, ${turnsLimit}, timeout ${timeLimit} (idle ${idleLimit}), ${e.maxParallel} in parallel`,
         `Checks: ${Object.keys(checkCommands(ctx)).join(", ") || "(none configured)"}`,
       ];
     },
@@ -493,7 +496,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     verify?: string[];
     mode?: "edit" | "readonly";
     files?: string[];
-    maxTurns?: number;
     taskId?: string;
   };
 
@@ -542,7 +544,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     const executor = config.orchestrator.executor;
     const mode: "edit" | "readonly" = params.mode === "readonly" ? "readonly" : "edit";
     const declaredFiles = params.files?.map((f) => f.trim()).filter(Boolean);
-    const maxTurns = params.maxTurns ? Math.max(1, Math.min(executor.maxTurns, Math.floor(params.maxTurns))) : executor.maxTurns;
+    const maxTurns = executor.maxTurns;
     const signal = record.controller.signal;
     const commands = checkCommands(ctx);
     // Omitting `verify` runs all workspace checks in edit mode; explicit `verify: []` or readonly mode skips checks.
@@ -893,7 +895,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       })),
       verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor. Pass [] to skip checks." })),
       model: Type.Optional(Type.String({ description: "Optional model override (provider/modelId) for this executor." })),
-      maxTurns: Type.Optional(Type.Number({ description: "Optional turn limit override (clamped to configured executor.maxTurns)." })),
       taskId: Type.Optional(Type.String({ description: "Optional task board id (e.g. 'T1') to mark in_progress and completed/failed automatically." })),
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
       resume: Type.Optional(Type.String({

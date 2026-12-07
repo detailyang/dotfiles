@@ -52,7 +52,7 @@ export function defaultConfig(): ProfilesConfig {
     },
     orchestrator: {
       coordinator: { allowedTools: ["read", "grep", "find", "ls"], cacheWarm: true, cacheWarmTtlSec: 300 },
-      executor: { thinking: "medium", maxTurns: 300, timeoutMs: 3_000_000, idleTimeoutMs: 180_000, maxParallel: 4, persistSession: true },
+      executor: { thinking: "medium", maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 0, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
   };
@@ -199,8 +199,8 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   e.model = read.model(executor, "model", "orchestrator.executor.");
   e.thinking = read.thinking(executor, "thinking", "orchestrator.executor.") ?? e.thinking;
   e.codemode = read.optionalBool(executor, "codemode", "orchestrator.executor.");
-  e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 1, 1_000);
-  e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 1_000, 86_400_000);
+  e.maxTurns = read.int(executor, "maxTurns", "orchestrator.executor.", e.maxTurns, 0, 1_000);
+  e.timeoutMs = read.int(executor, "timeoutMs", "orchestrator.executor.", e.timeoutMs, 0, 86_400_000);
   e.idleTimeoutMs = read.int(executor, "idleTimeoutMs", "orchestrator.executor.", e.idleTimeoutMs, 0, 86_400_000);
   e.maxParallel = read.int(executor, "maxParallel", "orchestrator.executor.", e.maxParallel, 1, 16);
   e.persistSession = read.bool(executor, "persistSession", "orchestrator.executor.", e.persistSession);

@@ -108,11 +108,13 @@ export interface SessionExecutorRequest {
   /** Steered in at the turn cap; without it the executor is simply stopped after the grace turns. */
   wrapUp?: string;
   task: string;
-  maxTurns: number;
+  /** Turn limit (0 or undefined = unlimited). */
+  maxTurns?: number;
   /** Turns after the wrap-up message before the run is stopped. */
   graceTurns?: number;
-  timeoutMs: number;
-  /** Abort if the executor emits no events for this many ms (0 = disabled). */
+  /** Overall time limit in ms (0 or undefined = unlimited). */
+  timeoutMs?: number;
+  /** Abort if the executor emits no events for this many ms (0 or undefined = disabled). */
   idleTimeoutMs?: number;
   /** Optional declared file/directory write scope; writes outside it are flagged. */
   declaredFiles?: readonly string[];
@@ -141,6 +143,9 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   const touched = new Set<string>();
   const calls = new Map<string, { name: string; path?: string }>();
   const graceTurns = request.graceTurns ?? 3;
+  const maxTurns = request.maxTurns && request.maxTurns > 0 ? request.maxTurns : 0;
+  const timeoutMs = request.timeoutMs && request.timeoutMs > 0 ? request.timeoutMs : 0;
+  const idleTimeoutMs = request.idleTimeoutMs && request.idleTimeoutMs > 0 ? request.idleTimeoutMs : 0;
   let shellUsed = false;
   let turns = 0;
   let toolCalls = 0;
@@ -150,18 +155,18 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   let limitHit = false;
   let stalled = false;
 
-  const limit = deadline(request.timeoutMs, request.signal);
+  const limit = deadline(timeoutMs, request.signal);
   if (limit.signal.aborted) {
     limit.dispose();
     return {
       status: limit.timedOut ? "limit_reached" : "cancelled",
-      summary: limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
+      summary: limit.timedOut ? `Reached the ${Math.round(timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
       touchedFiles: [],
       shellUsed: false,
       turns: 0,
       toolCalls: 0,
       durationMs: Date.now() - started,
-      stopReason: limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
+      stopReason: limit.timedOut ? `Reached the ${Math.round(timeoutMs / 1000)}s time limit.` : "Cancelled by the user.",
       ledger,
     };
   }
@@ -175,7 +180,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   if (limit.signal.aborted) {
     session.dispose();
     limit.dispose();
-    const reason = limit.timedOut ? `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.` : "Cancelled by the user.";
+    const reason = limit.timedOut ? `Reached the ${Math.round(timeoutMs / 1000)}s time limit.` : "Cancelled by the user.";
     return {
       status: limit.timedOut ? "limit_reached" : "cancelled",
       summary: reason,
@@ -189,7 +194,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     };
   }
 
-  const idleMs = request.idleTimeoutMs && request.idleTimeoutMs > 0 ? Math.min(request.idleTimeoutMs, request.timeoutMs) : 0;
+  const idleMs = idleTimeoutMs > 0 ? (timeoutMs > 0 ? Math.min(idleTimeoutMs, timeoutMs) : idleTimeoutMs) : 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const armIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -221,13 +226,15 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
       if (call && WRITE_TOOLS.has(call.name) && !event.isError && call.path) touched.add(resolve(request.cwd, call.path.replace(/^@/, "")));
       calls.delete(event.toolCallId);
     } else if (event.type === "turn_end") {
-      if (!wrapped && turns >= request.maxTurns) {
-        wrapped = true;
-        if (request.wrapUp) void session.steer(request.wrapUp);
-      } else if (wrapped && turns >= request.maxTurns + graceTurns) {
-        limitHit = true;
-        stopReason = `Reached the ${request.maxTurns}-turn limit and did not wrap up within ${graceTurns} more turns.`;
-        void session.abort();
+      if (maxTurns > 0) {
+        if (!wrapped && turns >= maxTurns) {
+          wrapped = true;
+          if (request.wrapUp) void session.steer(request.wrapUp);
+        } else if (wrapped && turns >= maxTurns + graceTurns) {
+          limitHit = true;
+          stopReason = `Reached the ${maxTurns}-turn limit and did not wrap up within ${graceTurns} more turns.`;
+          void session.abort();
+        }
       }
     }
     request.onEvent?.(event);
@@ -256,7 +263,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   if (limitHit || stalled) status = "limit_reached";
   else if (limit.timedOut) {
     status = "limit_reached";
-    stopReason = `Reached the ${Math.round(request.timeoutMs / 1000)}s time limit.`;
+    stopReason = `Reached the ${Math.round(timeoutMs / 1000)}s time limit.`;
   } else if (request.signal?.aborted) {
     status = "cancelled";
     stopReason = "Cancelled by the user.";
@@ -264,7 +271,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     status = "failed";
     stopReason ??= final?.errorMessage ?? "The executor model request failed.";
   }
-  if (wrapped && status === "completed") stopReason = `Wrapped up at the ${request.maxTurns}-turn limit.`;
+  if (wrapped && maxTurns > 0 && status === "completed") stopReason = `Wrapped up at the ${maxTurns}-turn limit.`;
 
   const touchedList = [...touched].sort();
   const declared = request.declaredFiles?.map((f) => f.trim()).filter(Boolean);

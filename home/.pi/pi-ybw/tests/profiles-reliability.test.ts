@@ -356,7 +356,9 @@ test("pi-orchestrator supports readonly mode, verify:[], manage_executors task b
   await harness.command("profile", "reload");
   assert.match(harness.notices.at(-1)!, /Reloaded .*profiles\/config\.json/);
   assert.match(harness.notices.at(-1)!, /magpie\/strong/);
+  assert.match(harness.notices.at(-1)!, /unlimited turns, timeout unlimited \(idle unlimited\)/);
   assert.match(harness.notices.at(-1)!, /3 in parallel/);
+  assert.equal("maxTurns" in (delegate.parameters.properties ?? {}), false, "delegate_executor does not expose maxTurns to coordinator");
 });
 
 test("executor codemode inherits settings.json defaultTools, honors explicit overrides, and preserves readonly isolation", async (t) => {

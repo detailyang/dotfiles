@@ -12,10 +12,12 @@ export interface Deadline {
 export function deadline(timeoutMs: number, parent?: AbortSignal): Deadline {
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`timed out after ${timeoutMs}ms`));
+    }, timeoutMs)
+    : undefined;
   const onAbort = () => controller.abort(parent?.reason);
   if (parent?.aborted) onAbort();
   else parent?.addEventListener("abort", onAbort, { once: true });
@@ -23,7 +25,7 @@ export function deadline(timeoutMs: number, parent?: AbortSignal): Deadline {
     signal: controller.signal,
     get timedOut() { return timedOut; },
     dispose() {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       parent?.removeEventListener("abort", onAbort);
     },
   };

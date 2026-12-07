@@ -18,7 +18,7 @@
  * `Enter` opens the live conversation overlay, `x` stops the selected active
  * agent, and `Esc` or `↑` above the first row returns to the prompt.
  */
-import type { ExtensionUIContext, ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { isActive, type ExecutorRecord, type ExecutorRegistry } from "../core/executor-registry.ts";
 import { activity, EXECUTOR_NAMES, rightAlign, statusIcon, type AgentNames, type Paint } from "./format.ts";
@@ -28,34 +28,56 @@ const LINGER_MS = 4_000;
 const ERROR_LINGER_TURNS = 2;
 const MAX_ROWS = 5;
 const MAX_TREE_TASKS = 8;
-const TICK_MS = 120;
+const TICK_MS = 200;
 
-const RUNNING_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
-const CHECKING_SPINNER = ["◐", "◓", "◑", "◒"] as const;
-
-/** 6 high-contrast colors on light/dark terminals, stably assigned per executor id. */
-export const EXECUTOR_COLORS: readonly ThemeColor[] = [
-  "mdLink",
-  "accent",
-  "mdHeading",
-  "success",
-  "syntaxKeyword",
-  "syntaxType",
+/** 10 high-contrast jewel-tone 24-bit RGB colors readable on both light and dark terminals. */
+export const EXECUTOR_RGB_PALETTE: readonly (readonly [number, number, number])[] = [
+  [37, 99, 235],   // #2563EB cobalt blue
+  [234, 88, 12],   // #EA580C orange
+  [124, 58, 237],  // #7C3AED violet
+  [5, 150, 105],   // #059669 emerald
+  [219, 39, 119],  // #DB2777 rose
+  [13, 148, 136],  // #0D9488 teal
+  [217, 119, 6],   // #D97706 amber
+  [79, 70, 229],   // #4F46E5 indigo
+  [225, 29, 72],   // #E11D48 crimson
+  [2, 132, 199],   // #0284C7 lake blue
 ];
 
-export function executorColor(record: Pick<ExecutorRecord, "id">): ThemeColor {
-  return EXECUTOR_COLORS[(Math.max(1, record.id) - 1) % EXECUTOR_COLORS.length]!;
+const assignedColors = new Map<number, number>();
+const MAX_ASSIGNED_COLORS = 128;
+
+export function executorRgb(id: number, activeIds: ReadonlySet<number>): readonly [number, number, number] {
+  const existing = assignedColors.get(id);
+  if (existing !== undefined) return EXECUTOR_RGB_PALETTE[existing]!;
+  if (assignedColors.size >= MAX_ASSIGNED_COLORS) {
+    for (const key of assignedColors.keys()) {
+      if (!activeIds.has(key)) assignedColors.delete(key);
+    }
+  }
+  const used = new Set<number>();
+  for (const activeId of activeIds) {
+    const idx = assignedColors.get(activeId);
+    if (idx !== undefined) used.add(idx);
+  }
+  const unused: number[] = [];
+  for (let i = 0; i < EXECUTOR_RGB_PALETTE.length; i++) {
+    if (!used.has(i)) unused.push(i);
+  }
+  const pool = unused.length > 0 ? unused : EXECUTOR_RGB_PALETTE.map((_, i) => i);
+  const chosen = pool[Math.floor(Math.random() * pool.length)]!;
+  assignedColors.set(id, chosen);
+  return EXECUTOR_RGB_PALETTE[chosen]!;
 }
 
-function liveIcon(record: ExecutorRecord, paint: Paint, now: number): string {
-  if (record.phase === "running") {
-    const frame = RUNNING_SPINNER[Math.floor(now / TICK_MS) % RUNNING_SPINNER.length]!;
-    return paint.fg(executorColor(record), frame);
-  }
-  if (record.phase === "checking") {
-    const frame = CHECKING_SPINNER[Math.floor(now / TICK_MS) % CHECKING_SPINNER.length]!;
-    return paint.fg(executorColor(record), frame);
-  }
+function paintRgb(text: string, rgb: readonly [number, number, number], paint: Paint): string {
+  if (paint.fg("mdLink", "x") === "x") return text;
+  return `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m${text}\x1b[39m`;
+}
+
+function liveIcon(record: ExecutorRecord, paint: Paint, activeIds: ReadonlySet<number>): string {
+  if (record.phase === "running") return paintRgb("●", executorRgb(record.id, activeIds), paint);
+  if (record.phase === "checking") return paintRgb("◐", executorRgb(record.id, activeIds), paint);
   return statusIcon(record, paint);
 }
 
@@ -217,18 +239,21 @@ function renderExecutorRows(
   if (entries.length === 0) return result;
   const showMiddle = width >= 54;
   const maxLeftCap = Math.max(18, Math.floor(width * 0.44));
+  const activeIds = new Set(entries.filter(({ record }) => isActive(record)).map(({ record }) => record.id));
   const prepared = entries.map(({ record, index, nested }) => {
     const selected = state.active && state.selected === index;
     const active = isActive(record);
     const isDim = !active && !selected && record.phase !== "failed";
     const labelText = isDim ? paint.fg("dim", record.label) : selected ? paint.bold(record.label) : record.label;
-    const icon = liveIcon(record, paint, now);
+    const icon = liveIcon(record, paint, activeIds);
     let left: string;
     if (nested) {
-      const chevronColor = active ? executorColor(record) : selected ? "accent" : "dim";
+      const chevron = active
+        ? paintRgb("›", executorRgb(record.id, activeIds), paint)
+        : paint.fg(selected ? "accent" : "dim", "›");
       const prefix = selected
-        ? `  ${paint.fg("accent", "┃")} ${paint.fg(chevronColor, "›")} ${icon} `
-        : `    ${paint.fg(chevronColor, "›")} ${icon} `;
+        ? `  ${paint.fg("accent", "┃")} ${chevron} ${icon} `
+        : `    ${chevron} ${icon} `;
       left = `${prefix}${labelText}${tagsOf(record, paint)}`;
     } else {
       const gutter = selected ? `${paint.fg("accent", "┃")} ` : "  ";

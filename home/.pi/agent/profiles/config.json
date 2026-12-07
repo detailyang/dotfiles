@@ -22,9 +22,7 @@
     },
     "executor": {
       "model": "magpie/group/deepseek",
-      "thinking": "xhigh",
-      "maxTurns": 300,
-      "timeoutMs": 3000000
+      "thinking": "xhigh"
     }
   },
   "verification": {
