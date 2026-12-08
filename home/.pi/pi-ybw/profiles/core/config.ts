@@ -52,7 +52,7 @@ export function defaultConfig(): ProfilesConfig {
     },
     orchestrator: {
       coordinator: { allowedTools: ["read", "grep", "find", "ls"], cacheWarm: true, cacheWarmTtlSec: 300 },
-      executor: { thinking: "medium", maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 0, maxParallel: 4, persistSession: true },
+      executor: { thinking: "medium", maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 900_000, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
   };

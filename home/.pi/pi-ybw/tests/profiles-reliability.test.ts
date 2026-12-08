@@ -275,6 +275,123 @@ test("runSessionExecutor aborts stalled executors via idleTimeoutMs and detects 
   assert.deepEqual(scoped.outOfScopeFiles, ["/w/src/other.ts"]);
 });
 
+test("runSessionExecutor resets idleTimeoutMs on tool_execution_update activity", async () => {
+  let aborted = false;
+  const streamingFactory: SessionFactory = {
+    async create() {
+      const listeners = new Set<(e: any) => void>();
+      const messages: any[] = [];
+      return {
+        messages,
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        async prompt() {
+          for (const l of listeners) l({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "train.py" } });
+          for (let i = 0; i < 6; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            if (aborted) return;
+            for (const l of listeners) {
+              l({ type: "tool_execution_update", toolCallId: "t1", toolName: "bash", args: { command: "train.py" }, partialResult: `epoch ${i}` });
+            }
+          }
+          for (const l of listeners) l({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: "done", isError: false });
+          const reply = msg([{ type: "text", text: "training finished" }]);
+          messages.push(reply);
+          for (const l of listeners) l({ type: "message_end", message: reply });
+          for (const l of listeners) l({ type: "turn_end", message: reply, toolResults: [] });
+        },
+        async steer() {},
+        async abort() { aborted = true; },
+        dispose() {},
+      } as ExecutorSession;
+    },
+  };
+  const run = await runSessionExecutor({
+    sessions: streamingFactory,
+    role: { model: model("cheap", false), thinking: "off", ref: "magpie/cheap" },
+    cwd: "/w",
+    systemPrompt: "s",
+    task: "long train",
+    maxTurns: 0,
+    timeoutMs: 0,
+    idleTimeoutMs: 40,
+  });
+  assert.equal(aborted, false);
+  assert.equal(run.status, "completed");
+  assert.equal(run.summary, "training finished");
+});
+
+test("runSessionExecutor steers at consecutive tool error threshold, resets on success, and aborts on next error", async () => {
+  const runSequence = async (sequence: Array<{ tool: string; isError: boolean }>, maxConsecutiveToolErrors = 2) => {
+    const steers: string[] = [];
+    let aborted = false;
+    const factory: SessionFactory = {
+      async create() {
+        const listeners = new Set<(e: any) => void>();
+        const messages: any[] = [];
+        return {
+          messages,
+          subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          async prompt() {
+            for (let i = 0; i < sequence.length; i += 1) {
+              if (aborted) break;
+              const step = sequence[i]!;
+              const id = `c${i}`;
+              for (const l of listeners) l({ type: "tool_execution_start", toolCallId: id, toolName: step.tool, args: {} });
+              for (const l of listeners) l({ type: "tool_execution_end", toolCallId: id, toolName: step.tool, result: step.isError ? "err" : "ok", isError: step.isError });
+            }
+            if (!aborted) {
+              const reply = msg([{ type: "text", text: "recovered" }]);
+              messages.push(reply);
+              for (const l of listeners) l({ type: "message_end", message: reply });
+              for (const l of listeners) l({ type: "turn_end", message: reply, toolResults: [] });
+            }
+          },
+          async steer(text) { steers.push(text); },
+          async abort() { aborted = true; },
+          dispose() {},
+        } as ExecutorSession;
+      },
+    };
+    const run = await runSessionExecutor({
+      sessions: factory,
+      role: { model: model("cheap", false), thinking: "off", ref: "magpie/cheap" },
+      cwd: "/w",
+      systemPrompt: "s",
+      task: "t",
+      maxTurns: 0,
+      timeoutMs: 0,
+      idleTimeoutMs: 0,
+      maxConsecutiveToolErrors,
+    });
+    return { run, steers, aborted };
+  };
+
+  // A success resets the counter so later errors do not trip the breaker.
+  const reset = await runSequence([
+    { tool: "bash", isError: true },
+    { tool: "bash", isError: true },
+    { tool: "read", isError: false },
+    { tool: "bash", isError: true },
+    { tool: "bash", isError: true },
+  ], 2);
+  assert.equal(reset.aborted, false);
+  assert.equal(reset.run.status, "completed");
+  assert.equal(reset.steers.length, 2);
+
+  // Hitting threshold steers once, and one more consecutive error aborts with the expected reason.
+  const breached = await runSequence([
+    { tool: "bash", isError: true },
+    { tool: "bash", isError: true },
+    { tool: "bash", isError: true },
+    { tool: "read", isError: false },
+  ], 2);
+  assert.equal(breached.aborted, true);
+  assert.equal(breached.steers.length, 1);
+  assert.match(breached.steers[0]!, /2 consecutive tool errors/);
+  assert.equal(breached.run.status, "failed");
+  assert.equal(breached.run.stopReason, "stopped after 3 consecutive tool errors (last: bash)");
+});
+
 test("TaskBoard tracks dependencies, auto-unblocks downstream tasks, and rehydrates from session branch", () => {
   const board = new TaskBoard();
   const t1 = board.create({ title: "Design API", files: ["src/api.ts"] });
@@ -356,9 +473,10 @@ test("pi-orchestrator supports readonly mode, verify:[], manage_executors task b
   await harness.command("profile", "reload");
   assert.match(harness.notices.at(-1)!, /Reloaded .*profiles\/config\.json/);
   assert.match(harness.notices.at(-1)!, /magpie\/strong/);
-  assert.match(harness.notices.at(-1)!, /unlimited turns, timeout unlimited \(idle unlimited\)/);
+  assert.match(harness.notices.at(-1)!, /unlimited turns, timeout unlimited \(idle 900s\)/);
   assert.match(harness.notices.at(-1)!, /3 in parallel/);
   assert.equal("maxTurns" in (delegate.parameters.properties ?? {}), false, "delegate_executor does not expose maxTurns to coordinator");
+  assert.equal("idleTimeoutMs" in (delegate.parameters.properties ?? {}), true, "delegate_executor exposes optional idleTimeoutMs override");
 });
 
 test("executor codemode inherits settings.json defaultTools, honors explicit overrides, and preserves readonly isolation", async (t) => {

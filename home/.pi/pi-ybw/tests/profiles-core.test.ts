@@ -67,7 +67,7 @@ test("config keeps valid fields, warns on invalid ones, and only takes argv arra
   assert.match(parseConfig({ budget: { maxDelegationsPerTurn: 4 } }).warnings.join("\n"), /budget is no longer used/);
   assert.equal(config.orchestrator.executor.maxTurns, 0, "executors have unlimited turns by default");
   assert.equal(config.orchestrator.executor.timeoutMs, 0, "executors have no default timeout");
-  assert.equal(config.orchestrator.executor.idleTimeoutMs, 0, "executors have no default idle timeout");
+  assert.equal(config.orchestrator.executor.idleTimeoutMs, 900_000, "executors have a 15-minute idle watchdog by default");
   const explicitZero = parseConfig({ orchestrator: { executor: { maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 0 } } });
   assert.deepEqual(explicitZero.warnings, []);
   assert.equal(explicitZero.config.orchestrator.executor.maxTurns, 0);

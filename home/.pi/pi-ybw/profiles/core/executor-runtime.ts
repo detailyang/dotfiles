@@ -116,6 +116,8 @@ export interface SessionExecutorRequest {
   timeoutMs?: number;
   /** Abort if the executor emits no events for this many ms (0 or undefined = disabled). */
   idleTimeoutMs?: number;
+  /** Consecutive tool errors before steering once, then aborting on the next error (default 5, 0 = disabled). */
+  maxConsecutiveToolErrors?: number;
   /** Optional declared file/directory write scope; writes outside it are flagged. */
   declaredFiles?: readonly string[];
   signal?: AbortSignal;
@@ -146,14 +148,21 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   const maxTurns = request.maxTurns && request.maxTurns > 0 ? request.maxTurns : 0;
   const timeoutMs = request.timeoutMs && request.timeoutMs > 0 ? request.timeoutMs : 0;
   const idleTimeoutMs = request.idleTimeoutMs && request.idleTimeoutMs > 0 ? request.idleTimeoutMs : 0;
+  const maxConsecutiveToolErrors = request.maxConsecutiveToolErrors === undefined
+    ? 5
+    : request.maxConsecutiveToolErrors > 0
+      ? Math.floor(request.maxConsecutiveToolErrors)
+      : 0;
   let shellUsed = false;
   let turns = 0;
   let toolCalls = 0;
+  let consecutiveToolErrors = 0;
   let last: string | undefined;
   let stopReason: string | undefined;
   let wrapped = false;
   let limitHit = false;
   let stalled = false;
+  let errorBreached = false;
 
   const limit = deadline(timeoutMs, request.signal);
   if (limit.signal.aborted) {
@@ -209,6 +218,7 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
 
   const progress = () => request.onProgress?.({ turns, toolCalls, last, touchedFiles: touched.size });
   const unsubscribe = session.subscribe((event) => {
+    // Reset idle watchdog on every session event (including tool_execution_update, message_update, etc.).
     armIdle();
     if (event.type === "message_end" && event.message.role === "assistant") {
       turns += 1;
@@ -223,8 +233,26 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
       progress();
     } else if (event.type === "tool_execution_end") {
       const call = calls.get(event.toolCallId);
+      const toolName = call?.name ?? event.toolName ?? "tool";
       if (call && WRITE_TOOLS.has(call.name) && !event.isError && call.path) touched.add(resolve(request.cwd, call.path.replace(/^@/, "")));
       calls.delete(event.toolCallId);
+      if (event.isError) {
+        consecutiveToolErrors += 1;
+        if (maxConsecutiveToolErrors > 0) {
+          if (consecutiveToolErrors === maxConsecutiveToolErrors) {
+            void session.steer(
+              `You have hit ${consecutiveToolErrors} consecutive tool errors (last: ${toolName}). ` +
+                "Stop retrying the failing approach immediately and report the exact blocker and raw error.",
+            );
+          } else if (consecutiveToolErrors >= maxConsecutiveToolErrors + 1 && !errorBreached) {
+            errorBreached = true;
+            stopReason = `stopped after ${consecutiveToolErrors} consecutive tool errors (last: ${toolName})`;
+            void session.abort();
+          }
+        }
+      } else {
+        consecutiveToolErrors = 0;
+      }
     } else if (event.type === "turn_end") {
       if (maxTurns > 0) {
         if (!wrapped && turns >= maxTurns) {
@@ -260,7 +288,8 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
     { stopReason?: string; errorMessage?: string } | undefined;
 
   let status: ExecutorStatus = "completed";
-  if (limitHit || stalled) status = "limit_reached";
+  if (errorBreached) status = "failed";
+  else if (limitHit || stalled) status = "limit_reached";
   else if (limit.timedOut) {
     status = "limit_reached";
     stopReason = `Reached the ${Math.round(timeoutMs / 1000)}s time limit.`;

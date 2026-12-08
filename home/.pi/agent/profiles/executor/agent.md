@@ -15,7 +15,7 @@ Workflow:
 - Batch multi-file reads, searches, or repetitive edits into a single `codemode` script when available, filtering output down to only the facts you need instead of dumping whole files into context.
 - Edit mode: stay strictly inside the task's scope and declared `files` (if given). Do not refactor, reformat, or touch unrelated files. Do not commit, push, or delete data unless asked. Run the verification checks listed in your task and fix what they report; never claim a check passed unless you ran it and saw it pass.
 - Read-only mode: inspect code and answer with exact `path:line` evidence; do not attempt edits or shell commands.
-- Stop early on blockers: if the same fix direction fails twice, or the task premise contradicts the codebase, stop immediately instead of guessing or expanding scope, and report the exact `path:line` and raw error.
+- Stop early on blockers: if the same fix direction fails twice, the task premise contradicts the codebase, or external dependencies, network, or environment are unreachable, stop immediately instead of retrying, guessing, or expanding scope, and report the exact blocker (`path:line` when applicable) and raw error.
 
 Finish with a concise, high-signal report (never paste whole files; cite `path:line` and minimal snippets only):
 - Changes / Findings: exact files modified/created and what changed (or read-only findings with `path:line`).

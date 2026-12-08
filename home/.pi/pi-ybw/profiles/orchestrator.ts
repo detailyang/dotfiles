@@ -496,6 +496,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     verify?: string[];
     mode?: "edit" | "readonly";
     files?: string[];
+    idleTimeoutMs?: number;
     taskId?: string;
   };
 
@@ -545,6 +546,9 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     const mode: "edit" | "readonly" = params.mode === "readonly" ? "readonly" : "edit";
     const declaredFiles = params.files?.map((f) => f.trim()).filter(Boolean);
     const maxTurns = executor.maxTurns;
+    const idleTimeoutMs = params.idleTimeoutMs !== undefined && Number.isFinite(params.idleTimeoutMs)
+      ? Math.max(0, Math.floor(params.idleTimeoutMs))
+      : executor.idleTimeoutMs;
     const signal = record.controller.signal;
     const commands = checkCommands(ctx);
     // Omitting `verify` runs all workspace checks in edit mode; explicit `verify: []` or readonly mode skips checks.
@@ -580,7 +584,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
           role, cwd: ctx.cwd, systemPrompt, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
-          maxTurns, timeoutMs: executor.timeoutMs, idleTimeoutMs: executor.idleTimeoutMs,
+          maxTurns, timeoutMs: executor.timeoutMs, idleTimeoutMs,
           declaredFiles: mode === "readonly" ? undefined : declaredFiles,
           tools: mode === "readonly" ? READONLY_TOOLS : undefined,
           codemode,
@@ -895,6 +899,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       })),
       verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor. Pass [] to skip checks." })),
       model: Type.Optional(Type.String({ description: "Optional model override (provider/modelId) for this executor." })),
+      idleTimeoutMs: Type.Optional(Type.Number({ description: "Optional idle watchdog override in ms for this executor (0 disables idle timeout for long silent commands)." })),
       taskId: Type.Optional(Type.String({ description: "Optional task board id (e.g. 'T1') to mark in_progress and completed/failed automatically." })),
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
       resume: Type.Optional(Type.String({
