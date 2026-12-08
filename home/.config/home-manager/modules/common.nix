@@ -43,6 +43,7 @@ in
     pkgs.scc
     pkgs.socat
     pkgs.starship
+    pkgs.timg
     pkgs.tmux
     pkgs.tokei
     pkgs.tree
