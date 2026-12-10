@@ -699,13 +699,19 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
     h.ctrl.dispose();
   }
 
-  // 2) Does NOT fire when hasActiveExecutors() is false.
+  // 2) Rescues silent drops within 30m idle even when hasActiveExecutors() is false, then stops at 30m.
   {
     let clock = 1_000;
     const h = makeWarmHarness({ active: () => false, maxActiveSec: () => 5_400, now: () => clock, delayMs: 20, bufferMs: 10 });
     await h.emit("context_with_system", { messages: sampleMessages });
     await sleep(60);
-    assert.equal(h.calls.length, 0, "fallback must not fire when no executors are active");
+    assert.ok(h.calls.length >= 1, "fallback must rescue silent drops within 30m idle even without active executors");
+
+    const countBeforeCap = h.calls.length;
+    clock = 1_000 + 30 * 60_000; // reached 30m idle cap without active executors
+    await sleep(60);
+    assert.equal(h.calls.length, countBeforeCap, "fallback must stop at 30m idle when no executors are active");
+    assert.equal(h.ctrl.snapshot().stopReason, "30m idle cap reached");
     h.ctrl.dispose();
   }
 

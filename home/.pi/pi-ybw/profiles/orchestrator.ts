@@ -12,7 +12,7 @@ import { Container, Text } from "@earendil-works/pi-tui";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { defaultAgentDir, resolveCheckCommands, resolveExecutorCodemode, type CheckCommand } from "./core/config.ts";
-import { installOrchestratorCacheWarm } from "./core/cache-warm.ts";
+import { ensureSharedCacheWarm } from "./core/cache-warm.ts";
 import { runSessionExecutor, type ExecutorRun, type SessionFactory } from "./core/executor-runtime.ts";
 import { piSessionFactory, savedConversation } from "./core/executor-session.ts";
 import {
@@ -180,6 +180,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       allowed = new Set(next.orchestrator.coordinator.allowedTools);
       gate.maxParallel = next.orchestrator.executor.maxParallel;
       commandsCache = undefined;
+      cacheWarm.sync();
       enforceLoadout();
     },
     describe: (ctx) => {
@@ -196,7 +197,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       ];
     },
   });
-  const cacheWarm = installOrchestratorCacheWarm(pi, {
+  const cacheWarm = ensureSharedCacheWarm(pi, {
     enabled: () => host.config.orchestrator.coordinator.cacheWarm,
     ttlSec: () => host.config.orchestrator.coordinator.cacheWarmTtlSec,
     maxActiveSec: () => host.config.orchestrator.coordinator.cacheWarmMaxActiveSec,

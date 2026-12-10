@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { AssistantUsageMetric, CacheSessionMetrics } from "./types.ts";
+import type { AssistantUsageMetric, CacheSessionMetrics, CacheWarmPing, CacheWarmSummary } from "./types.ts";
 import { formatInt, formatPercent, formatTotalsLine } from "./format-utils.ts";
 import { computeCumulativeSeries, type CumulativeSeries } from "./cumulative.ts";
 import { graphViewLabel, type GraphView } from "./view-state.ts";
@@ -211,6 +211,118 @@ function renderCumulativeTotal(
   return lines;
 }
 
+// ─── Cache Warm formatters ────────────────────────────────────────────────────
+
+function formatWarmDuration(seconds: number): string {
+  const sec = Math.max(0, Math.round(seconds));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) {
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return rem === 0 ? `${min}m` : `${min}m${rem}s`;
+  }
+  const hours = Math.floor(sec / 3600);
+  const remMin = Math.floor((sec % 3600) / 60);
+  const remSec = sec % 60;
+  if (remMin === 0 && remSec === 0) return `${hours}h`;
+  if (remSec === 0) return `${hours}h${remMin}m`;
+  return `${hours}h${remMin}m${remSec}s`;
+}
+
+function formatClockTime(ts: string | number): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "--:--:--";
+  return date.toTimeString().slice(0, 8);
+}
+
+function formatWarmStatusLine(theme: Theme, warm: CacheWarmSummary, nowMs: number): string {
+  const stateLabel = warm.enabled ? theme.fg("accent", "on") : theme.fg("warning", "off");
+  const configParts: string[] = [];
+  if (warm.enabled && warm.ttlSec !== undefined) {
+    configParts.push(`${formatWarmDuration(warm.ttlSec)} TTL`);
+    if (warm.refreshSec !== undefined) {
+      configParts.push(`~${formatWarmDuration(warm.refreshSec)} refresh`);
+    }
+    if (warm.maxActiveSec !== undefined && warm.maxActiveSec > 0) {
+      configParts.push(`cap ${formatWarmDuration(warm.maxActiveSec)}`);
+    }
+  }
+  const counts = `${formatInt(warm.hitCount)} hit${warm.hitCount === 1 ? "" : "s"}` +
+    (warm.missCount > 0 ? `, ${formatInt(warm.missCount)} miss` : "") +
+    (warm.errorCount > 0 ? `, ${formatInt(warm.errorCount)} err` : "");
+
+  const timing = warm.nextWarmAt !== undefined
+    ? `next in ${formatWarmDuration(Math.max(0, (warm.nextWarmAt - nowMs) / 1000))}`
+    : warm.stopReason
+      ? `stopped: ${warm.stopReason}`
+      : warm.lastWarmAt !== undefined
+        ? `last ${formatClockTime(warm.lastWarmAt)}`
+        : "waiting for turn";
+
+  const parts = [
+    `Cache Warm: ${stateLabel}${configParts.length > 0 ? ` (${configParts.join(", ")})` : ""}`,
+    counts,
+    timing,
+  ];
+  return parts.join(" • ");
+}
+
+function formatWarmPingLine(theme: Theme, ping: CacheWarmPing): string {
+  const time = theme.fg("dim", formatClockTime(ping.timestamp));
+  const source = ping.source.padEnd(8, " ");
+  const statusBadge =
+    ping.status === "hit"
+      ? theme.fg("accent", "hit ")
+      : ping.status === "miss"
+        ? theme.fg("warning", "miss")
+        : ping.status === "error"
+          ? theme.fg("error", "err ")
+          : theme.fg("dim", "stop");
+
+  const tokens =
+    ping.status === "error" || ping.status === "stopped"
+      ? theme.fg("dim", ping.note ?? ping.status)
+      : `read ${formatInt(ping.cacheRead).padStart(7, " ")}  write ${formatInt(ping.cacheWrite).padStart(6, " ")}`;
+
+  return `  ${time}  ${theme.fg("muted", source)}  ${statusBadge}  ${tokens}`;
+}
+
+function renderWarmCompactSummary(theme: Theme, warm: CacheWarmSummary, nowMs: number): string[] {
+  const lines: string[] = [formatWarmStatusLine(theme, warm, nowMs)];
+  const recent = warm.recentPings.slice(-5);
+  for (const ping of recent) {
+    lines.push(formatWarmPingLine(theme, ping));
+  }
+  return lines;
+}
+
+function renderWarmFullView(theme: Theme, warm: CacheWarmSummary, nowMs: number): string[] {
+  const lines: string[] = [];
+  lines.push(formatWarmStatusLine(theme, warm, nowMs));
+  lines.push(
+    [
+      `Hits: ${formatInt(warm.hitCount)}`,
+      `Misses: ${formatInt(warm.missCount)}`,
+      `Errors: ${formatInt(warm.errorCount)}`,
+      `Warm cost: $${warm.totalCost.toFixed(4)}`,
+      `Press w to toggle`,
+    ].join(" • "),
+  );
+  lines.push("");
+
+  if (warm.recentPings.length === 0) {
+    lines.push(theme.fg("dim", "No cache warm pings recorded yet in this session."));
+    return lines;
+  }
+
+  lines.push(theme.fg("accent", theme.bold(`Recent warm pings (${warm.recentPings.length})`)));
+  for (const ping of warm.recentPings) {
+    const costText = ping.cost > 0 ? theme.fg("dim", `  $${ping.cost.toFixed(4)}`) : "";
+    lines.push(`${formatWarmPingLine(theme, ping)}${costText}`);
+  }
+  return lines;
+}
+
 // ─── Public entry point ───────────────────────────────────────────────────────
 
 export function renderGraphBody(
@@ -218,6 +330,7 @@ export function renderGraphBody(
   metrics: CacheSessionMetrics,
   width: number,
   view: GraphView = "per-turn",
+  nowMs: number = Date.now(),
 ): string[] {
   const messages = metrics.allMessages;
   const lines: string[] = [];
@@ -234,11 +347,31 @@ export function renderGraphBody(
     case "cumulative-total":
       lines.push(theme.fg("dim", "Aggregate (cumulative) token volumes: input  ░ cacheWrite  ▒ cacheRead"));
       break;
+    case "warm":
+      lines.push(theme.fg("dim", "Prompt cache keep-alive status, schedule, and recent warm pings (w to toggle)"));
+      break;
   }
 
   lines.push("");
   lines.push(formatTotalsLine("Active branch", metrics.activeBranchTotals));
   lines.push(formatTotalsLine("Whole tree", metrics.treeTotals));
+  lines.push("");
+
+  const warmSummary: CacheWarmSummary = metrics.cacheWarm ?? {
+    enabled: false,
+    hitCount: 0,
+    missCount: 0,
+    errorCount: 0,
+    totalCost: 0,
+    recentPings: [],
+  };
+
+  if (view === "warm") {
+    lines.push(...renderWarmFullView(theme, warmSummary, nowMs));
+    return lines;
+  }
+
+  lines.push(...renderWarmCompactSummary(theme, warmSummary, nowMs));
   lines.push("");
 
   if (messages.length === 0) {

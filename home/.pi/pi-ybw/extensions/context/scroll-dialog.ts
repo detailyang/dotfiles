@@ -33,15 +33,22 @@ export interface ScrollDialogOptions {
 }
 
 export class ScrollDialog implements Component {
+  private readonly theme: Theme;
+  private readonly options: ScrollDialogOptions;
+  private readonly onClose: () => void;
   private scrollOffset = 0;
   private cachedWidth?: number;
   private cachedLines?: string[];
 
   constructor(
-    private readonly theme: Theme,
-    private readonly options: ScrollDialogOptions,
-    private readonly onClose: () => void,
-  ) {}
+    theme: Theme,
+    options: ScrollDialogOptions,
+    onClose: () => void,
+  ) {
+    this.theme = theme;
+    this.options = options;
+    this.onClose = onClose;
+  }
 
   handleInput(data: string): void {
     const pageSize = Math.max(1, (this.options.maxBodyRows ?? defaultDialogBodyRows()) - 2);

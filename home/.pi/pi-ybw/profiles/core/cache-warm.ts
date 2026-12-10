@@ -1,5 +1,5 @@
 /**
- * Orchestrator prompt-cache warming controller.
+ * Shared prompt-cache warming controller (used by `pi`, `pi-advisor`, and `pi-orchestrator`).
  *
  * Reuses Pi's native `CacheWarmer` during normal idle/streaming windows so
  * refresh requests replay the exact `{ model, context, options }` captured on
@@ -11,28 +11,38 @@
  * - Overrides `cache_warming_decision` to `{ action: "warm" }` while enabled
  *   (bypassing `cost === 0` and idle continuation thresholds) or `{ action: "stop" }`
  *   when disabled.
- * - While executors are actively running, extends prompt-cache warming past Pi's
- *   built-in 30m idle cap up to `maxActiveSec` (default 1h30m = 5400s) using a
- *   silent fallback watchdog that only fires after Pi's built-in warmer stops
- *   emitting `cache_warming_decision` (zero double-firing) and replays the exact
- *   `context_with_system` prefix with `getCacheWarmingRequestOptions`
- *   (`maxTokens: 1`, `disableContinuation: true`, `maxRetries: 0`).
+ * - Runs a resilient fallback watchdog that:
+ *   1. Within the 30m idle window (`< 1,800,000ms`), rescues silent drops or
+ *      14s `refreshDeadlineMissed` stops even when `!hasActiveExecutors()`.
+ *   2. Beyond 30m, continues warming only while `hasActiveExecutors()` is true,
+ *      up to `maxActiveSec` (default `5400s` = `1h30m`).
+ *   3. Preserves `tools` and `systemPrompt` in the replayed `TranscriptContext`.
+ *   4. Performs a fast single retry (`10_000ms`) if a fallback warm errors.
+ *   5. Tracks a 30-entry ring buffer of warm pings for `/context`.
  * - Exposes `/warm [on|off|status]` to toggle at any time during a session.
  */
 import {
   getCacheWarmingDelayMs,
   getCacheWarmingRequestOptions,
+  getCurrentTools,
   getPromptCacheTtlMs,
   isCacheWarmingReplayable,
   normalizeContext,
   type Context,
   type Model,
   type SimpleStreamOptions,
+  type SystemMessage,
+  type Tool,
 } from "@earendil-works/pi-ai";
 import { convertToLlm, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const DEFAULT_CACHE_WARM_TTL_SEC = 300;
 export const DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC = 5_400;
+export const BUILTIN_IDLE_CAP_MS = 30 * 60_000;
+export const DEFAULT_FALLBACK_RETRY_DELAY_MS = 10_000;
+export const MAX_WARM_HISTORY = 30;
+export const CACHE_WARM_CONTROLLER_SYMBOL = Symbol.for("pi.ybw.cacheWarmController");
+
 const MISSING = Symbol("missing-prompt-cache");
 
 export interface CacheWarmModel {
@@ -42,10 +52,34 @@ export interface CacheWarmModel {
   };
 }
 
+export type CacheWarmPingSource = "builtin" | "fallback" | "retry";
+export type CacheWarmPingStatus = "hit" | "miss" | "error" | "stopped";
+
+export interface CacheWarmPing {
+  timestamp: string;
+  source: CacheWarmPingSource;
+  status: CacheWarmPingStatus;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  note?: string;
+}
+
+export interface CacheWarmSnapshot {
+  enabled: boolean;
+  ttlSec: number;
+  refreshSec: number;
+  maxActiveSec: number;
+  nextWarmAt?: number;
+  lastWarmAt?: number;
+  stopReason?: string;
+  history: CacheWarmPing[];
+}
+
 export interface CacheWarmOptions {
   enabled: () => boolean;
   ttlSec: () => number;
-  /** Max elapsed time (seconds) to keep cache warm while executors are active; 0 disables fallback. Default 5400 (1h30m). */
+  /** Max elapsed time (seconds) to keep cache warm while executors are active; 0 disables >30m extension. Default 5400 (1h30m). */
   maxActiveSec?: () => number;
   /** Whether any executor is currently active (queued, running, or checking). */
   hasActiveExecutors?: () => boolean;
@@ -55,13 +89,18 @@ export interface CacheWarmOptions {
   fallbackDelayMs?: number;
   /** Optional override for grace buffer after Pi's built-in warmer stops (ms) in tests. */
   fallbackBufferMs?: number;
+  /** Optional override for fast retry delay after a fallback warm error (ms). */
+  fallbackRetryDelayMs?: number;
 }
 
 export interface CacheWarmController {
+  readonly runtimeKey: object;
   isEnabled(): boolean;
   ttlSec(): number;
   maxActiveSec(): number;
   describe(): string;
+  snapshot(): CacheWarmSnapshot;
+  configure(next: Partial<CacheWarmOptions>): void;
   sync(model?: CacheWarmModel): void;
   setEnabled(next: boolean, model?: CacheWarmModel): void;
   dispose(): void;
@@ -75,6 +114,31 @@ interface CapturedWarmRequest {
   options: SimpleStreamOptions;
   streamSimple: ExtensionContext["modelRegistry"]["streamSimple"];
   capturedAt: number;
+}
+
+export function getSharedCacheWarmController(): CacheWarmController | undefined {
+  return (globalThis as Record<symbol, CacheWarmController | undefined>)[CACHE_WARM_CONTROLLER_SYMBOL];
+}
+
+export function setSharedCacheWarmController(controller: CacheWarmController | undefined): void {
+  const g = globalThis as Record<symbol, CacheWarmController | undefined>;
+  if (controller) g[CACHE_WARM_CONTROLLER_SYMBOL] = controller;
+  else delete g[CACHE_WARM_CONTROLLER_SYMBOL];
+}
+
+export function ensureSharedCacheWarm(
+  pi: ExtensionAPI,
+  options: CacheWarmOptions,
+): CacheWarmController {
+  const runtimeKey: object = (pi as { events?: object }).events ?? pi;
+  const existing = getSharedCacheWarmController();
+  if (existing && existing.runtimeKey === runtimeKey) {
+    existing.configure(options);
+    return existing;
+  }
+  const controller = installOrchestratorCacheWarm(pi, options);
+  setSharedCacheWarmController(controller);
+  return controller;
 }
 
 /** Format seconds cleanly: `5400` -> `1h30m`, `3600` -> `1h`, `300` -> `5m`, `270` -> `4m30s`, `45` -> `45s`. */
@@ -134,25 +198,81 @@ export function restoreModelPromptCache(
   return true;
 }
 
+function resolveActiveTools(pi: ExtensionAPI): Tool[] {
+  if (typeof pi.getAllTools !== "function" || typeof pi.getActiveTools !== "function") return [];
+  try {
+    const active = new Set(pi.getActiveTools());
+    return pi
+      .getAllTools()
+      .filter((t) => active.has(t.name))
+      .map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters as Tool["parameters"],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function buildReplayContext(
+  eventMessages: Parameters<typeof convertToLlm>[0],
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+): Context {
+  const llmMessages = convertToLlm(eventMessages);
+  const existingTools = getCurrentTools(llmMessages);
+  if (existingTools.length > 0) {
+    return normalizeContext({ messages: llmMessages });
+  }
+  const activeTools = resolveActiveTools(pi);
+  if (llmMessages[0]?.role === "system") {
+    if (activeTools.length > 0) {
+      const head = { ...(llmMessages[0] as SystemMessage), toolsAdded: activeTools };
+      return normalizeContext({ messages: [head, ...llmMessages.slice(1)] });
+    }
+    return normalizeContext({ messages: llmMessages });
+  }
+  const systemPrompt = typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
+  return normalizeContext({
+    ...(systemPrompt ? { systemPrompt } : {}),
+    messages: llmMessages,
+    ...(activeTools.length > 0 ? { tools: activeTools } : {}),
+  });
+}
+
 export function installOrchestratorCacheWarm(
   pi: ExtensionAPI,
-  options: CacheWarmOptions,
+  initialOptions: CacheWarmOptions,
 ): CacheWarmController {
+  let opts: CacheWarmOptions = { ...initialOptions };
   let override: boolean | undefined;
   let disposed = false;
   let captured: CapturedWarmRequest | undefined;
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let nextWarmAt: number | undefined;
+  let lastWarmAt: number | undefined;
+  let stopReason: string | undefined;
   let inFlightController: AbortController | undefined;
   const originals: PromptCacheOriginals = new WeakMap();
   const patched = new Set<CacheWarmModel>();
+  const history: CacheWarmPing[] = [];
 
-  const now = (): number => (options.now ? options.now() : Date.now());
-  const isEnabled = (): boolean => override ?? options.enabled();
-  const ttlSec = (): number => options.ttlSec() || DEFAULT_CACHE_WARM_TTL_SEC;
+  const now = (): number => (opts.now ? opts.now() : Date.now());
+  const isEnabled = (): boolean => override ?? opts.enabled();
+  const ttlSec = (): number => opts.ttlSec() || DEFAULT_CACHE_WARM_TTL_SEC;
   const maxActiveSec = (): number => {
-    if (!options.maxActiveSec) return DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC;
-    const raw = options.maxActiveSec();
+    if (!opts.maxActiveSec) return DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC;
+    const raw = opts.maxActiveSec();
     return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC;
+  };
+  const retryDelayMs = (): number => opts.fallbackRetryDelayMs ?? DEFAULT_FALLBACK_RETRY_DELAY_MS;
+
+  const pushHistory = (ping: CacheWarmPing): void => {
+    history.push(ping);
+    if (history.length > MAX_WARM_HISTORY) {
+      history.splice(0, history.length - MAX_WARM_HISTORY);
+    }
   };
 
   const describe = (): string => {
@@ -163,76 +283,186 @@ export function installOrchestratorCacheWarm(
     return `on (${formatTtl(ttl)} TTL, ~${formatTtl(refreshDelaySec(ttl))} refresh${capText})`;
   };
 
+  const snapshot = (): CacheWarmSnapshot => {
+    const ttl = ttlSec();
+    return {
+      enabled: isEnabled(),
+      ttlSec: ttl,
+      refreshSec: refreshDelaySec(ttl),
+      maxActiveSec: maxActiveSec(),
+      ...(nextWarmAt !== undefined ? { nextWarmAt } : {}),
+      ...(lastWarmAt !== undefined ? { lastWarmAt } : {}),
+      ...(stopReason ? { stopReason } : {}),
+      history: history.slice(),
+    };
+  };
+
+  const allowedWindowMs = (): number => {
+    const hasActive = opts.hasActiveExecutors ? opts.hasActiveExecutors() : false;
+    if (!hasActive) return BUILTIN_IDLE_CAP_MS;
+    const capMs = maxActiveSec() * 1000;
+    return capMs > 0 ? Math.max(BUILTIN_IDLE_CAP_MS, capMs) : BUILTIN_IDLE_CAP_MS;
+  };
+
+  const canWarmAt = (req: CapturedWarmRequest, atMs: number): boolean => {
+    const elapsed = atMs - req.capturedAt;
+    if (elapsed < BUILTIN_IDLE_CAP_MS) return true;
+    if (!opts.hasActiveExecutors || !opts.hasActiveExecutors()) return false;
+    const capMs = maxActiveSec() * 1000;
+    return capMs > 0 && elapsed < capMs;
+  };
+
   const cancelFallback = (): void => {
     if (fallbackTimer !== undefined) {
       clearTimeout(fallbackTimer);
       fallbackTimer = undefined;
     }
+    nextWarmAt = undefined;
     if (inFlightController) {
       inFlightController.abort();
       inFlightController = undefined;
     }
   };
 
-  const scheduleFallback = (withBuffer: boolean): void => {
+  const scheduleFallback = (withBuffer: boolean, customWaitMs?: number, isRetry = false): void => {
     if (fallbackTimer !== undefined) {
       clearTimeout(fallbackTimer);
       fallbackTimer = undefined;
     }
+    nextWarmAt = undefined;
     if (disposed || !isEnabled() || !captured) return;
-    const capMs = maxActiveSec() * 1000;
-    if (capMs <= 0) return;
 
-    const remainingMs = captured.capturedAt + capMs - now();
-    if (remainingMs <= 0) return;
+    const currentNow = now();
+    const windowMs = allowedWindowMs();
+    const remainingMs = captured.capturedAt + windowMs - currentNow;
+    if (remainingMs <= 0) {
+      stopReason = opts.hasActiveExecutors?.() ? "active cap reached" : "30m idle cap reached";
+      return;
+    }
 
-    const ttlMs = getPromptCacheTtlMs(captured.model, captured.options) ?? ttlSec() * 1000;
-    const delayMs = options.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlMs);
-    if (!delayMs || delayMs <= 0) return;
+    let waitMs: number;
+    if (customWaitMs !== undefined) {
+      waitMs = Math.max(1, customWaitMs);
+    } else {
+      const ttlMs = getPromptCacheTtlMs(captured.model, captured.options) ?? ttlSec() * 1000;
+      const delayMs = opts.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlMs);
+      if (!delayMs || delayMs <= 0) return;
+      const defaultBufferMs = Math.max(2_000, Math.min(10_000, Math.floor(Math.max(0, ttlMs - delayMs) / 3)));
+      const bufferMs = opts.fallbackBufferMs ?? defaultBufferMs;
+      waitMs = withBuffer ? delayMs + bufferMs : delayMs;
+    }
 
-    const defaultBufferMs = Math.max(2_000, Math.min(10_000, Math.floor(Math.max(0, ttlMs - delayMs) / 3)));
-    const bufferMs = options.fallbackBufferMs ?? defaultBufferMs;
-    const waitMs = withBuffer ? delayMs + bufferMs : delayMs;
-    if (waitMs >= remainingMs) return;
+    if (waitMs >= remainingMs) {
+      stopReason = opts.hasActiveExecutors?.() ? "active cap reached" : "30m idle cap reached";
+      return;
+    }
 
+    stopReason = undefined;
+    nextWarmAt = currentNow + waitMs;
     fallbackTimer = setTimeout(() => {
       fallbackTimer = undefined;
-      void runFallbackWarm();
+      nextWarmAt = undefined;
+      void runFallbackWarm(isRetry);
     }, waitMs);
     fallbackTimer.unref?.();
   };
 
-  const runFallbackWarm = async (): Promise<void> => {
+  const runFallbackWarm = async (isRetry = false): Promise<void> => {
     const req = captured;
     if (disposed || !isEnabled() || !req) return;
-    if (options.hasActiveExecutors && !options.hasActiveExecutors()) return;
-    const capMs = maxActiveSec() * 1000;
-    if (capMs <= 0 || now() - req.capturedAt >= capMs) return;
-    if (!isCacheWarmingReplayable(req.model, req.options)) return;
+    if (!canWarmAt(req, now())) {
+      stopReason = opts.hasActiveExecutors?.() ? "active cap reached" : "30m idle cap reached";
+      return;
+    }
+    if (!isCacheWarmingReplayable(req.model, req.options)) {
+      stopReason = "request not replayable";
+      return;
+    }
     if (inFlightController) return;
 
     const controller = new AbortController();
     inFlightController = controller;
+    const source: CacheWarmPingSource = isRetry ? "retry" : "fallback";
+    let errored = false;
     try {
       const stream = req.streamSimple(
         req.model,
         req.context,
         getCacheWarmingRequestOptions(req.options, controller.signal),
       );
-      await stream.result();
-    } catch {
-      // Best-effort silent keep-alive; ignore abort and transient errors.
+      const message = await stream.result();
+      if (controller.signal.aborted || disposed) return;
+
+      if (message && (message.stopReason === "error" || message.stopReason === "aborted")) {
+        if (message.stopReason === "error") {
+          errored = true;
+          pushHistory({
+            timestamp: new Date(now()).toISOString(),
+            source,
+            status: "error",
+            cacheRead: message.usage?.cacheRead ?? 0,
+            cacheWrite: message.usage?.cacheWrite ?? 0,
+            cost: message.usage?.cost?.total ?? 0,
+            note: message.errorMessage ?? "fallback error",
+          });
+        }
+      } else {
+        const usage = message?.usage;
+        const cacheRead = usage?.cacheRead ?? 0;
+        const cacheWrite = usage?.cacheWrite ?? 0;
+        const cost = usage?.cost?.total ?? 0;
+        const status: CacheWarmPingStatus = cacheWrite > 0 && cacheRead === 0 ? "miss" : "hit";
+        const note = isRetry ? "fallback retry" : "fallback";
+        lastWarmAt = now();
+        pushHistory({
+          timestamp: new Date(lastWarmAt).toISOString(),
+          source,
+          status,
+          cacheRead,
+          cacheWrite,
+          cost,
+          note,
+        });
+        const maybeAppendUsage = (pi as ExtensionAPI & { appendUsage?: (entry: unknown) => void }).appendUsage;
+        if (usage && typeof maybeAppendUsage === "function") {
+          try {
+            maybeAppendUsage({
+              kind: "cache_warm",
+              provider: message.provider ?? req.model.provider,
+              model: (message as { responseModel?: string }).responseModel ?? message.model ?? req.model.id,
+              usage,
+              note,
+            });
+          } catch {
+            // Ignore if session is not writable.
+          }
+        }
+      }
+    } catch (err) {
+      if (!controller.signal.aborted && !disposed) {
+        errored = true;
+        pushHistory({
+          timestamp: new Date(now()).toISOString(),
+          source,
+          status: "error",
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: 0,
+          note: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       if (inFlightController === controller) inFlightController = undefined;
     }
 
-    if (
-      !disposed &&
-      isEnabled() &&
-      captured === req &&
-      !controller.signal.aborted &&
-      (!options.hasActiveExecutors || options.hasActiveExecutors())
-    ) {
+    if (disposed || !isEnabled() || captured !== req || controller.signal.aborted) return;
+    if (!canWarmAt(req, now())) {
+      stopReason = opts.hasActiveExecutors?.() ? "active cap reached" : "30m idle cap reached";
+      return;
+    }
+    if (errored && !isRetry) {
+      scheduleFallback(false, retryDelayMs(), true);
+    } else {
       scheduleFallback(false);
     }
   };
@@ -247,8 +477,10 @@ export function installOrchestratorCacheWarm(
     if (!isEnabled()) {
       cancelFallback();
       restoreAll(model);
+      stopReason = "disabled";
       return;
     }
+    if (stopReason === "disabled") stopReason = undefined;
     if (model && ensureModelPromptCache(model, ttlSec(), originals)) {
       patched.add(model);
     }
@@ -257,9 +489,23 @@ export function installOrchestratorCacheWarm(
   const setEnabled = (next: boolean, model?: CacheWarmModel): void => {
     override = next;
     sync(model);
-    if (next && captured && !fallbackTimer && !inFlightController) {
+    if (!next) {
+      pushHistory({
+        timestamp: new Date(now()).toISOString(),
+        source: "fallback",
+        status: "stopped",
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: 0,
+        note: "disabled by user",
+      });
+    } else if (captured && !fallbackTimer && !inFlightController) {
       scheduleFallback(true);
     }
+  };
+
+  const configure = (next: Partial<CacheWarmOptions>): void => {
+    opts = { ...opts, ...next };
   };
 
   const dispose = (): void => {
@@ -267,6 +513,9 @@ export function installOrchestratorCacheWarm(
     cancelFallback();
     captured = undefined;
     restoreAll();
+    if (getSharedCacheWarmController() === controller) {
+      setSharedCacheWarmController(undefined);
+    }
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -293,8 +542,7 @@ export function installOrchestratorCacheWarm(
       return;
     }
     sync(model as CacheWarmModel | undefined);
-    const llmMessages = convertToLlm(event.messages);
-    const context = normalizeContext({ messages: llmMessages });
+    const context = buildReplayContext(event.messages, pi, ctx);
     const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off";
     const reasoning = thinkingLevel !== "off" ? thinkingLevel : undefined;
     const sessionId = ctx.sessionManager?.getSessionId?.();
@@ -317,10 +565,12 @@ export function installOrchestratorCacheWarm(
   pi.on("cache_warming_decision", () => {
     if (isEnabled()) {
       // Pi's built-in CacheWarmer is active: push back our fallback watchdog so we never double-fire.
+      lastWarmAt = now();
       scheduleFallback(true);
       return { action: "warm" };
     }
     cancelFallback();
+    stopReason = "disabled";
     return { action: "stop" };
   });
   pi.on("session_shutdown", () => {
@@ -328,7 +578,7 @@ export function installOrchestratorCacheWarm(
   });
 
   pi.registerCommand("warm", {
-    description: "Toggle or inspect orchestrator prompt cache warming (/warm [on|off|status])",
+    description: "Toggle or inspect prompt cache warming (/warm [on|off|status])",
     handler: async (args, ctx) => {
       const sub = args.trim().toLowerCase();
       const model = ctx.model as CacheWarmModel | undefined;
@@ -355,5 +605,19 @@ export function installOrchestratorCacheWarm(
     },
   });
 
-  return { isEnabled, ttlSec, maxActiveSec, describe, sync, setEnabled, dispose };
+  const runtimeKey: object = (pi as { events?: object }).events ?? pi;
+
+  const controller: CacheWarmController = {
+    runtimeKey,
+    isEnabled,
+    ttlSec,
+    maxActiveSec,
+    describe,
+    snapshot,
+    configure,
+    sync,
+    setEnabled,
+    dispose,
+  };
+  return controller;
 }

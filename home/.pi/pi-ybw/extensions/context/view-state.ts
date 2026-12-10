@@ -1,10 +1,11 @@
-export type GraphView = "per-turn" | "cumulative-percent" | "cumulative-total";
+export type GraphView = "per-turn" | "cumulative-percent" | "cumulative-total" | "warm";
 
-export const GRAPH_VIEWS: GraphView[] = ["per-turn", "cumulative-percent", "cumulative-total"];
+export const GRAPH_VIEWS: GraphView[] = ["per-turn", "cumulative-percent", "cumulative-total", "warm"];
 
 export type GraphViewKeyAction =
   | { type: "view"; view: GraphView }
   | { type: "refresh"; view: GraphView }
+  | { type: "toggle-warm"; view: GraphView }
   | { type: "none"; view: GraphView };
 
 export function graphViewLabel(view: GraphView): string {
@@ -15,6 +16,8 @@ export function graphViewLabel(view: GraphView): string {
       return "Cumulative (aggregate) %";
     case "cumulative-total":
       return "Cumulative (aggregate) total";
+    case "warm":
+      return "Cache Warm";
   }
 }
 
@@ -29,6 +32,10 @@ export function applyGraphViewKey(currentView: GraphView, data: string): GraphVi
     return { type: "refresh", view: currentView };
   }
 
+  if (data === "w") {
+    return { type: "toggle-warm", view: currentView };
+  }
+
   if (data === "1") {
     return { type: "view", view: "per-turn" };
   }
@@ -39,6 +46,10 @@ export function applyGraphViewKey(currentView: GraphView, data: string): GraphVi
 
   if (data === "3") {
     return { type: "view", view: "cumulative-total" };
+  }
+
+  if (data === "4") {
+    return { type: "view", view: "warm" };
   }
 
   if (data === "v") {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getSharedCacheWarmController, type CacheWarmModel } from "../../profiles/core/cache-warm.ts";
 import { renderGraphBody } from "./graph-view.ts";
 import { ScrollDialog } from "./scroll-dialog.ts";
 import { collectCacheSessionMetrics } from "./session-data.ts";
@@ -13,7 +14,10 @@ export default function contextExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      let metrics = collectCacheSessionMetrics(ctx.sessionManager);
+      const refreshMetrics = () =>
+        collectCacheSessionMetrics(ctx.sessionManager, getSharedCacheWarmController()?.snapshot());
+
+      let metrics = refreshMetrics();
       let currentView: GraphView = "per-turn";
 
       await ctx.ui.custom<void>(
@@ -23,7 +27,7 @@ export default function contextExtension(pi: ExtensionAPI): void {
             {
               title: "Context Cache Graph",
               getTitle: () => `Context Cache Graph — ${graphViewLabel(currentView)}`,
-              helpText: "1/2/3 view • r refresh • v cycle • ↑/↓ scroll • PgUp/PgDn • q/Esc close",
+              helpText: "1/2/3/4 view • w toggle warm • r refresh • v cycle • ↑/↓ scroll • PgUp/PgDn • q/Esc close",
               renderBody: (innerWidth) => renderGraphBody(theme, metrics, innerWidth, currentView),
               onKey: (data) => {
                 const action = applyGraphViewKey(currentView, data);
@@ -32,7 +36,13 @@ export default function contextExtension(pi: ExtensionAPI): void {
                 }
 
                 if (action.type === "refresh") {
-                  metrics = collectCacheSessionMetrics(ctx.sessionManager);
+                  metrics = refreshMetrics();
+                } else if (action.type === "toggle-warm") {
+                  const ctrl = getSharedCacheWarmController();
+                  if (ctrl) {
+                    ctrl.setEnabled(!ctrl.isEnabled(), ctx.model as CacheWarmModel | undefined);
+                    metrics = refreshMetrics();
+                  }
                 }
 
                 currentView = action.view;
