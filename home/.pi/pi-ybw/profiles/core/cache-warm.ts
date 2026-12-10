@@ -198,13 +198,13 @@ export function restoreModelPromptCache(
   return true;
 }
 
-function resolveActiveTools(pi: ExtensionAPI): Tool[] {
+function resolveActiveTools(pi: ExtensionAPI, hiddenDeclarations: ReadonlySet<string>): Tool[] {
   if (typeof pi.getAllTools !== "function" || typeof pi.getActiveTools !== "function") return [];
   try {
     const active = new Set(pi.getActiveTools());
     return pi
       .getAllTools()
-      .filter((t) => active.has(t.name))
+      .filter((t) => active.has(t.name) && !hiddenDeclarations.has(t.name))
       .map((t) => ({
         name: t.name,
         description: t.description,
@@ -215,17 +215,81 @@ function resolveActiveTools(pi: ExtensionAPI): Tool[] {
   }
 }
 
+function resolveHiddenDeclarations(
+  pi: ExtensionAPI,
+  capturedHiddenTools: ReadonlySet<string> | undefined,
+): Set<string> {
+  if (capturedHiddenTools && capturedHiddenTools.size > 0) {
+    return new Set(capturedHiddenTools);
+  }
+  const hidden = new Set<string>();
+  try {
+    const settings = typeof pi.getSettings === "function" ? (pi.getSettings() as { codemode?: { mode?: string } } | undefined) : undefined;
+    if (
+      settings?.codemode?.mode === "only" &&
+      typeof pi.getActiveTools === "function" &&
+      typeof pi.getAllTools === "function" &&
+      pi.getActiveTools().includes("codemode")
+    ) {
+      for (const tool of pi.getAllTools()) {
+        if ((tool as { exposure?: string }).exposure === "direct") {
+          hidden.add(tool.name);
+        }
+      }
+    }
+  } catch {
+    // Ignore if tool metadata is unavailable.
+  }
+  return hidden;
+}
+
+function stripHiddenToolDeclarations<T extends { role?: string; toolsAdded?: Array<{ name: string }>; toolsRemoved?: Array<{ name: string }> }>(
+  messages: T[],
+  hidden: ReadonlySet<string>,
+): T[] {
+  if (hidden.size === 0) return messages;
+  return messages.map((message) => {
+    if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) {
+      return message;
+    }
+    const { toolsAdded, toolsRemoved, ...rest } = message;
+    const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+    const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+    return {
+      ...rest,
+      ...(added.length > 0 ? { toolsAdded: added } : {}),
+      ...(removed.length > 0 ? { toolsRemoved: removed } : {}),
+    } as T;
+  });
+}
+
 function buildReplayContext(
   eventMessages: Parameters<typeof convertToLlm>[0],
   pi: ExtensionAPI,
   ctx: ExtensionContext,
+  hiddenDeclarations: ReadonlySet<string>,
+  forcedSystemPrompt?: string,
 ): Context {
-  const llmMessages = convertToLlm(eventMessages);
+  let projected = stripHiddenToolDeclarations(eventMessages, hiddenDeclarations);
+  if (forcedSystemPrompt !== undefined) {
+    const firstSystem = projected.find((m) => (m as { role?: string }).role === "system") as
+      | (SystemMessage & { toolsAdded?: Tool[] })
+      | undefined;
+    const currentTools = getCurrentTools(convertToLlm(projected));
+    const head: SystemMessage = {
+      role: "system",
+      content: forcedSystemPrompt,
+      ...(currentTools.length > 0 ? { toolsAdded: currentTools } : {}),
+      timestamp: firstSystem?.timestamp ?? Date.now(),
+    };
+    projected = [head as (typeof projected)[number], ...projected.filter((m) => (m as { role?: string }).role !== "system")];
+  }
+  const llmMessages = convertToLlm(projected);
   const existingTools = getCurrentTools(llmMessages);
   if (existingTools.length > 0) {
     return normalizeContext({ messages: llmMessages });
   }
-  const activeTools = resolveActiveTools(pi);
+  const activeTools = resolveActiveTools(pi, hiddenDeclarations);
   if (llmMessages[0]?.role === "system") {
     if (activeTools.length > 0) {
       const head = { ...(llmMessages[0] as SystemMessage), toolsAdded: activeTools };
@@ -252,8 +316,11 @@ export function installOrchestratorCacheWarm(
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let nextWarmAt: number | undefined;
   let lastWarmAt: number | undefined;
+  let lastFallbackWarmAt: number | undefined;
   let stopReason: string | undefined;
   let inFlightController: AbortController | undefined;
+  let capturedHiddenTools: Set<string> | undefined;
+  let capturedForcedSystemPrompt: string | undefined;
   const originals: PromptCacheOriginals = new WeakMap();
   const patched = new Set<CacheWarmModel>();
   const history: CacheWarmPing[] = [];
@@ -347,7 +414,11 @@ export function installOrchestratorCacheWarm(
       const ttlMs = getPromptCacheTtlMs(captured.model, captured.options) ?? ttlSec() * 1000;
       const delayMs = opts.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlMs);
       if (!delayMs || delayMs <= 0) return;
-      const defaultBufferMs = Math.max(2_000, Math.min(10_000, Math.floor(Math.max(0, ttlMs - delayMs) / 3)));
+      const marginMs = Math.max(0, ttlMs - delayMs);
+      const defaultBufferMs = Math.min(
+        Math.max(15_000, Math.floor(marginMs * 0.55)),
+        Math.max(2_000, marginMs - 8_000),
+      );
       const bufferMs = opts.fallbackBufferMs ?? defaultBufferMs;
       waitMs = withBuffer ? delayMs + bufferMs : delayMs;
     }
@@ -414,6 +485,7 @@ export function installOrchestratorCacheWarm(
         const status: CacheWarmPingStatus = cacheWrite > 0 && cacheRead === 0 ? "miss" : "hit";
         const note = isRetry ? "fallback retry" : "fallback";
         lastWarmAt = now();
+        lastFallbackWarmAt = lastWarmAt;
         pushHistory({
           timestamp: new Date(lastWarmAt).toISOString(),
           source,
@@ -528,13 +600,18 @@ export function installOrchestratorCacheWarm(
       captured = undefined;
     }
   });
-  pi.on("before_agent_start", (_event, ctx) => {
+  pi.on("before_agent_start", (event, ctx) => {
     sync(ctx.model as CacheWarmModel | undefined);
+    const sysOpts = (event as { systemPromptOptions?: { hiddenTools?: string[]; forceSystemPrompt?: string } })?.systemPromptOptions;
+    capturedHiddenTools = sysOpts?.hiddenTools ? new Set(sysOpts.hiddenTools) : undefined;
+    capturedForcedSystemPrompt = sysOpts?.forceSystemPrompt;
   });
   pi.on("agent_start", () => {
+    lastFallbackWarmAt = undefined;
     cancelFallback();
   });
   pi.on("context_with_system", (event, ctx) => {
+    lastFallbackWarmAt = undefined;
     cancelFallback();
     const model = ctx.model;
     if (!model || !ctx.modelRegistry || typeof ctx.modelRegistry.streamSimple !== "function") {
@@ -542,7 +619,8 @@ export function installOrchestratorCacheWarm(
       return;
     }
     sync(model as CacheWarmModel | undefined);
-    const context = buildReplayContext(event.messages, pi, ctx);
+    const hiddenDeclarations = resolveHiddenDeclarations(pi, capturedHiddenTools);
+    const context = buildReplayContext(event.messages, pi, ctx, hiddenDeclarations, capturedForcedSystemPrompt);
     const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off";
     const reasoning = thinkingLevel !== "off" ? thinkingLevel : undefined;
     const sessionId = ctx.sessionManager?.getSessionId?.();
@@ -560,11 +638,20 @@ export function installOrchestratorCacheWarm(
       streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
       capturedAt: now(),
     };
+  });
+  pi.on("agent_end", () => {
+    if (!isEnabled() || !captured) return;
+    captured.capturedAt = now();
     scheduleFallback(true);
   });
   pi.on("cache_warming_decision", () => {
     if (isEnabled()) {
-      // Pi's built-in CacheWarmer is active: push back our fallback watchdog so we never double-fire.
+      // If a fallback warm just completed moments ago, let fallback own the schedule instead of double-firing.
+      if (lastFallbackWarmAt !== undefined && now() - lastFallbackWarmAt < 5_000) {
+        return { action: "stop" };
+      }
+      // Pi's built-in CacheWarmer is active: abort any in-flight fallback and push back our watchdog.
+      cancelFallback();
       lastWarmAt = now();
       scheduleFallback(true);
       return { action: "warm" };

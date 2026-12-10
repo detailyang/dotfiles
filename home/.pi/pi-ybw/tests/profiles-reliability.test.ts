@@ -675,6 +675,7 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
     let clock = 1_000;
     const h = makeWarmHarness({ active: () => true, maxActiveSec: () => 5_400, now: () => clock, delayMs: 30, bufferMs: 20 });
     await h.emit("context_with_system", { messages: sampleMessages });
+    await h.emit("agent_end", { messages: sampleMessages });
     for (let i = 0; i < 4; i++) {
       await sleep(25);
       clock += 270_000;
@@ -704,6 +705,7 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
     let clock = 1_000;
     const h = makeWarmHarness({ active: () => false, maxActiveSec: () => 5_400, now: () => clock, delayMs: 20, bufferMs: 10 });
     await h.emit("context_with_system", { messages: sampleMessages });
+    await h.emit("agent_end", { messages: sampleMessages });
     await sleep(60);
     assert.ok(h.calls.length >= 1, "fallback must rescue silent drops within 30m idle even without active executors");
 
@@ -720,6 +722,7 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
     let clock = 1_000;
     const h = makeWarmHarness({ active: () => true, maxActiveSec: () => 5_400, now: () => clock, delayMs: 20, bufferMs: 10 });
     await h.emit("context_with_system", { messages: sampleMessages });
+    await h.emit("agent_end", { messages: sampleMessages });
     clock = 1_000 + 5_400_000; // reached 1h30m cap
     await sleep(55);
     assert.equal(h.calls.length, 0, "fallback must stop once maxActiveSec is reached");
@@ -744,6 +747,7 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
       }),
     });
     await h.emit("context_with_system", { messages: sampleMessages });
+    await h.emit("agent_end", { messages: sampleMessages });
     await sleep(35);
     assert.equal(h.calls.length, 1, `expected in-flight fallback call before ${trigger}`);
     assert.equal(capturedSignal?.aborted, false);
@@ -757,5 +761,130 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
     await sleep(45);
     assert.equal(h.calls.length, 1, `${trigger} must not schedule further fallback warms`);
     h.ctrl.dispose();
+  }
+});
+
+test("cache warm fallback does not arm during slow LLM turns, waits past builtin grace window, and strips hidden declarations to match run.context", async () => {
+  const { installOrchestratorCacheWarm } = await import("../profiles/core/cache-warm.ts");
+  const { getCurrentTools } = await import("@earendil-works/pi-ai");
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  // 1) Slow LLM turn after context_with_system does not arm fallback until agent_end,
+  //    and defaultBufferMs for 280s TTL waits past Pi's 14s refreshDeadlineMissed grace window (~267.4s).
+  {
+    let clock = 10_000;
+    const calls: Array<{ context: any }> = [];
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+    const pi: any = {
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+    };
+    const ctx: any = {
+      model: m,
+      sessionManager: { getSessionId: () => "sess-slow-turn" },
+      modelRegistry: {
+        streamSimple(_m: any, context: any) {
+          calls.push({ context });
+          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 100, cacheWrite: 0, cost: { total: 0 } } }) };
+        },
+      },
+    };
+    const ctrl = installOrchestratorCacheWarm(pi, {
+      enabled: () => true,
+      ttlSec: () => 280,
+      now: () => clock,
+    });
+    const emit = async (event: string, payload: any = {}) => {
+      const results: any[] = [];
+      for (const fn of handlers.get(event) ?? []) results.push(await fn(payload, ctx));
+      return results;
+    };
+
+    await emit("context_with_system", {
+      messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+    });
+    assert.equal(ctrl.snapshot().nextWarmAt, undefined, "fallback must NOT be armed before agent_end");
+    await sleep(25);
+    assert.equal(calls.length, 0, "fallback must not fire while LLM turn is still running");
+
+    clock += 16_000; // 16s LLM turn finishes
+    await emit("agent_end", { messages: [] });
+    const nextWarmAt = ctrl.snapshot().nextWarmAt;
+    assert.ok(nextWarmAt !== undefined, "fallback must be armed on agent_end");
+    const waitMs = nextWarmAt - clock;
+    // For 280s TTL: delayMs = 252s, Pi grace = 14s (266s), buffer = 15.4s -> waitMs = 267.4s (< 280s).
+    assert.ok(waitMs > 252_000 + 14_000, `expected waitMs (${waitMs}) > 266_000ms (past Pi 14s grace window)`);
+    assert.ok(waitMs < 280_000, `expected waitMs (${waitMs}) < 280_000ms (before TTL expiry)`);
+
+    // Built-in cache_warming_decision pushes fallback back without double-firing.
+    clock += 252_000;
+    const decisions = await emit("cache_warming_decision", { action: "stop" });
+    assert.ok(decisions.some((r) => r?.action === "warm"));
+    assert.equal(calls.length, 0);
+    ctrl.dispose();
+  }
+
+  // 2) buildReplayContext strips hidden declarations (e.g. codemode: only) so replay context matches Pi's run.context.
+  {
+    const calls: Array<{ context: any }> = [];
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+    const readTool = { name: "read", description: "Read", parameters: { type: "object" } };
+    const grepTool = { name: "grep", description: "Grep", parameters: { type: "object" } };
+    const codemodeTool = { name: "codemode", description: "Run code", parameters: { type: "object" } };
+
+    const pi: any = {
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      getAllTools: () => [readTool, grepTool, codemodeTool],
+      getActiveTools: () => ["read", "grep", "codemode"],
+    };
+    const ctx: any = {
+      model: m,
+      sessionManager: { getSessionId: () => "sess-prefix" },
+      modelRegistry: {
+        streamSimple(_m: any, context: any) {
+          calls.push({ context });
+          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 189_715, cacheWrite: 0, cost: { total: 0 } } }) };
+        },
+      },
+    };
+    const ctrl = installOrchestratorCacheWarm(pi, {
+      enabled: () => true,
+      ttlSec: () => 280,
+      fallbackDelayMs: 25,
+      fallbackBufferMs: 5,
+    });
+    const emit = async (event: string, payload: any = {}) => {
+      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+    };
+
+    await emit("before_agent_start", {
+      type: "before_agent_start",
+      systemPromptOptions: { hiddenTools: ["read", "grep"] },
+    });
+    // context_with_system sees unprojected messages (before _installHiddenDeclarationsProjection strips read & grep).
+    await emit("context_with_system", {
+      messages: [
+        { role: "system", content: "sys", toolsAdded: [readTool, grepTool, codemodeTool], timestamp: 0 },
+        { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+      ],
+    });
+    await emit("agent_end", { messages: [] });
+    await sleep(40);
+
+    assert.equal(calls.length, 1);
+    const replayedTools = getCurrentTools(calls[0]!.context.messages).map((t: any) => t.name);
+    assert.deepEqual(replayedTools, ["codemode"], "hidden declarations must be stripped to match Pi's run.context");
+    ctrl.dispose();
   }
 });

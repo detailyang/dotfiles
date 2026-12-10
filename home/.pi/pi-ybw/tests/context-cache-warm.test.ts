@@ -160,6 +160,9 @@ test("fallback replay preserves active tools and performs a fast single retry on
   for (const fn of handlers.get("context_with_system") ?? []) {
     await fn({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, ctx);
   }
+  for (const fn of handlers.get("agent_end") ?? []) {
+    await fn({ messages: [] }, ctx);
+  }
 
   await sleep(130);
   assert.equal(calls.length, 2, "must perform fast single retry after fallback error");
