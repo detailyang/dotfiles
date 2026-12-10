@@ -199,6 +199,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   const cacheWarm = installOrchestratorCacheWarm(pi, {
     enabled: () => host.config.orchestrator.coordinator.cacheWarm,
     ttlSec: () => host.config.orchestrator.coordinator.cacheWarmTtlSec,
+    maxActiveSec: () => host.config.orchestrator.coordinator.cacheWarmMaxActiveSec,
+    hasActiveExecutors: () => registry.active().length > 0,
   });
   const cfg = () => host.config;
   const prompts = host.prompts;
@@ -340,6 +342,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   pi.on("session_shutdown", () => {
     if (evictTimer) clearInterval(evictTimer);
     evictTimer = undefined;
+    cacheWarm.dispose();
     outbox.dispose();
     registry.dispose();
     fleet.dispose();

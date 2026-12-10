@@ -13,6 +13,7 @@
       "thinking": "medium",
       "cacheWarm": true,
       "cacheWarmTtlSec": 280,
+      "cacheWarmMaxActiveSec": 5400,
       "allowedTools": [
         "read",
         "grep",

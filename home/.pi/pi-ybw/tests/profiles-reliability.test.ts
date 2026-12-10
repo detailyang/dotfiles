@@ -545,8 +545,11 @@ test("orchestrator cache warm injects missing promptCache, overrides cache_warmi
   const { parseConfig } = await import("../profiles/core/config.ts");
   assert.equal(parseConfig({}).config.orchestrator.coordinator.cacheWarm, true);
   assert.equal(parseConfig({}).config.orchestrator.coordinator.cacheWarmTtlSec, 300);
-  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarm: false, cacheWarmTtlSec: 600 } } }).config.orchestrator.coordinator.cacheWarm, false);
+  assert.equal(parseConfig({}).config.orchestrator.coordinator.cacheWarmMaxActiveSec, 5_400);
+  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarm: false, cacheWarmTtlSec: 600, cacheWarmMaxActiveSec: 0 } } }).config.orchestrator.coordinator.cacheWarm, false);
   assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarmTtlSec: 600 } } }).config.orchestrator.coordinator.cacheWarmTtlSec, 600);
+  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarmMaxActiveSec: 0 } } }).config.orchestrator.coordinator.cacheWarmMaxActiveSec, 0);
+  assert.equal(parseConfig({ orchestrator: { coordinator: { cacheWarmMaxActiveSec: 7_200 } } }).config.orchestrator.coordinator.cacheWarmMaxActiveSec, 7_200);
 
   const agentDir = tempDir(t);
   installPrompts(agentDir);
@@ -584,10 +587,169 @@ test("orchestrator cache warm injects missing promptCache, overrides cache_warmi
   // /warm (no args) toggles back on and re-injects promptCache.short.
   await harness.command("warm");
   assert.deepEqual(customModel.promptCache, { short: 300 });
-  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh\)/);
+  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh, active cap 1h30m\)/);
 
   // /warm status reports without toggling.
   await harness.command("warm", "status");
-  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh\)/);
+  assert.match(harness.notices.at(-1)!, /Cache warming: on \(5m TTL, ~4m30s refresh, active cap 1h30m\)/);
   assert.deepEqual(customModel.promptCache, { short: 300 });
+});
+
+test("orchestrator cache warm fallback extends past Pi's 30m cap only with active executors, avoids double-fire, honors cap, and cancels cleanly", async () => {
+  const { installOrchestratorCacheWarm, formatTtl } = await import("../profiles/core/cache-warm.ts");
+  assert.equal(formatTtl(5_400), "1h30m");
+  assert.equal(formatTtl(3_600), "1h");
+  assert.equal(formatTtl(300), "5m");
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const sampleMessages = [
+    { role: "system", content: "You are orchestrator." },
+    { role: "user", content: [{ type: "text", text: "Run long executor" }], timestamp: 1 },
+  ];
+
+  // Helper to build a lightweight mock ExtensionAPI + ctx for cache-warm fallback tests.
+  function makeWarmHarness(opts: {
+    active: () => boolean;
+    maxActiveSec: () => number;
+    now: () => number;
+    delayMs?: number;
+    bufferMs?: number;
+    onStream?: (call: { model: any; context: any; options: any }) => Promise<void>;
+  }) {
+    const calls: Array<{ model: any; context: any; options: any }> = [];
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+    const notices: string[] = [];
+    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 300 } };
+
+    const pi: any = {
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand(name: string, cmd: any) {
+        commands.set(name, cmd);
+      },
+      getThinkingLevel: () => "medium",
+      getSettings: () => ({ thinkingBudgets: { medium: 4096 } }),
+    };
+
+    const ctx: any = {
+      model: m,
+      sessionManager: { getSessionId: () => "sess-warm-1" },
+      modelRegistry: {
+        streamSimple(reqModel: any, context: any, reqOpts: any) {
+          const entry = { model: reqModel, context, options: reqOpts };
+          calls.push(entry);
+          return {
+            result: () => (opts.onStream ? opts.onStream(entry) : Promise.resolve({})),
+          };
+        },
+      },
+      ui: { notify: (msg: string) => notices.push(msg) },
+    };
+
+    const ctrl = installOrchestratorCacheWarm(pi, {
+      enabled: () => true,
+      ttlSec: () => 300,
+      maxActiveSec: opts.maxActiveSec,
+      hasActiveExecutors: opts.active,
+      now: opts.now,
+      fallbackDelayMs: opts.delayMs ?? 30,
+      fallbackBufferMs: opts.bufferMs ?? 15,
+    });
+
+    const emit = async (event: string, payload: any = {}) => {
+      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+    };
+    const command = async (name: string, args = "") => {
+      await commands.get(name)!.handler(args, ctx);
+    };
+
+    return { ctrl, calls, notices, ctx, emit, command };
+  }
+
+  // 1) No double-firing while Pi's built-in cache_warming_decision keeps arriving.
+  {
+    let clock = 1_000;
+    const h = makeWarmHarness({ active: () => true, maxActiveSec: () => 5_400, now: () => clock, delayMs: 30, bufferMs: 20 });
+    await h.emit("context_with_system", { messages: sampleMessages });
+    for (let i = 0; i < 4; i++) {
+      await sleep(25);
+      clock += 270_000;
+      await h.emit("cache_warming_decision", { action: "warm" });
+    }
+    assert.equal(h.calls.length, 0, "must not double-fire while built-in CacheWarmer emits decisions");
+
+    // Once Pi's built-in warmer stops (after 30m idle cap), fallback fires after delay + buffer.
+    clock += 275_000;
+    await sleep(65);
+    assert.ok(h.calls.length >= 1, "fallback must fire after built-in warmer stops");
+    assert.equal(h.notices.length, 0, "fallback keep-alive stays silent");
+    const first = h.calls[0]!;
+    assert.equal(first.model, h.ctx.model);
+    assert.equal(first.options.maxTokens, 1);
+    assert.equal(first.options.disableContinuation, true);
+    assert.equal(first.options.maxRetries, 0);
+    assert.equal(first.options.sessionId, "sess-warm-1");
+    assert.equal(first.options.reasoning, "medium");
+    assert.deepEqual(first.options.thinkingBudgets, { medium: 4096 });
+    assert.ok(first.context.messages.length >= 1, "normalized context preserves messages");
+    h.ctrl.dispose();
+  }
+
+  // 2) Does NOT fire when hasActiveExecutors() is false.
+  {
+    let clock = 1_000;
+    const h = makeWarmHarness({ active: () => false, maxActiveSec: () => 5_400, now: () => clock, delayMs: 20, bufferMs: 10 });
+    await h.emit("context_with_system", { messages: sampleMessages });
+    await sleep(60);
+    assert.equal(h.calls.length, 0, "fallback must not fire when no executors are active");
+    h.ctrl.dispose();
+  }
+
+  // 3) Stops once cacheWarmMaxActiveSec (1h30m = 5400s) is reached.
+  {
+    let clock = 1_000;
+    const h = makeWarmHarness({ active: () => true, maxActiveSec: () => 5_400, now: () => clock, delayMs: 20, bufferMs: 10 });
+    await h.emit("context_with_system", { messages: sampleMessages });
+    clock = 1_000 + 5_400_000; // reached 1h30m cap
+    await sleep(55);
+    assert.equal(h.calls.length, 0, "fallback must stop once maxActiveSec is reached");
+    h.ctrl.dispose();
+  }
+
+  // 4) Cancels timer and aborts in-flight warm on agent_start, /warm off, and session_shutdown.
+  for (const trigger of ["agent_start", "warm_off", "session_shutdown"] as const) {
+    let clock = 1_000;
+    let capturedSignal: AbortSignal | undefined;
+    let releaseStream: (() => void) | undefined;
+    const h = makeWarmHarness({
+      active: () => true,
+      maxActiveSec: () => 5_400,
+      now: () => clock,
+      delayMs: 15,
+      bufferMs: 5,
+      onStream: ({ options }) => new Promise<void>((resolve) => {
+        capturedSignal = options.signal;
+        releaseStream = resolve;
+        options.signal?.addEventListener("abort", () => resolve(), { once: true });
+      }),
+    });
+    await h.emit("context_with_system", { messages: sampleMessages });
+    await sleep(35);
+    assert.equal(h.calls.length, 1, `expected in-flight fallback call before ${trigger}`);
+    assert.equal(capturedSignal?.aborted, false);
+
+    if (trigger === "agent_start") await h.emit("agent_start");
+    else if (trigger === "warm_off") await h.command("warm", "off");
+    else await h.emit("session_shutdown");
+
+    assert.equal(capturedSignal?.aborted, true, `${trigger} must abort in-flight fallback warm`);
+    releaseStream?.();
+    await sleep(45);
+    assert.equal(h.calls.length, 1, `${trigger} must not schedule further fallback warms`);
+    h.ctrl.dispose();
+  }
 });

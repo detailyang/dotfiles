@@ -34,7 +34,7 @@ export interface ProfilesConfig {
     contextChars: number;
   };
   orchestrator: {
-    coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[]; cacheWarm: boolean; cacheWarmTtlSec: number };
+    coordinator: { model?: ModelRef; thinking?: ThinkingLevel; allowedTools: string[]; cacheWarm: boolean; cacheWarmTtlSec: number; cacheWarmMaxActiveSec: number };
     executor: { model?: ModelRef; thinking: ThinkingLevel; codemode?: boolean; maxTurns: number; timeoutMs: number; idleTimeoutMs: number; maxParallel: number; persistSession: boolean };
   };
   verification: {
@@ -51,7 +51,7 @@ export function defaultConfig(): ProfilesConfig {
       thinking: "high", maxOutputTokens: 16_384, maxCallsPerTurn: 3, maxCallsPerSession: 0, maxRetries: 2, nudgeAfterFailures: 2, timeoutMs: 600_000, contextChars: 24_000,
     },
     orchestrator: {
-      coordinator: { allowedTools: ["read", "grep", "find", "ls"], cacheWarm: true, cacheWarmTtlSec: 300 },
+      coordinator: { allowedTools: ["read", "grep", "find", "ls"], cacheWarm: true, cacheWarmTtlSec: 300, cacheWarmMaxActiveSec: 5_400 },
       executor: { thinking: "medium", maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 900_000, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
@@ -187,6 +187,7 @@ export function parseConfig(raw: unknown, source = CONFIG_FILE): { config: Profi
   c.thinking = read.thinking(coordinator, "thinking", "orchestrator.coordinator.");
   c.cacheWarm = read.bool(coordinator, "cacheWarm", "orchestrator.coordinator.", c.cacheWarm);
   c.cacheWarmTtlSec = read.int(coordinator, "cacheWarmTtlSec", "orchestrator.coordinator.", c.cacheWarmTtlSec, 30, 3_600);
+  c.cacheWarmMaxActiveSec = read.int(coordinator, "cacheWarmMaxActiveSec", "orchestrator.coordinator.", c.cacheWarmMaxActiveSec, 0, 86_400);
   const allowed = coordinator.allowedTools;
   if (Array.isArray(allowed) && allowed.every((name) => typeof name === "string" && name.length > 0)) {
     c.allowedTools = [...new Set(allowed as string[])];
