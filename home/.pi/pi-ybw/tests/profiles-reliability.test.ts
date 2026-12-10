@@ -888,3 +888,39 @@ test("cache warm fallback does not arm during slow LLM turns, waits past builtin
     ctrl.dispose();
   }
 });
+
+test("orchestrator coordinator keeps codemode in loadout and blocks write/bash both directly and nested", async (t) => {
+  const agentDir = tempDir(t);
+  installPrompts(agentDir);
+  const harness = createExtensionHarness(((pi: any) => {
+    for (const name of ["read", "grep", "find", "ls", "codemode", "edit", "write", "bash"]) {
+      pi.registerTool({ name, description: name, parameters: {}, execute: async () => ({}) });
+    }
+    orchestratorProfile(pi, { agentDir });
+  }) as never);
+
+  await harness.emit("session_start", { reason: "startup" });
+  const active = harness.pi.getActiveTools();
+  for (const name of ["read", "grep", "find", "ls", "codemode", DELEGATE, MANAGE_EXECUTORS]) {
+    assert.ok(active.includes(name), `expected ${name} in coordinator active tools: ${active.join(", ")}`);
+  }
+  for (const name of ["edit", "write", "bash"]) {
+    assert.ok(!active.includes(name), `expected ${name} excluded from coordinator active tools`);
+  }
+
+  for (const name of ["read", "grep", "find", "ls", "codemode", DELEGATE, MANAGE_EXECUTORS]) {
+    const direct = await harness.emit("tool_call", { toolName: name });
+    assert.ok(direct.every((r) => r === undefined), `expected ${name} direct call to be allowed`);
+    if (name !== "codemode") {
+      const nested = await harness.emit("tool_call", { toolName: name, parentToolCallId: "cm-1" });
+      assert.ok(nested.every((r) => r === undefined), `expected ${name} nested codemode call to be allowed`);
+    }
+  }
+
+  for (const name of ["edit", "write", "bash", "unknown_tool"]) {
+    const direct = await harness.emit("tool_call", { toolName: name });
+    assert.ok(direct.some((r: any) => r?.block === true), `expected ${name} direct call to be blocked`);
+    const nested = await harness.emit("tool_call", { toolName: name, parentToolCallId: "cm-1" });
+    assert.ok(nested.some((r: any) => r?.block === true), `expected ${name} nested codemode call to be blocked`);
+  }
+});

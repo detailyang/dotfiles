@@ -51,7 +51,7 @@ export function defaultConfig(): ProfilesConfig {
       thinking: "high", maxOutputTokens: 16_384, maxCallsPerTurn: 3, maxCallsPerSession: 0, maxRetries: 2, nudgeAfterFailures: 2, timeoutMs: 600_000, contextChars: 24_000,
     },
     orchestrator: {
-      coordinator: { allowedTools: ["read", "grep", "find", "ls"], cacheWarm: true, cacheWarmTtlSec: 300, cacheWarmMaxActiveSec: 5_400 },
+      coordinator: { allowedTools: ["read", "grep", "find", "ls", "codemode"], cacheWarm: true, cacheWarmTtlSec: 300, cacheWarmMaxActiveSec: 5_400 },
       executor: { thinking: "medium", maxTurns: 0, timeoutMs: 0, idleTimeoutMs: 900_000, maxParallel: 4, persistSession: true },
     },
     verification: { gitContext: "off", defaultTimeoutMs: 300_000, maxOutputChars: 8_000, commands: {} },
