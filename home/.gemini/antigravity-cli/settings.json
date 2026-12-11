@@ -1,0 +1,9 @@
+{
+  "model": "Gemini 4 Neon (Medium)",
+  "toolPermission": "always-proceed",
+  "editorMode": "vim",
+  "verbosity": "low",
+  "showThinking": false,
+  "colorScheme": "light",
+  "usageIndicators": ["context", "quota", "reset"]
+}
