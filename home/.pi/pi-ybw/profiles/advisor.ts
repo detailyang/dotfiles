@@ -33,9 +33,8 @@ type Details = {
 };
 
 /**
- * The tool card, as pi-orchestrator's: nothing while the advisor thinks (the
- * `● Advisor` tree above the editor is its live view), then one line and the
- * answer's first line; expanded, the whole answer.
+ * The dock shows the active consultation. The card shows the first line
+ * of the answer once it arrives. Expand it to read the whole answer.
  */
 export function adviceLines(d: Details, expanded: boolean, paint: Paint): string[] {
   if (!d.phase || d.phase === "queued" || d.phase === "running") return [];

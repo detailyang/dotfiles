@@ -89,7 +89,9 @@ function orchestrator(t: { after(fn: () => void): void }, config: unknown = {}, 
     harness.ctx.model = { id: "cheap", provider: "scripted" };
     const delegate = (params: Record<string, unknown>) =>
       harness.tools.get("delegate_executor").execute("call", params, undefined, undefined, harness.ctx);
-    return { harness, delegate, fake, opened };
+    const manage = (params: Record<string, unknown>) =>
+      harness.tools.get("manage_executors").execute("manage", params, undefined, undefined, harness.ctx);
+    return { harness, delegate, manage, fake, opened };
   });
 }
 
@@ -161,6 +163,71 @@ test("persistSession false keeps executors in memory: no transcript line, an ent
   const data = harness.entries.find((item) => item.customType === RECORD_ENTRY_TYPE)!.data as ExecutorRecordEntry;
   assert.equal(data.sessionFile, undefined);
   assert.equal(data.sessionId, "sess-1", "the entry still names the conversation, so its outcome survives");
+});
+
+test("a board task needs completed prerequisites and one live executor, including while queued", async (t) => {
+  const { harness, manage, delegate, fake } = await orchestrator(t, { orchestrator: { executor: { maxParallel: 1 } } });
+  await harness.emit("session_start", { reason: "startup" });
+  await manage({ action: "task_create", title: "Design API" });
+  await manage({ action: "task_create", title: "Implement", dependsOn: ["T1"] });
+  const unknown = await delegate({ task: "typo", taskId: "T3" });
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.content[0].text, /Unknown task .*T3/);
+  const blocked = await delegate({ task: "early", taskId: "T2", background: true });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /T2.*blocked.*T1/);
+  assert.equal(fake.requests.length, 0);
+
+  await delegate({ task: "design", taskId: "T1", mode: "readonly" });
+  const first = delegate({ task: "hold the slot" });
+  const next = delegate({ task: "implement", taskId: " T2 " });
+  const duplicate = await delegate({ task: "duplicate", taskId: "T2" });
+  assert.equal(duplicate.isError, true);
+  assert.match(duplicate.content[0].text, /T2.*executor #/i);
+  await Promise.all([first, next]);
+  assert.equal(fake.requests.length, 3);
+  const listed = await manage({ action: "task_list" });
+  assert.match(listed.content[0].text, /Implement \(completed\)/);
+  await harness.emit("session_shutdown");
+});
+
+test("a task's files serialize competing edits and reach the prompt, with an explicit per-run override", async (t) => {
+  const { harness, manage, delegate, fake } = await orchestrator(t);
+  await harness.emit("session_start", { reason: "startup" });
+  await manage({ action: "task_create", title: "Edit parser", files: ["src/parser/"] });
+  const first = delegate({ task: "patch", taskId: "T1" });
+  const second = delegate({ task: "same path", files: ["/offline/src/parser/main.ts"] });
+  const third = delegate({ task: "other path", files: ["src/lexer"] });
+  await Promise.all([first, second, third]);
+  const prompts = fake.requests.map((r) => r.systemPrompt);
+  assert.match(prompts[0]!, /Declared write scope.*src\/parser\//);
+  assert.match(prompts[1]!, /Declared write scope.*src\/lexer/);
+  assert.match(prompts[2]!, /Declared write scope.*parser\/main.ts/);
+  await delegate({ task: "follow-up", taskId: "T1", files: ["tests/"] });
+  assert.match(fake.requests.at(-1)!.systemPrompt, /Declared write scope.*tests\//);
+  await delegate({ task: "review", taskId: "T1", mode: "readonly" });
+  assert.doesNotMatch(fake.requests.at(-1)!.systemPrompt, /Declared write scope/);
+  await harness.emit("session_shutdown");
+});
+
+test("a queued task rechecks prerequisites before starting and frees its slot on refusal", async (t) => {
+  const { harness, manage, delegate, fake } = await orchestrator(t, { orchestrator: { executor: { maxParallel: 1 } } });
+  await harness.emit("session_start", { reason: "startup" });
+  await manage({ action: "task_create", title: "Design" });
+  await manage({ action: "task_update", taskId: "T1", status: "completed" });
+  await manage({ action: "task_create", title: "Build", dependsOn: ["T1"] });
+  const first = delegate({ task: "hold" });
+  const waiting = delegate({ task: "build", taskId: "T2" });
+  const listed = await manage({ action: "task_list" });
+  assert.doesNotMatch(listed.content[0].text, /Ready to delegate:.*T2/);
+  await manage({ action: "task_update", taskId: "T1", status: "pending" });
+  await first;
+  const refused = await waiting;
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /T2.*blocked.*T1/);
+  await delegate({ task: "next" });
+  assert.equal(fake.requests.length, 2);
+  await harness.emit("session_shutdown");
 });
 
 test("a run cancelled while queued leaves no entry", async (t) => {

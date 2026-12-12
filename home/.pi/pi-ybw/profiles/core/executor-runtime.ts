@@ -10,13 +10,13 @@
  * path, and any `bash` call sets `shellUsed`, because a shell can change files
  * (`sed -i`, generators, `rm`) that no probe sees.
  */
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ResolvedRole } from "./model.ts";
 import { deadline } from "./deadline.ts";
 import { UsageLedger } from "./usage.ts";
-import { scopesOverlap } from "./workspace-gate.ts";
+import { containsPath, resolveScopes } from "./workspace-gate.ts";
 
 export type ExecutorStatus = "completed" | "failed" | "cancelled" | "limit_reached";
 
@@ -303,9 +303,9 @@ export async function runSessionExecutor(request: SessionExecutorRequest): Promi
   if (wrapped && maxTurns > 0 && status === "completed") stopReason = `Wrapped up at the ${maxTurns}-turn limit.`;
 
   const touchedList = [...touched].sort();
-  const declared = request.declaredFiles?.map((f) => f.trim()).filter(Boolean);
-  const outOfScopeFiles = declared?.length
-    ? touchedList.filter((abs) => !scopesOverlap([relative(request.cwd, abs) || abs], declared))
+  const declared = resolveScopes(request.declaredFiles, request.cwd);
+  const outOfScopeFiles = declared.length
+    ? touchedList.filter((file) => !declared.some((scope) => containsPath(scope, file)))
     : undefined;
 
   const text = lastText(messages);
