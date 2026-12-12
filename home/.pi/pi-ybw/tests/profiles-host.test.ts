@@ -128,6 +128,22 @@ test("delegate_executor runs an isolated executor outside Git and verifies with 
   assert.match(stdout, /pi-profiles\.json/);
 });
 
+test("a resumed coordinator uses the task's write scope for the executor and reports writes outside it", (t) => {
+  const f = fixture(t);
+  const args = ["-e", ORCHESTRATOR, "--session-dir", join(f.root, "sessions")];
+  f.run([...args, "-p", "plan"], {
+    PI_SCRIPTED_TOOL: "manage_executors",
+    PI_SCRIPTED_ARGS: JSON.stringify({ action: "task_create", title: "Edit source", files: ["src/"] }),
+  });
+  const { stdout, requests } = f.run([...args, "-c", "-p", "apply"], {
+    PI_SCRIPTED_PROMPT: "apply", PI_SCRIPTED_TOOL: "delegate_executor",
+    PI_SCRIPTED_ARGS: JSON.stringify({ task: "create made.txt", taskId: "T1", verify: [] }),
+  });
+  const executor = requests.find((request) => request.model === "cheap")!;
+  assert.match(executor.system + Object.values(executor.sectionText).join("\n"), /Declared write scope.*src\//);
+  assert.match(stdout, /outside declared files scope: made\.txt/);
+});
+
 test("delegate_executor calls in one message run in parallel and share one check run after both finish", (t) => {
   const counter = "checks.log";
   const f = fixture(t, {

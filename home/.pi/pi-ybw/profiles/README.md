@@ -38,12 +38,11 @@ and nudges the executor once if it hits consecutive tool failures without
 consulting the advisor. A failure returns an error the agent must report rather
 than a silent empty answer.
 
-It shares pi-orchestrator's UI. While the advisor thinks, it shows only in the
-`● Advisor` tree above the editor, with its answer streaming into the `⎿` line;
-the tool card stays empty. FleetView below the editor lists each consultation;
-`↓` then Enter opens the prompt and the answer as they stream, and `x` twice
-stops it. Once it answers, the transcript keeps one line and the answer's first
-line; expand it for the whole answer.
+The dock below the editor shows each consultation. The editor border shows
+how many calls the advisor has used. At an empty prompt, press `↓` then
+`Enter` to see the question and streaming answer. Press `x` twice in that
+view to stop it. When the advisor finishes, the transcript shows a summary
+and the first line of the answer. Expand it for the full answer.
 
 ## pi-orchestrator
 
@@ -52,11 +51,13 @@ tools are hidden, and a `tool_call` guard blocks any tool outside the allowlist,
 including calls from codemode scripts.
 
 `delegate_executor` runs a task in a full Pi session of its own, on the executor
-model, with `read`, `bash`, `edit`, and `write` and an empty transcript. It loads
-no extensions, skills, prompt templates, or context files. Its prompt tells it to read the workspace `AGENTS.md`
-or `CLAUDE.md` first. This isolates context and capability, not the file
-system: the executor edits your workspace. Then the named checks run, and the
-result says what is known:
+model. The default edit tools are `read`, `bash`, `edit`, and `write`. The executor
+loads no extensions, skills, prompt templates, or context files. Its prompt
+tells it to read the workspace `AGENTS.md` or `CLAUDE.md` first. It edits the
+same workspace as the coordinator. `mode: "readonly"` gives it read and search
+tools and skips verification. Either mode can also use `codemode` when enabled.
+
+Each result describes the changes and the checks that ran.
 
 - `touchedFiles` lists paths that `edit` and `write` changed; no Git is needed.
 - `shellUsed` warns that `bash` may have changed other files.
@@ -78,10 +79,39 @@ A call blocks until its result is ready. With `background: true` it returns at
 once and the result arrives later as a message that starts a coordinator turn;
 in `-p` and JSON mode Pi waits for background executors before it exits.
 
-At `executor.maxTurns` an executor is asked to wrap up and report, and it is
-stopped three turns later; `executor.timeoutMs` stops it outright. Escape
-cancels the blocking executors and their checks; nothing is rolled back.
-Executors still running when Pi exits are stopped.
+By default the executor has no turn limit or overall timeout. The idle timeout
+is 15 minutes. When configured, `executor.maxTurns` asks the executor to wrap
+up and stops it three turns later. `executor.timeoutMs` stops it outright.
+Escape cancels blocking executors and their checks. Changes stay in the
+workspace. Pi stops any remaining executors when it exits.
+
+### Task board
+
+Use `manage_executors` to create tasks and `delegate_executor` to run them.
+The board is saved on the coordinator's session branch. For example, create
+these two tasks in order with `manage_executors`.
+
+```json
+{ "action": "task_create", "taskId": "T1", "title": "Fix parser", "files": ["src/parser/"] }
+```
+
+```json
+{ "action": "task_create", "taskId": "T2", "title": "Add parser tests", "dependsOn": ["T1"] }
+```
+
+Delegate T1 with `taskId: "T1"` and a self-contained `task`. The result lists
+newly unblocked tasks. Use `task_list` to see the full plan and ready work,
+or `task_update` to change status, files, owner, or notes.
+
+- A task needs completed prerequisites and can have one queued, running, or
+  checking executor at a time. The coordinator can retry it after that run ends.
+  An unknown or blocked task id returns an error before a session starts.
+- Edits inherit the task's `files`. A nonempty list on the delegation overrides
+  them for that run. Overlapping declared paths run in sequence. Relative paths
+  resolve from the workspace. The prompt includes the scope, and the result
+  flags writes outside it by `edit` or `write`. Shell changes can escape tracking.
+- Without a `taskId`, delegate directly. A standalone edit can still declare
+  `files` to coordinate with other editors.
 
 ### Live surfaces
 
@@ -95,35 +125,30 @@ does, once the executor has finished:
 
 `ctrl+o` expands the card to the report, the written files, and each check.
 
-Background executors have no card to draw in, so they appear in a tree above the
-editor. Running ones show what they are doing now; finished ones stay for the
-rest of the turn; queued ones fold into a count. Blocking executors are left out
-on purpose: their card is already in the transcript.
+The dock below the editor shows both blocking and background executors.
+The editor border shows task progress. Each task groups its executors, with
+standalone runs below the board. The right column shows token use.
 
 ```
-● Executors
-├─ ✓ Summarize README · 2 tool uses · 9.0s
-└─ ● Count files and LOC (bg) · 1.7s
-      ⎿  thinking…
+  ✓ T1  Inspect parser                                    done
+  ● T2  Fix parser
+  ┃ › ● Handle escapes   editing…                         4.2k
+  ○ T3  Add tests                                waiting on T2
+  ● Review docs RO       reading…                         1.3k
 ```
 
-FleetView lists every executor, `main` first, below the editor. Press `↓` or `←`
-at an empty prompt to move into it:
-
-```
-  esc to interrupt · ↓ to manage executors
-
-  ● main
-❯ ○ Add parser tests                                   63s · ↓ 68.4k tokens
-  ○ Count files and LOC (bg)                           12s · ↓ 4.2k tokens
-```
+`RO` marks a read-only run. On narrow screens, `← T2 +1` means the task
+needs T2 and one other prerequisite. Long boards fold older completed tasks
+and scroll with the selection. If the selected row expires, focus returns to
+the prompt.
 
 | Key | Effect |
 | --- | --- |
-| `↓` / `←` at an empty prompt | Move into the list. |
-| `↑` / `↓` | Select; `↑` from `main` returns to the prompt. |
-| `Enter` | Open the selected executor's conversation. |
-| `Esc` or any other key | Return to the prompt. |
+| `↓` / `←` at an empty prompt | Select the first executor. |
+| `↑` / `↓` | Move between executors, skipping task headings. |
+| `Enter` | Open the selected conversation. |
+| `x` | Stop the selected executor immediately. |
+| `Esc` or `↑` at the first executor | Return to the prompt. |
 
 The conversation overlay shows the task, the executor's replies as Markdown, and
 each tool call drawn by Pi's own renderer, and follows new output until you
@@ -217,23 +242,29 @@ custom providers, model groups, and OAuth work through Pi's own registry.
   "advisor": { "model": "magpie/group/opus", "thinking": "high", "maxCallsPerTurn": 3 },
   "orchestrator": {
     "coordinator": { "defaultModel": "magpie/group/opus", "thinking": "high" },
-    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 300, "maxParallel": 4 }
+    "executor": { "model": "magpie/group/deepseek", "thinking": "medium", "maxTurns": 0, "maxParallel": 4 }
   },
   "verification": { "commands": {} }
 }
 ```
 
-Other keys and their defaults: `advisor.maxOutputTokens` (16384), `advisor.maxCallsPerSession` (0 = unlimited),
-`advisor.maxRetries` (2), `advisor.nudgeAfterFailures` (2), `timeoutMs` (600000), `contextChars` (24000);
-`coordinator.allowedTools`, `coordinator.cacheWarm` (`true`), `coordinator.cacheWarmTtlSec` (300); `executor.timeoutMs` (3000000), `executor.idleTimeoutMs` (180000),
-`executor.persistSession` (`true`); `verification.defaultTimeoutMs` (300000), `maxOutputChars` (8000),
-and `gitContext` (`off`, or `auto` to attach a short `git status`). Invalid
-values fall back to the default with a warning at startup.
+| Setting | Default |
+| --- | --- |
+| `advisor.maxOutputTokens` / `advisor.contextChars` | 16384 / 24000 |
+| `advisor.maxCallsPerSession` | 0 (unlimited) |
+| `advisor.maxRetries` / `advisor.nudgeAfterFailures` | 2 / 2 |
+| `advisor.timeoutMs` | 600000 |
+| `orchestrator.coordinator.allowedTools` | `read`, `grep`, `find`, `ls` |
+| `orchestrator.coordinator.cacheWarm` | `true` |
+| `orchestrator.coordinator.cacheWarmTtlSec` | 300 |
+| `orchestrator.coordinator.cacheWarmMaxActiveSec` | 5400 |
+| `orchestrator.executor.timeoutMs` | 0 (unlimited) |
+| `orchestrator.executor.idleTimeoutMs` | 900000 |
+| `orchestrator.executor.persistSession` | `true` |
+| `verification.defaultTimeoutMs` / `verification.maxOutputChars` | 300000 / 8000 |
+| `verification.gitContext` | `off` (set to `auto` to attach a short `git status`) |
 
-Executors have no per-prompt budget, as in pi-subagents. Each executor is
-bounded on its own: at `maxTurns` it is asked to wrap up and is stopped three
-turns later, and `executor.timeoutMs` stops it outright. `maxParallel` bounds
-how many run at once; the rest wait in a queue.
+Invalid values fall back to the default with a warning at startup.
 
 On Pi 1.8 and later, advisor and executor usage goes to `pi.appendUsage()`; on
 Pi 1.7 the tool result carries it. Either way the session totals count it exactly
@@ -281,7 +312,7 @@ With no checks, a delegation is reported as `not_independently_verified`.
   profile extensions.
 - [`core/`](core) holds config, the prompt loader, the advisor cap, usage, the advisor and executor runtimes,
   the executor registry, the workspace gate, and the verifier.
-- [`ui/`](ui) holds the tool card's text, the widget, FleetView, and the
+- [`ui/`](ui) holds the tool card text, [the dock](ui/fleet.ts), and the
   conversation overlay.
 
 Tests: `tests/profiles-*.test.ts`. The host test runs the real `pi` CLI offline

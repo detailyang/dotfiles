@@ -11,33 +11,38 @@
  * running at the same time also wrote.
  */
 
-import { posix } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export type Lease = { release(): void };
 
 type Waiter = { kind: "executor" | "check"; files?: string[]; grant: (lease: Lease) => void };
 
-function normalizeScope(path: string): string {
-  const cleaned = posix.normalize(path.replace(/\\/g, "/").replace(/^@/, "").replace(/^\.\//, "")).replace(/\/+$/, "");
-  return cleaned === "." ? "" : cleaned;
+/** Use the coordinator's cwd for both scheduling and write reporting. */
+export function resolveScopes(files: readonly string[] | undefined, cwd: string): string[] {
+  return (files ?? []).map((file) => file.trim()).filter(Boolean)
+    .map((file) => resolve(cwd, file.replace(/^@/, "").replace(/\\/g, "/")));
 }
 
-/** True when two file or directory scopes overlap (identical or one is a prefix of the other). */
+export function containsPath(scope: string, file: string): boolean {
+  const path = relative(scope, file);
+  return path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path);
+}
+
+/** Two writers conflict in either direction. A reported write must be inside its scope. */
 export function scopesOverlap(a: readonly string[], b: readonly string[]): boolean {
-  for (const rawA of a) {
-    const na = normalizeScope(rawA);
-    for (const rawB of b) {
-      const nb = normalizeScope(rawB);
-      if (!na || !nb || na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`)) return true;
-    }
-  }
-  return false;
+  const cwd = process.cwd();
+  return resolvedScopesOverlap(resolveScopes(a, cwd), resolveScopes(b, cwd));
+}
+
+function resolvedScopesOverlap(a: readonly string[], b: readonly string[]): boolean {
+  return a.some((left) => b.some((right) => containsPath(left, right) || containsPath(right, left)));
 }
 
 export interface RunRecord {
   id: number;
   startedAt: number;
-  endedAt?: number;
+  /** Last run that had started at finish time. Wall-clock timestamps can tie. */
+  lastStartedId?: number;
   touchedFiles: string[];
   shellUsed: boolean;
 }
@@ -74,9 +79,9 @@ export class WorkspaceGate {
   }
 
   /** Wait for an executor slot. If `files` are declared, waits while an active executor holds an overlapping scope. */
-  executor(signal?: AbortSignal, files?: readonly string[]): Promise<Lease | undefined> {
-    const clean = files?.map((f) => f.trim()).filter(Boolean);
-    return this.wait("executor", signal, clean?.length ? clean : undefined);
+  executor(signal?: AbortSignal, files?: readonly string[], cwd = process.cwd()): Promise<Lease | undefined> {
+    const scopes = resolveScopes(files, cwd);
+    return this.wait("executor", signal, scopes.length ? scopes : undefined);
   }
 
   /** Wait until no executor runs, then hold the workspace for checks. */
@@ -92,15 +97,15 @@ export class WorkspaceGate {
   }
 
   finish(record: RunRecord, touchedFiles: string[], shellUsed: boolean): void {
-    record.endedAt = Date.now();
+    record.lastStartedId = this.nextId - 1;
     record.touchedFiles = touchedFiles;
     record.shellUsed = shellUsed;
   }
 
   /** What overlapped `record`. Exact once `quiet()` holds: every overlapping run has finished. */
   overlap(record: RunRecord): Overlap {
-    const end = record.endedAt ?? Date.now();
-    const others = this.runs.filter((run) => run !== record && run.startedAt <= end && (run.endedAt ?? Infinity) >= record.startedAt);
+    const others = this.runs.filter((run) => run !== record
+      && run.id <= (record.lastStartedId ?? Infinity) && record.id <= (run.lastStartedId ?? Infinity));
     const mine = new Set(record.touchedFiles);
     const conflicts = new Set(others.flatMap((run) => run.touchedFiles.filter((file) => mine.has(file))));
     return { conflicts: [...conflicts].sort(), concurrent: others.length, concurrentShell: others.some((run) => run.shellUsed) };
@@ -109,7 +114,7 @@ export class WorkspaceGate {
   /** A new user prompt: forget finished runs. */
   reset(): void {
     for (let index = this.runs.length - 1; index >= 0; index -= 1) {
-      if (this.runs[index]!.endedAt !== undefined) this.runs.splice(index, 1);
+      if (this.runs[index]!.lastStartedId !== undefined) this.runs.splice(index, 1);
     }
   }
 
@@ -139,7 +144,7 @@ export class WorkspaceGate {
 
   private conflictsActive(files: readonly string[]): boolean {
     for (const active of this.activeScopes.values()) {
-      if (scopesOverlap(active, files)) return true;
+      if (resolvedScopesOverlap(active, files)) return true;
     }
     return false;
   }

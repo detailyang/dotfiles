@@ -48,6 +48,7 @@ function isTaskItem(value: unknown): value is TaskItem {
   return typeof item.id === "string" && item.id.length > 0
     && typeof item.title === "string" && item.title.length > 0
     && typeof item.status === "string" && VALID_STATUS.has(item.status)
+    && (item.files === undefined || (Array.isArray(item.files) && item.files.every((file) => typeof file === "string")))
     && Array.isArray(item.dependsOn) && item.dependsOn.every((dep) => typeof dep === "string");
 }
 
@@ -114,12 +115,16 @@ export class TaskBoard {
   }
 
   effectiveStatus(task: TaskItem): EffectiveTaskStatus {
-    if (task.status !== "pending" || task.dependsOn.length === 0) return task.status;
-    for (const depId of task.dependsOn) {
-      const dep = this.tasks.get(depId);
-      if (!dep || dep.status !== "completed") return "blocked";
-    }
-    return "pending";
+    return task.status === "pending" && this.unmetDependencies(task).length ? "blocked" : task.status;
+  }
+
+  /** Finished tasks may be retried, but their prerequisites still apply. */
+  delegationError(id: string): string | undefined {
+    const task = this.get(id);
+    if (!task) return `Unknown task "${id}". Use task_list to see the board.`;
+    const unmet = this.unmetDependencies(task);
+    if (unmet.length) return `Task "${task.id}" is blocked. Waiting on ${unmet.join(", ")}.`;
+    return undefined;
   }
 
   /** Prerequisite task ids that are not yet completed. */

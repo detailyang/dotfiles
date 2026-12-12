@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { WorkspaceGate } from "../profiles/core/workspace-gate.ts";
+import { scopesOverlap, WorkspaceGate } from "../profiles/core/workspace-gate.ts";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("scope comparisons recognize Pi path references and directory boundaries", () => {
+  assert.ok(scopesOverlap(["@./src/feature/"], ["src\\feature\\index.ts"]));
+  assert.ok(!scopesOverlap(["src/feature"], ["src/features/index.ts"]));
+});
 
 test("the gate runs executors up to the limit and queues the rest in order", async () => {
   const gate = new WorkspaceGate(2);
@@ -50,6 +55,18 @@ test("an aborted waiter leaves the queue and unblocks the next", async () => {
   held!.release();
   assert.ok(await next);
   assert.equal(gate.queued, 0);
+});
+
+test("back-to-back writes in the same millisecond do not count as concurrent", (t) => {
+  t.mock.method(Date, "now", () => 1234);
+  const gate = new WorkspaceGate(1);
+  const first = gate.begin();
+  gate.finish(first, ["/w/x"], true);
+  const next = gate.begin();
+  gate.finish(next, ["/w/x"], false);
+  for (const run of [first, next]) {
+    assert.deepEqual(gate.overlap(run), { conflicts: [], concurrent: 0, concurrentShell: false });
+  }
 });
 
 test("overlap names files that concurrent runs both wrote", () => {

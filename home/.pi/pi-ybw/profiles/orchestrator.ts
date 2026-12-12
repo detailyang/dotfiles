@@ -134,11 +134,8 @@ export function cardDetails(record: ExecutorRecord, extra: Partial<CardDetails> 
 }
 
 /**
- * The tool card. While an executor runs, the `● Executors` tree above the
- * editor is its only live view, so the card draws nothing; a background
- * executor's card stays empty, as its result arrives as its own message. A
- * finished blocking executor leaves one line in the transcript, plus the
- * outcome or, expanded, its report.
+ * The dock shows live executors. Background results arrive as messages.
+ * A finished blocking executor leaves a summary and an expandable report.
  */
 export function cardLines(d: CardDetails, expanded: boolean, paint: Paint): string[] {
   if (d.background || d.phase === "queued" || d.phase === "running" || d.phase === "checking") return [];
@@ -498,10 +495,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   type DelegateParams = {
     task: string;
     verify?: string[];
-    mode?: "edit" | "readonly";
     files?: string[];
     idleTimeoutMs?: number;
-    taskId?: string;
   };
 
   /** Append declared write scope and resolved verification commands to the executor system prompt only when present. */
@@ -519,7 +514,6 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     return extras.length ? `${base}\n\n${extras.join("\n\n")}` : base;
   }
 
-  /** Run one delegation to completion: queue, executor, checks, result. */
   /** Record a finished run in the coordinator's session; once per run, only if it started a session. */
   function appendRecord(record: ExecutorRecord, run: ExecutorRun, result: ExecutionResult | undefined, files: string[]): void {
     if (!record.sessionId || record.recorded) return;
@@ -547,8 +541,10 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
   ): Promise<ToolText> {
     const config = cfg();
     const executor = config.orchestrator.executor;
-    const mode: "edit" | "readonly" = params.mode === "readonly" ? "readonly" : "edit";
-    const declaredFiles = params.files?.map((f) => f.trim()).filter(Boolean);
+    const { taskId, mode = "edit" } = record;
+    const files = params.files?.map((file) => file.trim()).filter(Boolean);
+    const taskFiles = taskId ? tasks.get(taskId)?.files : undefined;
+    const declaredFiles = mode === "readonly" ? undefined : files?.length ? files : taskFiles;
     const maxTurns = executor.maxTurns;
     const idleTimeoutMs = params.idleTimeoutMs !== undefined && Number.isFinite(params.idleTimeoutMs)
       ? Math.max(0, Math.floor(params.idleTimeoutMs))
@@ -569,27 +565,34 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       registry.update(record, { phase: "failed", outcome: prompt.error });
       return text(`${header}: did not run: ${prompt.error}`, cardDetails(record), { isError: true });
     }
-    const slot = await gate.executor(signal, mode === "readonly" ? undefined : declaredFiles);
+    const slot = await gate.executor(signal, declaredFiles, ctx.cwd);
     if (!slot) {
       registry.update(record, { phase: "stopped", outcome: "stopped before it started" });
       return text(`${header}: cancelled before it started.`, cardDetails(record));
     }
-    const overlapRecord = mode === "readonly" ? undefined : gate.begin();
-    registry.update(record, { phase: "running", startedAt: overlapRecord?.startedAt ?? Date.now(), maxTurns });
-    if (params.taskId && tasks.get(params.taskId)) {
-      tasks.update(params.taskId, { status: "in_progress", owner: `#${record.id} ${record.label}` });
-      persistTasks();
+    // A prerequisite can reopen while this executor waits for a slot.
+    const blocked = taskId && tasks.delegationError(taskId);
+    if (blocked) {
+      slot.release();
+      registry.update(record, { phase: "failed", outcome: blocked });
+      return text(`${header}: did not run: ${blocked}`, cardDetails(record), { isError: true });
     }
-    const systemPrompt = buildExecutorSystemPrompt(prompt.body, mode, declaredFiles, runnable, commands);
+    const overlapRecord = mode === "readonly" ? undefined : gate.begin();
     let run: ExecutorRun | undefined;
     try {
       try {
+        registry.update(record, { phase: "running", startedAt: overlapRecord?.startedAt ?? Date.now(), maxTurns });
+        if (taskId) {
+          tasks.update(taskId, { status: "in_progress", owner: `#${record.id} ${record.label}` });
+          persistTasks();
+        }
+        const systemPrompt = buildExecutorSystemPrompt(prompt.body, mode, declaredFiles, runnable, commands);
         const codemode = resolveExecutorCodemode(executor.codemode, agentDir);
         run = await runSessionExecutor({
           sessions: (options.sessions ?? piSessionFactory)(ctx),
           role, cwd: ctx.cwd, systemPrompt, wrapUp: prompt.frontmatter.wrapUp, task: params.task,
           maxTurns, timeoutMs: executor.timeoutMs, idleTimeoutMs,
-          declaredFiles: mode === "readonly" ? undefined : declaredFiles,
+          declaredFiles,
           tools: mode === "readonly" ? READONLY_TOOLS : undefined,
           codemode,
           signal,
@@ -675,8 +678,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       const failed = result.status !== "completed" || result.verificationState === "failed";
       registry.update(record, { phase: result.status === "cancelled" ? "stopped" : failed ? "failed" : "done", outcome: outcomeLine(result) });
       let taskNote = "";
-      if (params.taskId && tasks.get(params.taskId)) {
-        const updated = tasks.update(params.taskId, {
+      if (taskId && tasks.get(taskId)) {
+        const updated = tasks.update(taskId, {
           status: failed ? "failed" : "completed",
           owner: record.sessionId ?? `#${record.id}`,
           note: outcomeLine(result),
@@ -701,8 +704,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
       const usage = run ? host.settle(run.ledger, "executor", role.ref) : undefined;
       const message = error instanceof Error ? error.message : String(error);
       registry.update(record, { phase: "failed", outcome: `error: ${message}` });
-      if (params.taskId && tasks.get(params.taskId)) {
-        tasks.update(params.taskId, { status: "failed", note: message });
+      if (taskId && tasks.get(taskId)) {
+        tasks.update(taskId, { status: "failed", note: message });
         persistTasks();
       }
       if (run) appendRecord(record, run, undefined, run.touchedFiles.map((file) => relative(ctx.cwd, file) || file));
@@ -881,7 +884,8 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
           return text((error as Error).message, { error: (error as Error).message }, { isError: true });
         }
       }
-      const ready = tasks.ready();
+      const assigned = new Set(registry.active().map((record) => record.taskId));
+      const ready = tasks.ready().filter((task) => !assigned.has(task.id));
       const readyLine = ready.length > 0 ? `\n\nReady to delegate: ${ready.map((t) => `[${t.id}] ${t.title}`).join(", ")}` : "";
       return text(`${tasks.format()}${readyLine}`, { count: tasks.list().length });
     },
@@ -899,12 +903,12 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         description: "edit (default: read/bash/edit/write + checks) or readonly (read/grep/find/ls only, no checks, conflict-free parallel research).",
       })),
       files: Type.Optional(Type.Array(Type.String(), {
-        description: "Owned file or directory paths for this executor. Parallel edit executors with overlapping scopes are serialized automatically.",
+        description: "File or directory paths for this edit. Defaults to the board task's files. Overlapping edits run in sequence.",
       })),
       verify: Type.Optional(Type.Array(Type.String(), { description: "Check ids from the configured verification commands, run after the executor. Pass [] to skip checks." })),
       model: Type.Optional(Type.String({ description: "Optional model override (provider/modelId) for this executor." })),
       idleTimeoutMs: Type.Optional(Type.Number({ description: "Optional idle watchdog override in ms for this executor (0 disables idle timeout for long silent commands)." })),
-      taskId: Type.Optional(Type.String({ description: "Optional task board id (e.g. 'T1') to mark in_progress and completed/failed automatically." })),
+      taskId: Type.Optional(Type.String({ description: "Board task id (e.g. 'T1'). Complete its prerequisites first. Only one live executor can own each task." })),
       background: Type.Optional(Type.Boolean({ description: "Return at once; deliver the result as a later message. Default false." })),
       resume: Type.Optional(Type.String({
         description: "Continue an earlier executor's conversation: its `resume handle:` id (or a unique prefix). `task` is then the follow-up instruction.",
@@ -912,7 +916,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     }),
 
     // The tool draws its own frame, so an empty card takes no rows at all:
-    // running executors show only in the `● Executors` tree.
+    // the dock shows running executors.
     renderShell: "self",
 
     renderCall() {
@@ -946,11 +950,21 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
         if (typeof target === "string") return text(target, { error: target }, { isError: true });
         resume = target;
       }
+      const taskId = params.taskId?.trim();
+      if (taskId !== undefined) {
+        const error = tasks.delegationError(taskId);
+        if (error) return text(error, { error }, { isError: true });
+        const owner = registry.active().find((other) => other.taskId === taskId);
+        if (owner) {
+          const reason = `Task "${taskId}" is already assigned to executor #${owner.id} (${owner.phase}).`;
+          return text(reason, { error: reason }, { isError: true });
+        }
+      }
       const label = params.label?.trim() || (resume ? resume.label : params.task.trim().split("\n")[0]!.slice(0, 60));
       const record = registry.create({
         label, task: params.task, model: role.ref, thinking: formatThinking(role),
         background: params.background === true, mode: params.mode === "readonly" ? "readonly" : "edit",
-        ...(params.taskId?.trim() ? { taskId: params.taskId.trim() } : {}),
+        taskId,
         maxTurns: executor.maxTurns,
       });
 

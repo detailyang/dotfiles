@@ -342,6 +342,20 @@ test("executor records written files and shell use without Git, and returns its 
   assert.equal(gitContext(cwd), undefined);
 });
 
+test("write scope accepts absolute paths and only covers descendants of the declared path", async (t) => {
+  const cwd = tempDir(t);
+  const fake = fakeSessions(cwd, [
+    () => toolCall("write", { path: "a.txt", content: "ok" }),
+    () => toolCall("write", { path: "b.txt", content: "outside" }),
+    () => message([{ type: "text", text: "done" }]),
+  ]);
+  const run = await runSessionExecutor({
+    sessions: fake.factory, role: { model: model("cheap"), thinking: "off", ref: "magpie/cheap" },
+    cwd, systemPrompt: "", task: "edit", declaredFiles: [join(cwd, "a.txt"), "b.txt/child"],
+  });
+  assert.deepEqual(run.outOfScopeFiles, [join(cwd, "b.txt")]);
+});
+
 test("at the turn cap the executor is asked to wrap up, then stopped after the grace turns", async (t) => {
   const cwd = tempDir(t);
   const role = { model: model("cheap"), thinking: "off" as const, ref: "magpie/cheap" };

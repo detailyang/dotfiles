@@ -180,6 +180,112 @@ test("FleetView keys select rows, open one, stop with x, and return to the promp
   assert.equal(h.statuses.get("pi-profile-badge"), undefined);
 });
 
+test("selection follows the executor when earlier rows expire and never transfers a stop to its neighbor", async () => {
+  const h = harness();
+  const first = h.add("first");
+  const selected = h.add("selected");
+  const last = h.add("last");
+  h.key(DOWN);
+  h.key(DOWN);
+  h.registry.update(first, { phase: "done", endedAt: Date.now() - 60_000 });
+  assert.match(h.render().join("\n"), /┃ ● selected/);
+  h.key(ENTER);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.opened, [selected.id]);
+  h.registry.update(selected, { phase: "done", endedAt: Date.now() - 60_000 });
+  h.key("x");
+  assert.equal(last.controller.signal.aborted, false);
+  assert.doesNotMatch(h.render().join("\n"), /┃/);
+  h.fleet.dispose();
+});
+
+test("a long task tree bounds its height and keeps the focused executor and its task visible", () => {
+  const registry = new ExecutorRegistry();
+  const tasks = Array.from({ length: 24 }, (_, i) => ({ id: `T${i}`, title: `任务 ${i}`, status: "in_progress" as const }));
+  const rows = tasks.map(({ id }) => registry.create({ ...spec(`worker-${id}`), taskId: id }));
+  for (const row of rows) registry.update(row, { phase: "running" });
+  for (const selected of [0, 12, 23]) {
+    const selectedId = rows[selected]!.id;
+    const lines = fleetLines(rows, { selectedId }, paint, 40, 0, undefined, { tasks });
+    assert.ok(lines.length <= 12, `got ${lines.length} rows`);
+    assert.ok(lines.every((line) => visibleWidth(line) <= 40));
+    assert.ok(lines.some((line) => line.includes(`T${selected}  任务 ${selected}`)));
+    assert.ok(lines.some((line) => line.includes(`┃ › ● worker-T${selected}`)));
+    assert.match(lines.join("\n"), /more/);
+  }
+});
+
+test("narrow task rows keep the title beside dependencies and do not advertise queued work as ready", () => {
+  const registry = new ExecutorRegistry();
+  const queued = registry.create({ ...spec("审查测试"), taskId: "T4" });
+  const tasks = [
+    { id: "T3", title: "补充测试", status: "blocked" as const, waitingOn: ["T1", "T2", "build-configuration"] },
+    { id: "T4", title: "检查文档", status: "pending" as const },
+  ];
+  for (const width of [20, 32, 45, 80]) {
+    const lines = fleetLines([queued], {}, paint, width, 0, undefined, { tasks });
+    assert.ok(lines.every((line) => visibleWidth(line) <= width));
+    assert.match(lines[0]!, /○ T3/);
+    if (width >= 32) assert.match(lines[0]!, /补充测试.*T1/);
+    assert.doesNotMatch(lines[1]!, /ready/);
+  }
+});
+
+test("very narrow docks keep selection and task ids ahead of token counts and status text", () => {
+  const registry = new ExecutorRegistry();
+  const row = registry.create({ ...spec("检查\n文档"), taskId: "T32" });
+  registry.update(row, { phase: "running", tokens: 103_600 });
+  const tasks = [{ id: "T32", title: "检查\n文档", status: "in_progress" as const },
+    { id: "T33", title: "Build", status: "failed" as const }];
+  for (const width of [12, 20, 48]) {
+    const lines = fleetLines([row], { selectedId: row.id }, paint, width, 0, undefined, { tasks });
+    assert.match(lines[1]!, /┃ › ●/);
+    assert.match(lines[2]!, /T33/);
+    assert.ok(lines.every((line) => !line.includes("\n") && visibleWidth(line) <= width));
+  }
+});
+
+test("independently rendered executors get distinct colors when they share the dock", () => {
+  const registry = new ExecutorRegistry();
+  const rows = Array.from({ length: 11 }, (_, index) => registry.create(spec(String(index))));
+  const ansi = { ...paint, fg: (_color: string, text: string) => `\x1b[34m${text}\x1b[39m` };
+  for (const row of rows) {
+    registry.update(row, { phase: "running" });
+    fleetLines([row], {}, ansi, 80);
+  }
+  for (const a of rows) for (const b of rows) {
+    if (a.id >= b.id) continue;
+    const colors = fleetLines([a, b], {}, ansi, 80).map((line) => /38;2;([\d;]+)m●/.exec(line)?.[1]);
+    assert.notEqual(colors[0], colors[1]);
+  }
+});
+
+test("a static board stops redrawing after the last executor disappears", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const registry = new ExecutorRegistry();
+  const fleet = new FleetView(registry, async () => {}, undefined, () => ({
+    tasks: [{ id: "T1", title: "Docs", status: "pending" }],
+  }));
+  let renders = 0;
+  fleet.attach({
+    setWidget: (_key, content) => {
+      if (typeof content === "function") content({ requestRender: () => renders++ } as never, paint as never);
+    },
+    onTerminalInput: () => () => {}, getEditorText: () => "",
+  });
+  const worker = registry.create(spec("active"));
+  registry.update(worker, { phase: "running" });
+  const live = renders;
+  t.mock.timers.tick(500);
+  assert.ok(renders > live);
+  registry.update(worker, { phase: "done" });
+  t.mock.timers.tick(5_000);
+  const idle = renders;
+  t.mock.timers.tick(5_000);
+  assert.equal(renders, idle);
+  fleet.dispose();
+});
+
 test("finished executors linger in FleetView, then it clears", () => {
   const h = harness();
   const a = h.add("a");
@@ -197,11 +303,11 @@ test("fleet lines scroll past five rows and never exceed the width", () => {
     registry.update(record, { phase: "running", startedAt: 0 });
     return record;
   });
-  const lines = fleetLines(rows, { active: true, selected: 8 }, paint, 80, 1_000);
+  const lines = fleetLines(rows, { selectedId: rows[7]!.id }, paint, 80, 1_000);
   assert.match(lines.join("\n"), /↑ 3 more/);
-  assert.equal(fleetLines(rows.slice(0, 2), { active: true, selected: 8 }, paint, 300).filter((line) => line.includes("label")).length, 2,
+  assert.equal(fleetLines(rows.slice(0, 2), { selectedId: rows[7]!.id }, paint, 300).filter((line) => line.includes("label")).length, 2,
     "a selection past rows that aged out still renders");
-  for (const width of [20, 40, 80]) for (const line of fleetLines(rows, { active: true, selected: 1 }, paint, width)) assert.ok(visibleWidth(line) <= width, line);
+  for (const width of [20, 40, 80]) for (const line of fleetLines(rows, { selectedId: rows[1]!.id }, paint, width)) assert.ok(visibleWidth(line) <= width, line);
 });
 
 test("the viewer shows the transcript, steers with Enter, stops with x twice, and closes with Esc", () => {
@@ -295,7 +401,7 @@ test("advisor rows use their own names, publish call budget status without consu
   record.session = fakeSession([{ role: "user", content: "q", timestamp: 0 }]).session;
   registry.update(record, { phase: "running", startedAt: Date.now() });
   assert.equal(widgetLines([record], paint, 100, Date.now(), ADVISOR_NAMES)[0], "● Advisor");
-  const dock = fleetLines([record], { active: false, selected: 0 }, paint, 100, Date.now(), ADVISOR_NAMES, { badge: "1/3 calls" });
+  const dock = fleetLines([record], {}, paint, 100, Date.now(), ADVISOR_NAMES, { badge: "1/3 calls" });
   assert.equal(dock.length, 1);
   assert.match(dock[0]!, /Pratt or descent\?/);
   assert.doesNotMatch(dock.join("\n"), /── Advisor|consulting|manage|enter view|x stop|⎿/);
@@ -415,27 +521,27 @@ test("FleetView renders Scheme D unified task tree with nested executors, orphan
     assert.ok(match, `expected 24-bit RGB ● in: ${JSON.stringify(line)}`);
     return match[1]!;
   });
-  const firstPass = extractRgb(fleetLines(five, { active: false, selected: 0 }, ansiPaint, 100, 0));
+  const firstPass = extractRgb(fleetLines(five, {}, ansiPaint, 100, 0));
   assert.equal(new Set(firstPass).size, 5, `expected 5 distinct RGB colors, got: ${firstPass.join(", ")}`);
-  const secondPass = extractRgb(fleetLines(five, { active: false, selected: 0 }, ansiPaint, 100, 200));
+  const secondPass = extractRgb(fleetLines(five, {}, ansiPaint, 100, 200));
   assert.deepEqual(secondPass, firstPass, "same executors keep stable colors across renders");
 
   // Semantic activity colors & animated thinking dots.
   const fgCalls: Array<[string, string]> = [];
   const recPaint = { fg: (color: string, t: string) => { fgCalls.push([color, t]); return t; }, bold: (t: string) => t };
-  const t0 = fleetLines([child], { active: false, selected: 0 }, recPaint, 100, startedAt + 140_000).join("\n");
+  const t0 = fleetLines([child], {}, recPaint, 100, startedAt + 140_000).join("\n");
   assert.match(t0, /thinking\.{1,3}/);
   assert.ok(fgCalls.some(([c, t]) => c === "muted" && /^thinking\.{1,3}$/.test(t)));
 
   fgCalls.length = 0;
   child.activeTools.set("c1", "codemode");
-  const cm = fleetLines([child], { active: false, selected: 0 }, recPaint, 100, startedAt + 140_000).join("\n");
+  const cm = fleetLines([child], {}, recPaint, 100, startedAt + 140_000).join("\n");
   assert.match(cm, /codemode/);
   assert.ok(fgCalls.some(([c, t]) => c === "accent" && t.includes("codemode")));
 
   fgCalls.length = 0;
   child.activeTools.set("c1", "read");
-  fleetLines([child], { active: false, selected: 0 }, recPaint, 100, startedAt + 140_000);
+  fleetLines([child], {}, recPaint, 100, startedAt + 140_000);
   assert.ok(fgCalls.some(([c, t]) => c === "mdLink" && t.includes("reading")));
   child.activeTools.clear();
 
@@ -451,7 +557,7 @@ test("FleetView renders Scheme D unified task tree with nested executors, orphan
   ];
   const activeRec = registry.create({ ...spec("Run T8"), taskId: "T8" });
   registry.update(activeRec, { phase: "running", startedAt: Date.now() });
-  const folded = fleetLines([activeRec], { active: false, selected: 0 }, paint, 64, Date.now(), undefined, { tasks: manyTasks });
+  const folded = fleetLines([activeRec], {}, paint, 64, Date.now(), undefined, { tasks: manyTasks });
   assert.match(folded[0]!, /✓ 2 completed/);
   assert.ok(folded.some((l) => l.includes("Run T8")), "running executor stays visible");
   for (const line of folded) assert.ok(visibleWidth(line) <= 64, line);
