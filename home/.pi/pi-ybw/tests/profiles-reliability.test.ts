@@ -209,6 +209,46 @@ test("Outbox preserves messages if coordinator turns busy during hold or send th
   outbox.dispose();
 });
 
+test("Outbox retries automatically after send throws and dispose cancels pending retry timers", async () => {
+  // 1) Transient throw re-arms retry timer and delivers automatically without any external trigger.
+  let attempts = 0;
+  const delivered: string[] = [];
+  const outbox = new Outbox<number>((m) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("transient send failure");
+    delivered.push(m.content);
+  }, () => false, { holdMs: 10, retryBaseMs: 25, maxRetries: 5 });
+
+  outbox.add("bg-retry", 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(attempts, 1, "initial flush attempted and failed");
+  assert.equal(delivered.length, 0);
+  assert.equal(outbox.size, 1, "item stays queued for automatic retry");
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(attempts, 2, "retry timer fired automatically");
+  assert.deepEqual(delivered, ["bg-retry"]);
+  assert.equal(outbox.size, 0);
+  outbox.dispose();
+
+  // 2) dispose() cancels pending retry timer so no further send attempts occur.
+  let disposedAttempts = 0;
+  const disposedOutbox = new Outbox<number>(() => {
+    disposedAttempts += 1;
+    throw new Error("still failing");
+  }, () => false, { holdMs: 10, retryBaseMs: 30, maxRetries: 5 });
+
+  disposedOutbox.add("bg-cancel", 2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(disposedAttempts, 1);
+  assert.equal(disposedOutbox.size, 1);
+
+  disposedOutbox.dispose();
+  assert.equal(disposedOutbox.size, 0);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(disposedAttempts, 1, "dispose must cancel pending retry timer");
+});
+
 test("runSessionExecutor aborts stalled executors via idleTimeoutMs and detects out-of-scope edits", async () => {
   let aborted = false;
   const stallFactory: SessionFactory = {
