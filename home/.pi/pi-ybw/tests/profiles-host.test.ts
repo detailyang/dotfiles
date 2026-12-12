@@ -96,7 +96,7 @@ test("the advisor refuses when it is the session model, without spending a call"
 test("pi-orchestrator hides write tools from the coordinator and blocks them if called (C6)", (t) => {
   const f = fixture(t);
   const listed = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"]);
-  assert.deepEqual(listed.requests[0]!.tools, ["read", "manage_executors", "delegate_executor", "grep", "find", "ls"]);
+  assert.deepEqual(listed.requests[0]!.tools, ["read", "manage_executors", "delegate_executor", "grep", "find", "ls", "codemode"]);
   assert.ok(listed.requests[0]!.sections.includes("pi_orchestrator_profile"));
 
   const blocked = f.run(["-e", ORCHESTRATOR, "--no-session", "-p", "hi"], {
@@ -253,7 +253,8 @@ test("edited agent.md files reach the model: executor body, coordinator section,
   });
   const coordinator = orchestrated.requests.find((request) => request.model === "main")!;
   assert.match(coordinator.sectionText.pi_orchestrator_profile!, /^<pi_orchestrator_profile>\nEDITED coordinator section; checks: ok, bad\.\n<\//);
-  assert.equal(coordinator.descriptions.delegate_executor, "EDITED delegate description.");
+  assert.equal(coordinator.descriptions.delegate_executor,
+    "EDITED delegate description.\n\nCodemode: `tools.delegate_executor(args)` resolves to a string.");
   const executor = orchestrated.requests.find((request) => request.model === "cheap")!;
   // Pi sends a custom system prompt as the `preamble` section.
   const executorPrompt = executor.system + Object.values(executor.sectionText).join("\n");

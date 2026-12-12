@@ -9,7 +9,7 @@ there is no mode switch.
 | --- | --- | --- | --- |
 | `pi` | your default | Pi's tools | Pi's default |
 | `pi-advisor` | your default, never changed | Pi's tools + `ask_advisor` | `~/.pi/agent/sessions-advisor` |
-| `pi-orchestrator` | coordinator model for new sessions | `read`, `grep`, `find`, `ls` + `delegate_executor`, `manage_executors` | `~/.pi/agent/sessions-orchestrator` |
+| `pi-orchestrator` | coordinator model for new sessions | `read`, `grep`, `find`, `ls`, `codemode` + `delegate_executor`, `manage_executors` | `~/.pi/agent/sessions-orchestrator` |
 
 All other arguments pass through, so `-p`, `--mode json|rpc`, `-c`, and `-r`
 work as in `pi`. An explicit `--session-dir` or `--no-session` replaces the
@@ -254,7 +254,7 @@ custom providers, model groups, and OAuth work through Pi's own registry.
 | `advisor.maxCallsPerSession` | 0 (unlimited) |
 | `advisor.maxRetries` / `advisor.nudgeAfterFailures` | 2 / 2 |
 | `advisor.timeoutMs` | 600000 |
-| `orchestrator.coordinator.allowedTools` | `read`, `grep`, `find`, `ls` |
+| `orchestrator.coordinator.allowedTools` | `read`, `grep`, `find`, `ls`, `codemode` |
 | `orchestrator.coordinator.cacheWarm` | `true` |
 | `orchestrator.coordinator.cacheWarmTtlSec` | 300 |
 | `orchestrator.coordinator.cacheWarmMaxActiveSec` | 5400 |
