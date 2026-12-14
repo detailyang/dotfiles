@@ -195,6 +195,7 @@ export default function orchestratorProfile(pi: ExtensionAPI, options: {
     },
   });
   const cacheWarm = ensureSharedCacheWarm(pi, {
+    owner: "orchestrator",
     enabled: () => host.config.orchestrator.coordinator.cacheWarm,
     ttlSec: () => host.config.orchestrator.coordinator.cacheWarmTtlSec,
     maxActiveSec: () => host.config.orchestrator.coordinator.cacheWarmMaxActiveSec,

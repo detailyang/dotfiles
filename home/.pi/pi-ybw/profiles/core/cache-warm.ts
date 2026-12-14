@@ -41,9 +41,11 @@ export const DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC = 5_400;
 export const BUILTIN_IDLE_CAP_MS = 30 * 60_000;
 export const DEFAULT_FALLBACK_RETRY_DELAY_MS = 10_000;
 export const RTT_COMPENSATION_THRESHOLD_MS = 10_000;
+export const MIN_RESCHEDULE_DELAY_MS = 30_000;
 export const MAX_WARM_HISTORY = 30;
 export const CACHE_WARM_CONTROLLER_SYMBOL = Symbol.for("pi.ybw.cacheWarmController");
 
+const CACHE_WARM_PROBE_CHANNEL = "pi.ybw.cacheWarm.probe";
 const MISSING = Symbol("missing-prompt-cache");
 
 export interface CacheWarmModel {
@@ -78,6 +80,8 @@ export interface CacheWarmSnapshot {
 }
 
 export interface CacheWarmOptions {
+  /** Logical extension owner (e.g. "cache-warm", "orchestrator") to distinguish co-loaded extensions from /reload. */
+  owner?: string;
   enabled: () => boolean;
   ttlSec: () => number;
   /** Max elapsed time (seconds) to keep cache warm while executors are active; 0 disables >30m extension. Default 5400 (1h30m). */
@@ -96,6 +100,7 @@ export interface CacheWarmOptions {
 
 export interface CacheWarmController {
   readonly runtimeKey: object;
+  readonly owners: Set<string>;
   isEnabled(): boolean;
   ttlSec(): number;
   maxActiveSec(): number;
@@ -146,15 +151,34 @@ export function setSharedCacheWarmController(controller: CacheWarmController | u
   else delete g[CACHE_WARM_CONTROLLER_SYMBOL];
 }
 
+function probeSharedBus(pi: ExtensionAPI): CacheWarmController | undefined {
+  const events = (pi as { events?: { emit?: (channel: string, data: unknown) => void } }).events;
+  if (typeof events?.emit !== "function") return undefined;
+  try {
+    const token: { hit?: CacheWarmController } = {};
+    events.emit(CACHE_WARM_PROBE_CHANNEL, token);
+    return token.hit;
+  } catch {
+    return undefined;
+  }
+}
+
 export function ensureSharedCacheWarm(
   pi: ExtensionAPI,
   options: CacheWarmOptions,
 ): CacheWarmController {
   const runtimeKey: object = (pi as { events?: object }).events ?? pi;
-  const existing = getSharedCacheWarmController();
-  if (existing && existing.runtimeKey === runtimeKey) {
+  const probed = probeSharedBus(pi);
+  const existing = probed ?? getSharedCacheWarmController();
+  const sameRuntime = existing !== undefined && (existing === probed || existing.runtimeKey === runtimeKey);
+  const owner = options.owner;
+  if (existing && sameRuntime && (!owner || !existing.owners.has(owner))) {
+    if (owner) existing.owners.add(owner);
     existing.configure(options);
     return existing;
+  }
+  if (existing) {
+    existing.dispose();
   }
   const controller = installOrchestratorCacheWarm(pi, options);
   setSharedCacheWarmController(controller);
@@ -584,7 +608,8 @@ export function installOrchestratorCacheWarm(
       scheduleFallback(false, retryDelayMs(), true, false);
     } else {
       const timings = computeFallbackTimings(req);
-      const nextWaitMs = timings ? Math.max(1, thisWarmStartAt + timings.delayMs - now()) : undefined;
+      const minRescheduleMs = timings && timings.delayMs >= 60_000 ? MIN_RESCHEDULE_DELAY_MS : 1;
+      const nextWaitMs = timings ? Math.max(minRescheduleMs, thisWarmStartAt + timings.delayMs - now()) : undefined;
       scheduleFallback(false, nextWaitMs, false, false);
     }
   };
@@ -630,10 +655,14 @@ export function installOrchestratorCacheWarm(
     opts = { ...opts, ...next };
   };
 
+  let unsubscribeProbe: (() => void) | undefined;
+
   const dispose = (): void => {
     disposed = true;
     lastBuiltinDecisionAt = undefined;
     lastFallbackStartAt = undefined;
+    unsubscribeProbe?.();
+    unsubscribeProbe = undefined;
     cancelFallback();
     captured = undefined;
     restoreAll();
@@ -762,9 +791,11 @@ export function installOrchestratorCacheWarm(
   });
 
   const runtimeKey: object = (pi as { events?: object }).events ?? pi;
+  const owners = new Set<string>(initialOptions.owner ? [initialOptions.owner] : []);
 
   const controller: CacheWarmController = {
     runtimeKey,
+    owners,
     isEnabled,
     ttlSec,
     maxActiveSec,
@@ -775,5 +806,19 @@ export function installOrchestratorCacheWarm(
     setEnabled,
     dispose,
   };
+
+  const events = (pi as { events?: { on?: (channel: string, handler: (data: unknown) => void) => () => void } }).events;
+  if (typeof events?.on === "function") {
+    try {
+      unsubscribeProbe = events.on(CACHE_WARM_PROBE_CHANNEL, (payload: unknown) => {
+        if (!disposed && payload && typeof payload === "object") {
+          (payload as { hit?: CacheWarmController }).hit = controller;
+        }
+      });
+    } catch {
+      // Ignore if event bus does not support subscriptions.
+    }
+  }
+
   return controller;
 }

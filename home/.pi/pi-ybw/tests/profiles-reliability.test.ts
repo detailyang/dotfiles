@@ -1196,3 +1196,94 @@ test("orchestrator coordinator keeps codemode in loadout and blocks write/bash b
     assert.ok(nested.some((r: any) => r?.block === true), `expected ${name} nested codemode call to be blocked`);
   }
 });
+
+test("cacheWarmExtension /reload disposes previous controller timer without session_shutdown and shares one controller across wrapped pi.events", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { default: cacheWarmExtension } = await import("../extensions/cache-warm/index.ts");
+  const { setSharedCacheWarmController } = await import("../profiles/core/cache-warm.ts");
+  setSharedCacheWarmController(undefined);
+  t.after(() => setSharedCacheWarmController(undefined));
+
+  const agentDir = tempDir(t);
+  installPrompts(agentDir);
+  writeFileSync(
+    join(agentDir, "profiles", "config.json"),
+    JSON.stringify({
+      orchestrator: { coordinator: { cacheWarm: true, cacheWarmTtlSec: 280, cacheWarmMaxActiveSec: 5_400 } },
+    }),
+  );
+
+  // Simulate Pi's loader.js: each extension gets a freshly allocated { emit, on } wrapper over the shared EventEmitter.
+  const makeWrappedBus = (emitter: InstanceType<typeof EventEmitter>) => ({
+    emit: (channel: string, data: unknown) => emitter.emit(channel, data),
+    on: (channel: string, handler: (data: unknown) => void) => {
+      emitter.on(channel, handler);
+      return () => emitter.off(channel, handler);
+    },
+  });
+
+  const makeMockPi = (emitter: InstanceType<typeof EventEmitter>) => {
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const commands = new Map<string, any>();
+    const pi: any = {
+      events: makeWrappedBus(emitter),
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand(name: string, cmd: any) {
+        commands.set(name, cmd);
+      },
+      registerTool() {},
+      registerMessageRenderer() {},
+      getAllTools: () => [],
+      getActiveTools: () => [],
+    };
+    return { pi, handlers, commands };
+  };
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const bus1 = new EventEmitter();
+    const first = makeMockPi(bus1);
+    const orch1 = makeMockPi(bus1);
+    const ctrl1 = cacheWarmExtension(first.pi, { agentDir });
+    orchestratorProfile(orch1.pi, { agentDir });
+    assert.equal(orch1.commands.has("warm"), false, "orchestrator must reuse cache-warm controller across distinct pi.events wrappers on same bus");
+
+    const oldCalls: number[] = [];
+    const oldCtx: any = {
+      model: { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } },
+      sessionManager: { getSessionId: () => "sess-reload-1" },
+      modelRegistry: {
+        streamSimple() {
+          oldCalls.push(1);
+          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 100, cacheWrite: 0, cost: { total: 0 } } }) };
+        },
+      },
+    };
+    for (const fn of first.handlers.get("context_with_system") ?? []) {
+      await fn({ messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, oldCtx);
+    }
+    for (const fn of first.handlers.get("agent_end") ?? []) {
+      await fn({ messages: [] }, oldCtx);
+    }
+    assert.ok(ctrl1.snapshot().nextWarmAt !== undefined, "old controller must have an armed fallback timer before /reload");
+
+    // Simulate /reload WITHOUT firing session_shutdown on the old controller, with a fresh ExtensionAPI & event bus.
+    const bus2 = new EventEmitter();
+    const reloaded = makeMockPi(bus2);
+    const ctrl2 = cacheWarmExtension(reloaded.pi, { agentDir });
+    assert.notEqual(ctrl2, ctrl1, "/reload must install a fresh controller");
+    assert.equal(ctrl1.snapshot().nextWarmAt, undefined, "old controller's pending fallback timer must be cleared on /reload");
+
+    // Advance past the old controller's scheduled warm time (~267.4s) and confirm it does NOT fire.
+    t.mock.timers.tick(280_000);
+    await Promise.resolve();
+    assert.equal(oldCalls.length, 0, "disposed pre-/reload controller must NOT fire its fallback timer");
+    ctrl2.dispose();
+  } finally {
+    t.mock.timers.reset();
+  }
+});

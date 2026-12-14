@@ -9,6 +9,7 @@ export default function cacheWarmExtension(
   const agentDir = options.agentDir ?? defaultAgentDir();
   const { config } = loadConfig(agentDir);
   return ensureSharedCacheWarm(pi, {
+    owner: "cache-warm",
     enabled: () => config.orchestrator.coordinator.cacheWarm,
     ttlSec: () => config.orchestrator.coordinator.cacheWarmTtlSec,
     maxActiveSec: () => config.orchestrator.coordinator.cacheWarmMaxActiveSec,
