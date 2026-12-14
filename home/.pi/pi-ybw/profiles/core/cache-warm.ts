@@ -40,6 +40,7 @@ export const DEFAULT_CACHE_WARM_TTL_SEC = 300;
 export const DEFAULT_CACHE_WARM_MAX_ACTIVE_SEC = 5_400;
 export const BUILTIN_IDLE_CAP_MS = 30 * 60_000;
 export const DEFAULT_FALLBACK_RETRY_DELAY_MS = 10_000;
+export const RTT_COMPENSATION_THRESHOLD_MS = 10_000;
 export const MAX_WARM_HISTORY = 30;
 export const CACHE_WARM_CONTROLLER_SYMBOL = Symbol.for("pi.ybw.cacheWarmController");
 
@@ -336,6 +337,7 @@ export function installOrchestratorCacheWarm(
   let nextWarmAt: number | undefined;
   let lastWarmAt: number | undefined;
   let lastBuiltinDecisionAt: number | undefined;
+  let lastFallbackStartAt: number | undefined;
   let lastFallbackWarmAt: number | undefined;
   let stopReason: string | undefined;
   let inFlightController: AbortController | undefined;
@@ -424,7 +426,7 @@ export function installOrchestratorCacheWarm(
     return { delayMs, bufferMs };
   };
 
-  const scheduleFallback = (withBuffer: boolean, customWaitMs?: number, isRetry = false): void => {
+  const scheduleFallback = (withBuffer: boolean, customWaitMs?: number, isRetry = false, postBuffer = false): void => {
     if (fallbackTimer !== undefined) {
       clearTimeout(fallbackTimer);
       fallbackTimer = undefined;
@@ -459,12 +461,12 @@ export function installOrchestratorCacheWarm(
     fallbackTimer = setTimeout(() => {
       fallbackTimer = undefined;
       nextWarmAt = undefined;
-      void runFallbackWarm(isRetry);
+      void runFallbackWarm(isRetry, postBuffer);
     }, waitMs);
     fallbackTimer.unref?.();
   };
 
-  const runFallbackWarm = async (isRetry = false): Promise<void> => {
+  const runFallbackWarm = async (isRetry = false, postBuffer = false): Promise<void> => {
     const req = captured;
     if (disposed || !isEnabled() || !req) return;
     if (!canWarmAt(req, now())) {
@@ -475,16 +477,19 @@ export function installOrchestratorCacheWarm(
       stopReason = "request not replayable";
       return;
     }
-    if (lastBuiltinDecisionAt !== undefined) {
+    if (!postBuffer && lastBuiltinDecisionAt !== undefined) {
       const persistedWarmAt = latestPersistedWarmAt(req.getEntries);
       if (persistedWarmAt !== undefined && persistedWarmAt > lastBuiltinDecisionAt) {
+        const rttMs = persistedWarmAt - lastBuiltinDecisionAt;
         lastWarmAt = lastWarmAt !== undefined ? Math.max(lastWarmAt, persistedWarmAt) : persistedWarmAt;
-        const timings = computeFallbackTimings(req);
-        if (timings) {
-          const remainingWaitMs = persistedWarmAt + timings.delayMs + timings.bufferMs - now();
-          if (remainingWaitMs > 0) {
-            scheduleFallback(true, remainingWaitMs, isRetry);
-            return;
+        if (rttMs <= RTT_COMPENSATION_THRESHOLD_MS) {
+          const timings = computeFallbackTimings(req);
+          if (timings) {
+            const remainingWaitMs = persistedWarmAt + timings.delayMs + timings.bufferMs - now();
+            if (remainingWaitMs > 0) {
+              scheduleFallback(true, remainingWaitMs, isRetry, true);
+              return;
+            }
           }
         }
       }
@@ -493,6 +498,9 @@ export function installOrchestratorCacheWarm(
 
     const controller = new AbortController();
     inFlightController = controller;
+    const thisWarmStartAt = now();
+    lastFallbackStartAt = thisWarmStartAt;
+    lastBuiltinDecisionAt = undefined;
     const source: CacheWarmPingSource = isRetry ? "retry" : "fallback";
     let errored = false;
     try {
@@ -573,9 +581,11 @@ export function installOrchestratorCacheWarm(
       return;
     }
     if (errored && !isRetry) {
-      scheduleFallback(false, retryDelayMs(), true);
+      scheduleFallback(false, retryDelayMs(), true, false);
     } else {
-      scheduleFallback(false);
+      const timings = computeFallbackTimings(req);
+      const nextWaitMs = timings ? Math.max(1, thisWarmStartAt + timings.delayMs - now()) : undefined;
+      scheduleFallback(false, nextWaitMs, false, false);
     }
   };
 
@@ -623,6 +633,7 @@ export function installOrchestratorCacheWarm(
   const dispose = (): void => {
     disposed = true;
     lastBuiltinDecisionAt = undefined;
+    lastFallbackStartAt = undefined;
     cancelFallback();
     captured = undefined;
     restoreAll();
@@ -638,6 +649,7 @@ export function installOrchestratorCacheWarm(
     sync(ctx.model as CacheWarmModel | undefined);
     if (captured && ctx.model !== captured.model) {
       lastBuiltinDecisionAt = undefined;
+      lastFallbackStartAt = undefined;
       cancelFallback();
       captured = undefined;
     }
@@ -650,11 +662,13 @@ export function installOrchestratorCacheWarm(
   });
   pi.on("agent_start", () => {
     lastBuiltinDecisionAt = undefined;
+    lastFallbackStartAt = undefined;
     lastFallbackWarmAt = undefined;
     cancelFallback();
   });
   pi.on("context_with_system", (event, ctx) => {
     lastBuiltinDecisionAt = undefined;
+    lastFallbackStartAt = undefined;
     lastFallbackWarmAt = undefined;
     cancelFallback();
     const model = ctx.model;
@@ -694,16 +708,21 @@ export function installOrchestratorCacheWarm(
   });
   pi.on("cache_warming_decision", () => {
     if (isEnabled()) {
-      // If a fallback warm just completed moments ago, let fallback own the schedule instead of double-firing.
-      if (lastFallbackWarmAt !== undefined && now() - lastFallbackWarmAt < 5_000) {
+      const delayMs = captured
+        ? computeFallbackTimings(captured)?.delayMs
+        : opts.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlSec() * 1000);
+      const recentWindowMs = delayMs !== undefined ? Math.max(1, Math.floor(delayMs * 0.85)) : 5_000;
+      const recentFallbackAt = lastFallbackWarmAt ?? lastFallbackStartAt;
+      // If a compensated/fallback warm already ran recently, suppress builtin's stale decision so it does not double-fire.
+      if (recentFallbackAt !== undefined && now() - recentFallbackAt < recentWindowMs) {
         return { action: "stop" };
       }
-      // Pi's built-in CacheWarmer is active: abort any in-flight fallback and push back our watchdog.
+      // Pi's built-in CacheWarmer is active: abort any in-flight fallback and schedule watchdog at T_decide + delayMs.
       cancelFallback();
       const decisionAt = now();
       lastBuiltinDecisionAt = decisionAt;
       lastWarmAt = decisionAt;
-      scheduleFallback(true);
+      scheduleFallback(false);
       return { action: "warm" };
     }
     cancelFallback();

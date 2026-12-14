@@ -804,7 +804,7 @@ test("orchestrator cache warm fallback extends past Pi's 30m cap only with activ
   }
 });
 
-test("cache warm fallback does not arm during slow LLM turns, waits past builtin grace window, and strips hidden declarations to match run.context", async () => {
+test("cache warm fallback does not arm during slow LLM turns, waits past builtin grace window, and strips hidden declarations to match run.context", async (t) => {
   const { installOrchestratorCacheWarm } = await import("../profiles/core/cache-warm.ts");
   const { getCurrentTools } = await import("@earendil-works/pi-ai");
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -928,71 +928,181 @@ test("cache warm fallback does not arm during slow LLM turns, waits past builtin
     ctrl.dispose();
   }
 
-  // 3) Slow builtin warm (> bufferMs HTTP latency) persisted after cache_warming_decision suppresses early fallback and reschedules from lastPersistedWarmAt.
+  // 3) Fast upstream (rtt = 3s <= 10s): watchdog at T_decide + delayMs defers to T_done + delayMs + bufferMs and does not double-fire when builtin fires at T_done + delayMs.
   {
-    let clock = 10_000;
-    const calls: Array<{ context: any }> = [];
-    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
-    const entries: any[] = [];
-    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
-    const pi: any = {
-      on(event: string, fn: any) {
-        const list = handlers.get(event) ?? [];
-        list.push(fn);
-        handlers.set(event, list);
-      },
-      registerCommand() {},
-    };
-    const ctx: any = {
-      model: m,
-      sessionManager: {
-        getSessionId: () => "sess-slow-builtin",
-        getEntries: () => entries,
-      },
-      modelRegistry: {
-        streamSimple(_m: any, context: any) {
-          calls.push({ context });
-          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0 } } }) };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let clock = 10_000;
+      const calls: Array<{ context: any }> = [];
+      const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+      const entries: any[] = [];
+      const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+      const pi: any = {
+        on(event: string, fn: any) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
         },
-      },
-    };
-    const ctrl = installOrchestratorCacheWarm(pi, {
-      enabled: () => true,
-      ttlSec: () => 280,
-      now: () => clock,
-      fallbackDelayMs: 30,
-      fallbackBufferMs: 15,
-    });
-    const emit = async (event: string, payload: any = {}) => {
-      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
-    };
+        registerCommand() {},
+      };
+      const ctx: any = {
+        model: m,
+        sessionManager: {
+          getSessionId: () => "sess-fast-upstream",
+          getEntries: () => entries,
+        },
+        modelRegistry: {
+          streamSimple(_m: any, context: any) {
+            calls.push({ context });
+            return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0 } } }) };
+          },
+        },
+      };
+      const ctrl = installOrchestratorCacheWarm(pi, {
+        enabled: () => true,
+        ttlSec: () => 280,
+        now: () => clock,
+      });
+      const emit = async (event: string, payload: any = {}) => {
+        const results: any[] = [];
+        for (const fn of handlers.get(event) ?? []) results.push(await fn(payload, ctx));
+        return results;
+      };
 
-    await emit("context_with_system", {
-      messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
-    });
-    await emit("agent_end", { messages: [] });
+      await emit("context_with_system", {
+        messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+      });
+      await emit("agent_end", { messages: [] });
 
-    // Builtin cache_warming_decision fires at T=10_000; HTTP takes 26_000ms (> 15ms bufferMs) and finishes at T=36_000.
-    await emit("cache_warming_decision", { action: "warm" });
-    const persistedTs = clock + 26_000;
-    entries.push({
-      type: "usage",
-      kind: "cache_warm",
-      timestamp: new Date(persistedTs).toISOString(),
-      usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0.001 } },
-    });
+      // Builtin cache_warming_decision fires at T_decide = 10_000; HTTP finishes 3s later at T_done = 13_000 (rtt = 3_000 <= 10_000).
+      await emit("cache_warming_decision", { action: "warm" });
+      assert.equal(ctrl.snapshot().nextWarmAt, 10_000 + 252_000, "watchdog scheduled at T_decide + delayMs");
+      const persistedTs = 13_000;
+      entries.push({
+        type: "usage",
+        kind: "cache_warm",
+        timestamp: new Date(persistedTs).toISOString(),
+        usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0.001 } },
+      });
 
-    // Advance clock to right when fallback timer fires (45ms after decision, still before persistedTs + 30 + 15 = 36_045).
-    clock = persistedTs + 10;
-    await sleep(60);
-    assert.equal(calls.length, 0, "fallback must NOT fire early when builtin warm already persisted after decision");
-    const snap = ctrl.snapshot();
-    assert.equal(snap.lastWarmAt, persistedTs, "lastWarmAt must advance to persisted builtin warm timestamp");
-    assert.equal(snap.nextWarmAt, persistedTs + 30 + 15, "fallback must reschedule from persistedWarmAt + delayMs + bufferMs");
-    ctrl.dispose();
+      // Wake watchdog at T_decide + delayMs (262_000).
+      clock = 10_000 + 252_000;
+      t.mock.timers.tick(252_000);
+      await Promise.resolve();
+      assert.equal(calls.length, 0, "fast upstream (rtt=3s) must NOT fire fallback at T_decide + delayMs");
+      assert.equal(ctrl.snapshot().lastWarmAt, persistedTs);
+      assert.equal(
+        ctrl.snapshot().nextWarmAt,
+        persistedTs + 252_000 + 15_400,
+        "fast upstream must defer watchdog to T_done + delayMs + bufferMs",
+      );
+
+      // Builtin fires normally at T_done + delayMs (265_000), pushing watchdog forward without double-firing.
+      clock = persistedTs + 252_000;
+      const decisions = await emit("cache_warming_decision", { action: "warm" });
+      assert.ok(decisions.some((r) => r?.action === "warm"));
+      assert.equal(calls.length, 0, "must not double-fire when builtin fires normally at T_done + delayMs");
+      ctrl.dispose();
+    } finally {
+      t.mock.timers.reset();
+    }
   }
 
-  // 4) ctx.getSystemPrompt() reflecting post-before_agent_start forceSystemPrompt (e.g. disable-skills) overrides unstripped system messages.
+  // 4) Slow upstream (rtt = 56s > 10s): watchdog fires RTT-compensated warm immediately at 252s, suppresses builtin's stale 308s decision, and anchors next warm to thisWarmStartAt + delayMs.
+  {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let clock = 10_000;
+      const calls: Array<{ context: any }> = [];
+      const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+      const entries: any[] = [];
+      const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+      const pi: any = {
+        on(event: string, fn: any) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+        },
+        registerCommand() {},
+      };
+      const ctx: any = {
+        model: m,
+        sessionManager: {
+          getSessionId: () => "sess-slow-upstream",
+          getEntries: () => entries,
+        },
+        modelRegistry: {
+          streamSimple(_m: any, context: any) {
+            calls.push({ context });
+            return {
+              result: () => {
+                clock += 2_000; // 2s HTTP response for the compensated warm
+                return Promise.resolve({
+                  stopReason: "stop",
+                  provider: "magpie",
+                  model: "opus",
+                  usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0.001 } },
+                });
+              },
+            };
+          },
+        },
+      };
+      const ctrl = installOrchestratorCacheWarm(pi, {
+        enabled: () => true,
+        ttlSec: () => 280,
+        now: () => clock,
+      });
+      const emit = async (event: string, payload: any = {}) => {
+        const results: any[] = [];
+        for (const fn of handlers.get(event) ?? []) results.push(await fn(payload, ctx));
+        return results;
+      };
+
+      await emit("context_with_system", {
+        messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+      });
+      await emit("agent_end", { messages: [] });
+
+      // Builtin cache_warming_decision fires at T_decide = 10_000; HTTP takes 56s until T_done = 66_000 (rtt = 56_000 > 10_000).
+      await emit("cache_warming_decision", { action: "warm" });
+      const persistedTs = 66_000;
+      entries.push({
+        type: "usage",
+        kind: "cache_warm",
+        timestamp: new Date(persistedTs).toISOString(),
+        usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0.001 } },
+      });
+
+      // Wake watchdog at T_decide + 252_000 (before 300s TTL!).
+      const thisWarmStartAt = 10_000 + 252_000;
+      clock = thisWarmStartAt;
+      t.mock.timers.tick(252_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(calls.length, 1, "slow upstream (rtt=56s) must fire RTT-compensated warm immediately at T_decide + delayMs");
+      assert.equal(
+        ctrl.snapshot().nextWarmAt,
+        thisWarmStartAt + 252_000,
+        "subsequent compensated warm must anchor to thisWarmStartAt + delayMs",
+      );
+
+      // Builtin's stale decision arrives at T_done + 252_000 (56s after compensated warm) and must be suppressed.
+      clock = persistedTs + 252_000;
+      const staleDecisions = await emit("cache_warming_decision", { action: "warm" });
+      assert.ok(staleDecisions.some((r) => r?.action === "stop"), "builtin's stale 308s decision must be suppressed");
+      assert.equal(
+        ctrl.snapshot().nextWarmAt,
+        thisWarmStartAt + 252_000,
+        "suppressing stale builtin decision must preserve compensated warm's schedule",
+      );
+      ctrl.dispose();
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+
+  // 5) ctx.getSystemPrompt() reflecting post-before_agent_start forceSystemPrompt (e.g. disable-skills) overrides unstripped system messages.
   {
     const calls: Array<{ context: any }> = [];
     const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
