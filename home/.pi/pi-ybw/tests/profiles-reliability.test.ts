@@ -927,6 +927,128 @@ test("cache warm fallback does not arm during slow LLM turns, waits past builtin
     assert.deepEqual(replayedTools, ["codemode"], "hidden declarations must be stripped to match Pi's run.context");
     ctrl.dispose();
   }
+
+  // 3) Slow builtin warm (> bufferMs HTTP latency) persisted after cache_warming_decision suppresses early fallback and reschedules from lastPersistedWarmAt.
+  {
+    let clock = 10_000;
+    const calls: Array<{ context: any }> = [];
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const entries: any[] = [];
+    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+    const pi: any = {
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+    };
+    const ctx: any = {
+      model: m,
+      sessionManager: {
+        getSessionId: () => "sess-slow-builtin",
+        getEntries: () => entries,
+      },
+      modelRegistry: {
+        streamSimple(_m: any, context: any) {
+          calls.push({ context });
+          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0 } } }) };
+        },
+      },
+    };
+    const ctrl = installOrchestratorCacheWarm(pi, {
+      enabled: () => true,
+      ttlSec: () => 280,
+      now: () => clock,
+      fallbackDelayMs: 30,
+      fallbackBufferMs: 15,
+    });
+    const emit = async (event: string, payload: any = {}) => {
+      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+    };
+
+    await emit("context_with_system", {
+      messages: [{ role: "system", content: "sys" }, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+    });
+    await emit("agent_end", { messages: [] });
+
+    // Builtin cache_warming_decision fires at T=10_000; HTTP takes 26_000ms (> 15ms bufferMs) and finishes at T=36_000.
+    await emit("cache_warming_decision", { action: "warm" });
+    const persistedTs = clock + 26_000;
+    entries.push({
+      type: "usage",
+      kind: "cache_warm",
+      timestamp: new Date(persistedTs).toISOString(),
+      usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0.001 } },
+    });
+
+    // Advance clock to right when fallback timer fires (45ms after decision, still before persistedTs + 30 + 15 = 36_045).
+    clock = persistedTs + 10;
+    await sleep(60);
+    assert.equal(calls.length, 0, "fallback must NOT fire early when builtin warm already persisted after decision");
+    const snap = ctrl.snapshot();
+    assert.equal(snap.lastWarmAt, persistedTs, "lastWarmAt must advance to persisted builtin warm timestamp");
+    assert.equal(snap.nextWarmAt, persistedTs + 30 + 15, "fallback must reschedule from persistedWarmAt + delayMs + bufferMs");
+    ctrl.dispose();
+  }
+
+  // 4) ctx.getSystemPrompt() reflecting post-before_agent_start forceSystemPrompt (e.g. disable-skills) overrides unstripped system messages.
+  {
+    const calls: Array<{ context: any }> = [];
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const m: any = { ...(model("opus") as Record<string, unknown>), promptCache: { short: 280 } };
+    const readTool = { name: "read", description: "Read", parameters: { type: "object" } };
+    const pi: any = {
+      on(event: string, fn: any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      getAllTools: () => [readTool],
+      getActiveTools: () => ["read"],
+    };
+    const strippedPrompt = "Base prompt without available_skills";
+    const ctx: any = {
+      model: m,
+      getSystemPrompt: () => strippedPrompt,
+      sessionManager: { getSessionId: () => "sess-stripped-sys" },
+      modelRegistry: {
+        streamSimple(_m: any, context: any) {
+          calls.push({ context });
+          return { result: () => Promise.resolve({ stopReason: "stop", usage: { cacheRead: 41_275, cacheWrite: 0, cost: { total: 0 } } }) };
+        },
+      },
+    };
+    const ctrl = installOrchestratorCacheWarm(pi, {
+      enabled: () => true,
+      ttlSec: () => 280,
+      fallbackDelayMs: 25,
+      fallbackBufferMs: 5,
+    });
+    const emit = async (event: string, payload: any = {}) => {
+      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+    };
+
+    // Simulate cache-warm's before_agent_start running BEFORE disable-skills sets forceSystemPrompt.
+    await emit("before_agent_start", {
+      type: "before_agent_start",
+      systemPromptOptions: {},
+    });
+    await emit("context_with_system", {
+      messages: [
+        { role: "system", content: "Base prompt WITH <available_skills>...</available_skills>", toolsAdded: [readTool], timestamp: 0 },
+        { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+      ],
+    });
+    await emit("agent_end", { messages: [] });
+    await sleep(45);
+
+    assert.equal(calls.length, 1);
+    const sysMsg = calls[0]!.context.messages.find((msg: any) => msg.role === "system") ?? { content: calls[0]!.context.systemPrompt };
+    assert.equal(sysMsg.content, strippedPrompt, "fallback must replay post-before_agent_start system prompt from ctx.getSystemPrompt()");
+    ctrl.dispose();
+  }
 });
 
 test("orchestrator coordinator keeps codemode in loadout and blocks write/bash both directly and nested", async (t) => {

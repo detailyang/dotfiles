@@ -113,7 +113,26 @@ interface CapturedWarmRequest {
   context: Context;
   options: SimpleStreamOptions;
   streamSimple: ExtensionContext["modelRegistry"]["streamSimple"];
+  getEntries?: () => readonly unknown[];
   capturedAt: number;
+}
+
+function latestPersistedWarmAt(getEntries: (() => readonly unknown[]) | undefined): number | undefined {
+  if (typeof getEntries !== "function") return undefined;
+  let entries: readonly unknown[];
+  try {
+    entries = getEntries();
+  } catch {
+    return undefined;
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i] as { type?: string; kind?: string; timestamp?: string; note?: string } | undefined;
+    if (!entry || entry.type !== "usage" || entry.kind !== "cache_warm") continue;
+    if (entry.note === "fallback" || entry.note === "fallback retry") continue;
+    const ts = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+    if (Number.isFinite(ts)) return ts;
+  }
+  return undefined;
 }
 
 export function getSharedCacheWarmController(): CacheWarmController | undefined {
@@ -271,7 +290,7 @@ function buildReplayContext(
   forcedSystemPrompt?: string,
 ): Context {
   let projected = stripHiddenToolDeclarations(eventMessages, hiddenDeclarations);
-  if (forcedSystemPrompt !== undefined) {
+  if (forcedSystemPrompt !== undefined && forcedSystemPrompt.length > 0) {
     const firstSystem = projected.find((m) => (m as { role?: string }).role === "system") as
       | (SystemMessage & { toolsAdded?: Tool[] })
       | undefined;
@@ -316,6 +335,7 @@ export function installOrchestratorCacheWarm(
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let nextWarmAt: number | undefined;
   let lastWarmAt: number | undefined;
+  let lastBuiltinDecisionAt: number | undefined;
   let lastFallbackWarmAt: number | undefined;
   let stopReason: string | undefined;
   let inFlightController: AbortController | undefined;
@@ -391,6 +411,19 @@ export function installOrchestratorCacheWarm(
     }
   };
 
+  const computeFallbackTimings = (req: CapturedWarmRequest): { delayMs: number; bufferMs: number } | undefined => {
+    const ttlMs = getPromptCacheTtlMs(req.model, req.options) ?? ttlSec() * 1000;
+    const delayMs = opts.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlMs);
+    if (!delayMs || delayMs <= 0) return undefined;
+    const marginMs = Math.max(0, ttlMs - delayMs);
+    const defaultBufferMs = Math.min(
+      Math.max(15_000, Math.floor(marginMs * 0.55)),
+      Math.max(2_000, marginMs - 8_000),
+    );
+    const bufferMs = opts.fallbackBufferMs ?? defaultBufferMs;
+    return { delayMs, bufferMs };
+  };
+
   const scheduleFallback = (withBuffer: boolean, customWaitMs?: number, isRetry = false): void => {
     if (fallbackTimer !== undefined) {
       clearTimeout(fallbackTimer);
@@ -411,16 +444,9 @@ export function installOrchestratorCacheWarm(
     if (customWaitMs !== undefined) {
       waitMs = Math.max(1, customWaitMs);
     } else {
-      const ttlMs = getPromptCacheTtlMs(captured.model, captured.options) ?? ttlSec() * 1000;
-      const delayMs = opts.fallbackDelayMs ?? getCacheWarmingDelayMs(ttlMs);
-      if (!delayMs || delayMs <= 0) return;
-      const marginMs = Math.max(0, ttlMs - delayMs);
-      const defaultBufferMs = Math.min(
-        Math.max(15_000, Math.floor(marginMs * 0.55)),
-        Math.max(2_000, marginMs - 8_000),
-      );
-      const bufferMs = opts.fallbackBufferMs ?? defaultBufferMs;
-      waitMs = withBuffer ? delayMs + bufferMs : delayMs;
+      const timings = computeFallbackTimings(captured);
+      if (!timings) return;
+      waitMs = withBuffer ? timings.delayMs + timings.bufferMs : timings.delayMs;
     }
 
     if (waitMs >= remainingMs) {
@@ -448,6 +474,20 @@ export function installOrchestratorCacheWarm(
     if (!isCacheWarmingReplayable(req.model, req.options)) {
       stopReason = "request not replayable";
       return;
+    }
+    if (lastBuiltinDecisionAt !== undefined) {
+      const persistedWarmAt = latestPersistedWarmAt(req.getEntries);
+      if (persistedWarmAt !== undefined && persistedWarmAt > lastBuiltinDecisionAt) {
+        lastWarmAt = lastWarmAt !== undefined ? Math.max(lastWarmAt, persistedWarmAt) : persistedWarmAt;
+        const timings = computeFallbackTimings(req);
+        if (timings) {
+          const remainingWaitMs = persistedWarmAt + timings.delayMs + timings.bufferMs - now();
+          if (remainingWaitMs > 0) {
+            scheduleFallback(true, remainingWaitMs, isRetry);
+            return;
+          }
+        }
+      }
     }
     if (inFlightController) return;
 
@@ -582,6 +622,7 @@ export function installOrchestratorCacheWarm(
 
   const dispose = (): void => {
     disposed = true;
+    lastBuiltinDecisionAt = undefined;
     cancelFallback();
     captured = undefined;
     restoreAll();
@@ -596,6 +637,7 @@ export function installOrchestratorCacheWarm(
   pi.on("model_select", (_event, ctx) => {
     sync(ctx.model as CacheWarmModel | undefined);
     if (captured && ctx.model !== captured.model) {
+      lastBuiltinDecisionAt = undefined;
       cancelFallback();
       captured = undefined;
     }
@@ -607,10 +649,12 @@ export function installOrchestratorCacheWarm(
     capturedForcedSystemPrompt = sysOpts?.forceSystemPrompt;
   });
   pi.on("agent_start", () => {
+    lastBuiltinDecisionAt = undefined;
     lastFallbackWarmAt = undefined;
     cancelFallback();
   });
   pi.on("context_with_system", (event, ctx) => {
+    lastBuiltinDecisionAt = undefined;
     lastFallbackWarmAt = undefined;
     cancelFallback();
     const model = ctx.model;
@@ -620,7 +664,10 @@ export function installOrchestratorCacheWarm(
     }
     sync(model as CacheWarmModel | undefined);
     const hiddenDeclarations = resolveHiddenDeclarations(pi, capturedHiddenTools);
-    const context = buildReplayContext(event.messages, pi, ctx, hiddenDeclarations, capturedForcedSystemPrompt);
+    const systemPromptSnapshot = typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
+    const effectiveSystemPrompt =
+      systemPromptSnapshot && systemPromptSnapshot.length > 0 ? systemPromptSnapshot : capturedForcedSystemPrompt;
+    const context = buildReplayContext(event.messages, pi, ctx, hiddenDeclarations, effectiveSystemPrompt);
     const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off";
     const reasoning = thinkingLevel !== "off" ? thinkingLevel : undefined;
     const sessionId = ctx.sessionManager?.getSessionId?.();
@@ -636,6 +683,7 @@ export function installOrchestratorCacheWarm(
       context,
       options: requestOptions,
       streamSimple: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+      getEntries: typeof ctx.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries.bind(ctx.sessionManager) : undefined,
       capturedAt: now(),
     };
   });
@@ -652,7 +700,9 @@ export function installOrchestratorCacheWarm(
       }
       // Pi's built-in CacheWarmer is active: abort any in-flight fallback and push back our watchdog.
       cancelFallback();
-      lastWarmAt = now();
+      const decisionAt = now();
+      lastBuiltinDecisionAt = decisionAt;
+      lastWarmAt = decisionAt;
       scheduleFallback(true);
       return { action: "warm" };
     }
