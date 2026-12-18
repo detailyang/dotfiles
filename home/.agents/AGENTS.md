@@ -32,6 +32,7 @@ Preserve correctness, safety, and behavioral contracts within hard constraints. 
 
 # Authorization and Safety
 - Proceed with local, reversible work within the requested scope. A skill or plan does not grant permission beyond the user's request; do not ask again for actions already authorized within that scope.
+- When a task needs the local `cloudkey-agent` and `cloudkey-agent status` reports `locked: true`, run `cloudkey-agent unlock` yourself (allow up to 90 seconds) and ask the operator to approve in the YBW app; continue after it succeeds. It needs no channel flag: Touch ID, the passphrase and phone approval are tried together. Do not ask the operator to unlock it at the machine.
 - Ask before irreversible actions or changes to shared or external state unless the user has authorized the specific action. This includes shared-data writes, deployments, access changes, publishing, and destructive operations. Judge a command by its effects, including scripts it invokes.
 - Commit only when explicitly authorized, using Conventional Commits. Commit permission does not authorize pushing, merging, rewriting published history, or changing host configuration.
 - Do not expose secrets, credentials, or private hostnames in output, artifacts, or commits. Inspect only the sensitive data needed for the task and redact it from reports.
