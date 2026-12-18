@@ -169,4 +169,4 @@ enabled = false
 switch_ascii_input_source_in_prefix = true
 # Keep the macOS IME candidate window anchored in agent TUIs.
 reveal_hidden_cursor_for_cjk_ime = true
-cjk_ime_agents = ["pi", "claude", "codex"]
+cjk_ime_agents = ["pi", "claude", "codex", "agy"]
