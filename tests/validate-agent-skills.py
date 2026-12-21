@@ -143,9 +143,14 @@ def validate(root: Path) -> list[str]:
             continue
         errors.extend(f"{document.relative_to(root)}: {message}"
                       for message in link_errors(document, root))
-    gemini_entry = root / "home/.gemini/config/AGENTS.md"
-    if not gemini_entry.is_symlink() or gemini_entry.resolve() != global_entry.resolve():
-        errors.append("home/.gemini/config/AGENTS.md: must be a symlink to ../../.agents/AGENTS.md")
+    shared_symlinks = (
+        ("home/.gemini/config/AGENTS.md", "../../.agents/AGENTS.md"),
+        ("home/.gemini/GEMINI.md", "../.agents/AGENTS.md"),
+    )
+    for relative, target in shared_symlinks:
+        entry = root / relative
+        if not entry.is_symlink() or entry.resolve() != global_entry.resolve():
+            errors.append(f"{relative}: must be a symlink to {target}")
     orchestrator = root / "home/.gemini/config/agents/orchestrator/agent.md"
     if not orchestrator.is_file() or orchestrator.is_symlink():
         errors.append("home/.gemini/config/agents/orchestrator/agent.md: "

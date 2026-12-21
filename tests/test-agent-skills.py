@@ -29,6 +29,7 @@ class SkillValidationTests(unittest.TestCase):
         self.put("AGENTS.md", "# Repository rules\n")
         (self.root / "home/.gemini/config").mkdir(parents=True, exist_ok=True)
         (self.root / "home/.gemini/config/AGENTS.md").symlink_to("../../.agents/AGENTS.md")
+        (self.root / "home/.gemini/GEMINI.md").symlink_to("../.agents/AGENTS.md")
         self.put("home/.gemini/config/agents/orchestrator/agent.md",
                  "---\nname: orchestrator\ndescription: Plan and delegate.\n"
                  "mainAgent: true\nsubagent: false\ntools: [read_file, run_command]\n"
@@ -90,6 +91,13 @@ class SkillValidationTests(unittest.TestCase):
         gemini_entry.unlink()
         gemini_entry.write_text("# Copied rules\n", encoding="utf-8")
         self.assertTrue(any("home/.gemini/config/AGENTS.md" in e for e in validator.validate(self.root)))
+
+    def test_gemini_memory_entry_must_stay_a_symlink(self):
+        gemini_memory = self.root / "home/.gemini/GEMINI.md"
+        gemini_memory.unlink()
+        gemini_memory.write_text("# Copied rules\n", encoding="utf-8")
+        self.assertTrue(any("home/.gemini/GEMINI.md" in e for e in validator.validate(self.root)))
+        self.assertEqual(len(validator.validate(self.root)), 1)
 
     def test_broken_gemini_entry_is_rejected(self):
         gemini_entry = self.root / "home/.gemini/config/AGENTS.md"

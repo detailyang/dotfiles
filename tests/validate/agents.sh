@@ -2,6 +2,8 @@ check "project skills resolve through the root .agents symlink" \
     "test -L .agents && [[ \$(readlink .agents) == home/.agents ]]"
 check "Antigravity CLI reads the shared global policy through a tracked symlink" \
     "[[ \$(readlink home/.gemini/config/AGENTS.md) == ../../.agents/AGENTS.md ]] && git ls-files --error-unmatch home/.gemini/config/AGENTS.md > /dev/null 2>&1 && cmp -s home/.gemini/config/AGENTS.md home/.agents/AGENTS.md"
+check "Gemini CLI reads the shared global policy through a tracked symlink" \
+    "[[ \$(readlink home/.gemini/GEMINI.md) == ../.agents/AGENTS.md ]] && git ls-files --error-unmatch home/.gemini/GEMINI.md > /dev/null 2>&1 && cmp -s home/.gemini/GEMINI.md home/.agents/AGENTS.md"
 check "Antigravity orchestrator agent stays a tracked main-agent file" \
     "test -f home/.gemini/config/agents/orchestrator/agent.md && ! test -L home/.gemini/config/agents/orchestrator/agent.md && git ls-files --error-unmatch home/.gemini/config/agents/orchestrator/agent.md > /dev/null 2>&1 && grep -Fq '# Role: Orchestrator & Planner' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq 'mainAgent: true' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq 'tools: [read_file' home/.gemini/config/agents/orchestrator/agent.md"
 check "orchestrator dispatches stateful pi sessions instead of Herdr" \

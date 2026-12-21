@@ -16,7 +16,8 @@ and only the relevant topic or card. Keep reading material separate from skills.
   policy. `home/.codex/AGENTS.md` routes Codex to that shared policy; resolve its
   references relative to the shared file. `home/.gemini/config/AGENTS.md` must
   stay a tracked symlink to `../../.agents/AGENTS.md`, because Antigravity CLI
-  (`agy`) only reads that path. The Orchestrator & Planner role lives in
+  (`agy`) only reads that path; `home/.gemini/GEMINI.md` stays a tracked symlink
+  to `../.agents/AGENTS.md` because Gemini CLI reads that global memory file. The Orchestrator & Planner role lives in
   `home/.gemini/config/agents/orchestrator/agent.md`, not in global rules: rules
   load into subagents too, an agent prompt does not. That agent dispatches to
   stateful `pi -p` Executor sessions under `/tmp/pi-work/` through

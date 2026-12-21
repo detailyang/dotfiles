@@ -98,6 +98,9 @@ test_deploy_is_scoped_and_backed_up() {
     [[ -L "$home_dir/.gemini/config/AGENTS.md" ]] || status=1
     [[ "$(readlink "$home_dir/.gemini/config/AGENTS.md")" == "../../.agents/AGENTS.md" ]] || status=1
     cmp "$PWD/home/.agents/AGENTS.md" "$home_dir/.gemini/config/AGENTS.md" || status=1
+    [[ -L "$home_dir/.gemini/GEMINI.md" ]] || status=1
+    [[ "$(readlink "$home_dir/.gemini/GEMINI.md")" == "../.agents/AGENTS.md" ]] || status=1
+    cmp "$PWD/home/.agents/AGENTS.md" "$home_dir/.gemini/GEMINI.md" || status=1
     [[ -f "$home_dir/.gemini/config/agents/orchestrator/agent.md" ]] || status=1
     cmp "$PWD/home/.gemini/config/agents/orchestrator/agent.md" "$home_dir/.gemini/config/agents/orchestrator/agent.md" || status=1
     cmp "$PWD/home/.gemini/antigravity-cli/settings.json" "$home_dir/.gemini/antigravity-cli/settings.json" || status=1
