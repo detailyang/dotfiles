@@ -1,7 +1,7 @@
 {
   "model": "Gemini 4 Neon (Medium)",
   "toolPermission": "always-proceed",
-  "editorMode": "vim",
+  "editorMode": "default",
   "verbosity": "low",
   "showThinking": false,
   "colorScheme": "light",
