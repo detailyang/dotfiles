@@ -38,4 +38,5 @@ Preserve correctness, safety, and behavioral contracts within hard constraints. 
 - Do not expose secrets, credentials, or private hostnames in output, artifacts, or commits. Inspect only the sensitive data needed for the task and redact it from reports.
 
 # Design Aesthetics
-- Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.
+- Let layout, spacing, and hierarchy convey structure. Omit redundant secondary labels, helper copy, and decorative dividers.
+- Read the relevant section of [Design Guidelines](references/design.md) before creating or editing web or app UI (layout, spacing, typography, type scales, or font loading). Skip it for non-UI tasks.
