@@ -4,6 +4,10 @@ check "Antigravity CLI reads the shared global policy through a tracked symlink"
     "[[ \$(readlink home/.gemini/config/AGENTS.md) == ../../.agents/AGENTS.md ]] && git ls-files --error-unmatch home/.gemini/config/AGENTS.md > /dev/null 2>&1 && cmp -s home/.gemini/config/AGENTS.md home/.agents/AGENTS.md"
 check "Gemini CLI reads the shared global policy through a tracked symlink" \
     "[[ \$(readlink home/.gemini/GEMINI.md) == ../.agents/AGENTS.md ]] && git ls-files --error-unmatch home/.gemini/GEMINI.md > /dev/null 2>&1 && cmp -s home/.gemini/GEMINI.md home/.agents/AGENTS.md"
+check "Pi Roam reads the shared global policy through a tracked symlink" \
+    "[[ \$(readlink home/.config/pi/AGENTS.md) == ../../.agents/AGENTS.md ]] && git ls-files --error-unmatch home/.config/pi/AGENTS.md > /dev/null 2>&1 && cmp -s home/.config/pi/AGENTS.md home/.agents/AGENTS.md"
+check "Pi Roam discovers repository skills and prompts through tracked symlinks" \
+    "[[ \$(readlink home/.config/pi/skills) == ../../skills ]] && [[ \$(readlink home/.config/pi/prompts) == ../../.pi/pi-ybw/prompts ]] && git ls-files --error-unmatch home/.config/pi/skills home/.config/pi/prompts > /dev/null 2>&1 && test -f home/.config/pi/skills/complexity-optimizer/SKILL.md && test -f home/.config/pi/prompts/handoff.md"
 check "Antigravity orchestrator agent stays a tracked main-agent file" \
     "test -f home/.gemini/config/agents/orchestrator/agent.md && ! test -L home/.gemini/config/agents/orchestrator/agent.md && git ls-files --error-unmatch home/.gemini/config/agents/orchestrator/agent.md > /dev/null 2>&1 && grep -Fq '# Role: Orchestrator & Planner' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq 'mainAgent: true' home/.gemini/config/agents/orchestrator/agent.md && grep -Fq 'tools: [read_file' home/.gemini/config/agents/orchestrator/agent.md"
 check "orchestrator dispatches stateful pi sessions instead of Herdr" \

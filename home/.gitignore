@@ -9,3 +9,4 @@ package-lock.json
 !.pi/pi-ybw/package-lock.json
 .pi/agent/models.json
 .pi/agent/auth.json
+.config/pi/server/*/models.json

@@ -146,6 +146,7 @@ def validate(root: Path) -> list[str]:
     shared_symlinks = (
         ("home/.gemini/config/AGENTS.md", "../../.agents/AGENTS.md"),
         ("home/.gemini/GEMINI.md", "../.agents/AGENTS.md"),
+        ("home/.config/pi/AGENTS.md", "../../.agents/AGENTS.md"),
     )
     for relative, target in shared_symlinks:
         entry = root / relative
