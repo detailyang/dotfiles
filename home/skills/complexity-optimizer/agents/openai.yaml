@@ -1,4 +1,0 @@
-interface:
-  display_name: "Complexity Optimizer"
-  short_description: "Find algorithmic hotspots and costly recomputation"
-  default_prompt: "Use $complexity-optimizer to identify material algorithmic hotspots in the selected scope and report evidence-backed findings without editing."
