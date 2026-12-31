@@ -43,6 +43,9 @@ executor; plain `pi` never loads them.
 [Translate](home/.pi/pi-ybw/extensions/translate/README.md) reviews prompts in the
 language you're learning, teaches native-language prompts, and offers `/t` and
 `/flashcards`.
+[oppi](home/.pi/pi-ybw/extensions/oppi/README.md) rebuilds Pi's four tools from the
+Harness Leaderboard findings: default timeouts, background-safe bash, both ends of long
+output, and edit results that show the changed lines.
 `bootstrap.sh --pi` installs external extensions, not this local package.
 For dependency changes, update `home/.pi/pi-ybw/package.json` and its lockfile together.
 
